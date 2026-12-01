@@ -133,6 +133,7 @@ class PhoneController(private val context: Context) {
             "wifi" -> Settings.ACTION_WIFI_SETTINGS
             "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
             "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            "notifications" -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
             "sound" -> Settings.ACTION_SOUND_SETTINGS
             "display" -> Settings.ACTION_DISPLAY_SETTINGS
             else -> Settings.ACTION_SETTINGS

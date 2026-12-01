@@ -37,7 +37,7 @@ class SynaForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "SYNA 3.0 Assistant",
+                "SYNA 3.1 Assistant",
                 NotificationManager.IMPORTANCE_LOW
             )
             val manager = getSystemService(NotificationManager::class.java)
@@ -54,7 +54,7 @@ class SynaForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("SYNA 3.0 Active")
+            .setContentTitle("SYNA 3.1 Active")
             .setContentText("Tap to talk or control your phone")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pending)

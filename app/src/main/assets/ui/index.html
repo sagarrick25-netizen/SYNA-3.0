@@ -2,31 +2,34 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>SYNA 3.0</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>SYNA 3.1</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <!-- Onboarding View -->
   <section id="onboarding-view" class="view hidden">
-    <div class="onboard-card">
+    <div class="onboard-card glass">
       <div class="orb-wrap">
-        <div class="orb"></div>
+        <canvas id="orb-canvas" width="160" height="160"></canvas>
+        <div id="orb-fallback" class="orb hidden"></div>
       </div>
-      <h1>SYNA 3.0</h1>
-      <p class="subtitle">Your intelligent Jarvis-class phone assistant. Enter your name to begin.</p>
+      <h1>SYNA 3.1</h1>
+      <p class="subtitle">Personal Android AI Assistant with Device &amp; Notification Intelligence.</p>
       <input id="onboard-name" type="text" placeholder="Your Name (e.g. Sagar)" autocomplete="off" />
-      <button id="start-btn" class="primary-btn">Start</button>
+      <button id="start-btn" class="primary-btn">Initialize SYNA</button>
     </div>
   </section>
 
   <!-- Main Chat & Voice View -->
   <section id="main-view" class="view hidden">
-    <header class="topbar">
+    <header class="topbar glass">
       <div class="brand">
-        <span class="dot" id="status-dot"></span>
+        <div class="syna-logo">
+          <span class="dot" id="status-dot"></span>
+        </div>
         <div>
-          <div class="brand-title">SYNA 3.0</div>
+          <div class="brand-title">SYNA 3.1</div>
           <div class="brand-status" id="status-text">Ready</div>
         </div>
       </div>
@@ -37,103 +40,75 @@
     </header>
 
     <div id="key-banner" class="banner hidden">
-      <span>Add your LLM API Key in Settings to activate SYNA's Brain.</span>
+      <span>Add your AI Provider API Key in Settings to activate SYNA's Brain.</span>
       <button id="banner-settings-btn" class="mini-btn">Open Settings</button>
     </div>
 
     <main id="chat-list" class="chat-list"></main>
 
-    <footer class="composer">
-      <button id="mic-btn" class="mic-btn" title="Speak">
-        <span class="mic-ring"></span>
+    <footer class="composer glass">
+      <button id="mic-btn" class="mic-btn" title="Voice Input">
         <span class="mic-label">MIC</span>
       </button>
-      <input id="msg-input" type="text" placeholder="Ask SYNA or give a phone command..." autocomplete="off" />
+      <input id="msg-input" type="text" placeholder="Ask SYNA or give a command..." autocomplete="off" />
       <button id="send-btn" class="send-btn">Send</button>
     </footer>
   </section>
 
-  <!-- Settings Modal -->
+  <!-- Modular Settings Modal -->
   <div id="settings-modal" class="modal hidden">
-    <div class="modal-card">
+    <div class="modal-card glass">
       <div class="modal-header">
-        <h2>SYNA 3.0 Settings</h2>
+        <div class="modal-title-row">
+          <button id="settings-back-btn" class="mini-btn hidden">‹ Back</button>
+          <h2 id="settings-title">SYNA 3.1 Settings</h2>
+        </div>
         <button id="close-settings" class="close-btn">✕</button>
       </div>
       <div class="modal-body">
-        <label>Your Name</label>
-        <input id="set-name" type="text" placeholder="Your Name" />
-
-        <div class="section-label">1. AI Brain (LLM API Key)</div>
-        <label>Provider</label>
-        <select id="set-llm-provider">
-          <option value="gemini">Google Gemini</option>
-          <option value="openai">OpenAI</option>
-          <option value="groq">Groq</option>
-          <option value="openrouter">OpenRouter</option>
-        </select>
-        <label>LLM API Key</label>
-        <input id="set-llm-key" type="password" placeholder="Paste Gemini / OpenAI / Groq API Key" />
-        <label>Model (Optional)</label>
-        <input id="set-llm-model" type="text" placeholder="Default: gemini-2.0-flash / gpt-4o-mini" />
-
-        <div class="section-label">2. Central Memory (Cloud API Key)</div>
-        <label>Memory Storage</label>
-        <select id="set-mem-provider">
-          <option value="local">Local SQLite Only</option>
-          <option value="google_drive">Google Drive API</option>
-          <option value="custom_rest">Custom Cloud REST API</option>
-        </select>
-        <label>Cloud Memory API Key / Token</label>
-        <input id="set-mem-key" type="password" placeholder="Drive OAuth Token or Cloud API Key" />
-        <label>Custom Endpoint URL (if Custom REST)</label>
-        <input id="set-mem-endpoint" type="text" placeholder="https://api.example.com/memory" />
-
-        <div class="section-label">3. Voice &amp; Phone Control</div>
-        <label>Voice Language</label>
-        <select id="set-voice-lang">
-          <option value="hi-IN">Hindi / Hinglish (hi-IN)</option>
-          <option value="en-IN">English India (en-IN)</option>
-          <option value="en-US">English US (en-US)</option>
-        </select>
-        <label>Optional Voice API Key</label>
-        <input id="set-voice-key" type="password" placeholder="Optional Cloud TTS Key (Native TTS built-in)" />
-        <label class="checkbox-row">
-          <input id="set-autospeak" type="checkbox" checked />
-          <span>Speak replies aloud automatically</span>
-        </label>
-
-        <div class="control-box">
-          <div>
-            <div class="control-title">Full Phone Control</div>
-            <div class="control-sub" id="acc-status">Checking Accessibility...</div>
-          </div>
-          <button id="open-acc-btn" class="mini-btn">Enable</button>
-        </div>
-
-        <button id="save-settings-btn" class="primary-btn">Save &amp; Apply</button>
+        <div id="settings-nav" class="settings-nav"></div>
+        <div id="settings-detail" class="settings-detail hidden"></div>
         <div id="settings-toast" class="toast hidden"></div>
       </div>
     </div>
   </div>
 
-  <!-- Memory Modal -->
+  <!-- Central Memory Modal -->
   <div id="memory-modal" class="modal hidden">
-    <div class="modal-card">
+    <div class="modal-card glass">
       <div class="modal-header">
         <h2>Central Memory</h2>
         <button id="close-memory" class="close-btn">✕</button>
       </div>
       <div class="modal-body">
+        <input id="mem-search" type="text" placeholder="Search memories..." />
         <div class="mem-actions">
           <button id="sync-mem-btn" class="mini-btn">Sync Cloud</button>
+          <button id="export-mem-btn" class="mini-btn">Export</button>
           <button id="clear-chat-btn" class="mini-btn danger">Clear Chat</button>
+        </div>
+        <div class="mem-add-box">
+          <input id="mem-add-key" type="text" placeholder="Fact key (e.g. sleep_time)" />
+          <input id="mem-add-val" type="text" placeholder="Fact value (e.g. 11:30 PM)" />
+          <button id="mem-add-btn" class="mini-btn">Save Fact</button>
         </div>
         <div id="memory-list" class="memory-list"></div>
       </div>
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <!-- Sensitive Action Approval Modal -->
+  <div id="approval-modal" class="modal hidden">
+    <div class="modal-card glass" style="padding:20px;">
+      <h2 style="margin-bottom:8px;">Action Approval Required</h2>
+      <p id="approval-summary" class="subtitle" style="margin-bottom:16px;"></p>
+      <div class="mem-actions">
+        <button id="approve-yes-btn" class="primary-btn">Allow Action</button>
+        <button id="approve-no-btn" class="mini-btn danger" style="padding:12px 16px;">Deny</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
 </body>
 </html>

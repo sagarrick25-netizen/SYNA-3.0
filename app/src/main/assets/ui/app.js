@@ -1,19 +1,48 @@
+import { ChatController } from "./modules/chat.js";
+import { SettingsController } from "./modules/settings.js";
+import { OrbController } from "./modules/animations.js";
+import { renderMemoryList } from "./modules/memory.js";
+
 const $ = (id) => document.getElementById(id);
 
 let currentSettings = {};
 let isListening = false;
+let chatCtrl = null;
+let settingsCtrl = null;
+let orbCtrl = null;
+let pendingApprovalId = null;
 
 function init() {
+  chatCtrl = new ChatController($("chat-list"));
+  orbCtrl = new OrbController($("orb-canvas"), $("orb-fallback"));
+
   if (typeof SynaBridge === "undefined") {
-    showError("Native bridge unavailable.");
+    chatCtrl.appendMessage("error", "Native bridge unavailable.");
     return;
   }
+
   currentSettings = JSON.parse(SynaBridge.getSettings());
+  orbCtrl.init(Boolean(currentSettings.reducedMotion));
+
+  settingsCtrl = new SettingsController(
+    SynaBridge,
+    (updated) => {
+      currentSettings = updated;
+      refreshKeyBanner();
+    },
+    () => {
+      currentSettings = JSON.parse(SynaBridge.getSettings());
+      $("main-view").classList.add("hidden");
+      $("onboarding-view").classList.remove("hidden");
+    }
+  );
+
   if (!currentSettings.isOnboarded) {
     $("onboarding-view").classList.remove("hidden");
   } else {
     showMainView();
   }
+
   bindEvents();
 }
 
@@ -25,7 +54,7 @@ function showMainView() {
 }
 
 function refreshKeyBanner() {
-  if (!currentSettings.llmApiKey) {
+  if (!currentSettings.hasLlmApiKey) {
     $("key-banner").classList.remove("hidden");
   } else {
     $("key-banner").classList.add("hidden");
@@ -33,28 +62,17 @@ function refreshKeyBanner() {
 }
 
 function loadHistory() {
-  const list = $("chat-list");
-  list.innerHTML = "";
+  chatCtrl.clear();
   const history = JSON.parse(SynaBridge.getChatHistory());
   if (history.length === 0) {
     const name = currentSettings.userName || "Friend";
-    appendMessage("assistant", `Namaste ${name}! Main SYNA 3.0 hoon. Aap mujhse baat kar sakte hain ya phone control karne ke liye koi bhi command de sakte hain.`);
+    chatCtrl.appendMessage(
+      "assistant",
+      `Namaste ${name}! Main SYNA 3.1 hoon. Aap mujhse baat kar sakte hain ya phone control karne ke liye koi bhi command de sakte hain.`
+    );
   } else {
-    history.forEach((m) => appendMessage(m.role, m.content));
+    history.forEach((m) => chatCtrl.appendMessage(m.role, m.content));
   }
-}
-
-function appendMessage(role, text) {
-  const div = document.createElement("div");
-  div.className = `msg ${role}`;
-  div.textContent = text;
-  const list = $("chat-list");
-  list.appendChild(div);
-  list.scrollTop = list.scrollHeight;
-}
-
-function showError(text) {
-  appendMessage("error", text);
 }
 
 function setStatus(text, mode = "idle") {
@@ -63,6 +81,7 @@ function setStatus(text, mode = "idle") {
   dot.classList.remove("busy", "listening");
   if (mode === "busy") dot.classList.add("busy");
   if (mode === "listening") dot.classList.add("listening");
+  if (orbCtrl) orbCtrl.setMode(mode);
 }
 
 function sendCurrentInput() {
@@ -70,54 +89,18 @@ function sendCurrentInput() {
   const text = input.value.trim();
   if (!text) return;
   input.value = "";
-  appendMessage("user", text);
+  chatCtrl.appendMessage("user", text);
   setStatus("Thinking...", "busy");
   SynaBridge.sendMessage(text);
 }
 
-function openSettings() {
-  currentSettings = JSON.parse(SynaBridge.getSettings());
-  $("set-name").value = currentSettings.userName || "";
-  $("set-llm-provider").value = currentSettings.llmProvider || "gemini";
-  $("set-llm-key").value = currentSettings.llmApiKey || "";
-  $("set-llm-model").value = currentSettings.llmModel || "";
-  $("set-mem-provider").value = currentSettings.memoryProvider || "local";
-  $("set-mem-key").value = currentSettings.memoryApiKey || "";
-  $("set-mem-endpoint").value = currentSettings.memoryEndpoint || "";
-  $("set-voice-lang").value = currentSettings.voiceLanguage || "hi-IN";
-  $("set-voice-key").value = currentSettings.voiceApiKey || "";
-  $("set-autospeak").checked = currentSettings.autoSpeak !== false;
-
-  const sys = JSON.parse(SynaBridge.getSystemStatus());
-  $("acc-status").textContent = sys.accessibilityEnabled
-    ? "Enabled (Screen & UI automation ready)"
-    : "Disabled (Tap Enable to grant device control)";
-
-  $("settings-toast").classList.add("hidden");
-  $("settings-modal").classList.remove("hidden");
-}
-
-function openMemory() {
-  const facts = JSON.parse(SynaBridge.getMemories());
-  const box = $("memory-list");
-  box.innerHTML = "";
-  if (facts.length === 0) {
-    box.innerHTML = `<div class="mem-item">No long-term facts saved yet. Talk to SYNA and it will remember important details automatically.</div>`;
-  } else {
-    facts.forEach((f) => {
-      const el = document.createElement("div");
-      el.className = "mem-item";
-      el.innerHTML = `<strong>[${f.category}] ${escapeHtml(f.key)}</strong><br/>${escapeHtml(f.value)}`;
-      box.appendChild(el);
-    });
-  }
+function openMemoryModal(filter = "") {
+  const facts = JSON.parse(SynaBridge.getMemories(filter));
+  renderMemoryList($("memory-list"), facts, (key) => {
+    SynaBridge.deleteMemory(key);
+    openMemoryModal($("mem-search").value.trim());
+  });
   $("memory-modal").classList.remove("hidden");
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-  }[c]));
 }
 
 function bindEvents() {
@@ -130,59 +113,66 @@ function bindEvents() {
     }
     currentSettings = JSON.parse(SynaBridge.getSettings());
     showMainView();
-    if (!currentSettings.llmApiKey) openSettings();
+    if (!currentSettings.hasLlmApiKey) settingsCtrl.open("apikeys");
   };
 
   $("send-btn").onclick = sendCurrentInput;
   $("msg-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") sendCurrentInput();
   });
+  $("msg-input").addEventListener("focus", () => {
+    setTimeout(() => chatCtrl.scrollToBottom(), 180);
+  });
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", () => {
+      chatCtrl.scrollToBottom();
+    });
+  }
 
   $("mic-btn").onclick = () => {
-    if (isListening) {
-      SynaBridge.stopVoice();
-    } else {
-      SynaBridge.startVoice();
-    }
+    if (isListening) SynaBridge.stopVoice();
+    else SynaBridge.startVoice();
   };
 
-  $("settings-btn").onclick = openSettings;
-  $("banner-settings-btn").onclick = openSettings;
-  $("close-settings").onclick = () => $("settings-modal").classList.add("hidden");
+  $("settings-btn").onclick = () => settingsCtrl.open();
+  $("banner-settings-btn").onclick = () => settingsCtrl.open("apikeys");
+  $("close-settings").onclick = () => settingsCtrl.close();
 
-  $("open-acc-btn").onclick = () => SynaBridge.openAccessibilitySettings();
-
-  $("save-settings-btn").onclick = () => {
-    const payload = {
-      userName: $("set-name").value.trim(),
-      llmProvider: $("set-llm-provider").value,
-      llmApiKey: $("set-llm-key").value.trim(),
-      llmModel: $("set-llm-model").value.trim(),
-      memoryProvider: $("set-mem-provider").value,
-      memoryApiKey: $("set-mem-key").value.trim(),
-      memoryEndpoint: $("set-mem-endpoint").value.trim(),
-      voiceLanguage: $("set-voice-lang").value,
-      voiceApiKey: $("set-voice-key").value.trim(),
-      autoSpeak: $("set-autospeak").checked
-    };
-    const res = JSON.parse(SynaBridge.saveSettings(JSON.stringify(payload)));
-    if (res.ok) {
-      currentSettings = res.settings;
-      refreshKeyBanner();
-      const toast = $("settings-toast");
-      toast.textContent = "Settings saved!";
-      toast.classList.remove("hidden");
-      setTimeout(() => $("settings-modal").classList.add("hidden"), 700);
-    }
-  };
-
-  $("memory-btn").onclick = openMemory;
+  $("memory-btn").onclick = () => openMemoryModal();
   $("close-memory").onclick = () => $("memory-modal").classList.add("hidden");
+  $("mem-search").addEventListener("input", (e) => openMemoryModal(e.target.value.trim()));
   $("sync-mem-btn").onclick = () => SynaBridge.syncCloudMemory();
+  $("export-mem-btn").onclick = () => {
+    const json = SynaBridge.exportMemories();
+    if (navigator.clipboard) navigator.clipboard.writeText(json).catch(() => {});
+    chatCtrl.appendMessage("assistant", "Memory snapshot copied to clipboard.");
+    $("memory-modal").classList.add("hidden");
+  };
+  $("mem-add-btn").onclick = () => {
+    const key = $("mem-add-key").value.trim();
+    const val = $("mem-add-val").value.trim();
+    if (!key || !val) return;
+    SynaBridge.saveMemory(JSON.stringify({ category: "user", key, value: val, importance: 7 }));
+    $("mem-add-key").value = "";
+    $("mem-add-val").value = "";
+    openMemoryModal($("mem-search").value.trim());
+  };
   $("clear-chat-btn").onclick = () => {
     SynaBridge.clearChat();
     loadHistory();
     $("memory-modal").classList.add("hidden");
+  };
+
+  $("approve-yes-btn").onclick = () => {
+    if (pendingApprovalId) SynaBridge.resolveActionApproval(pendingApprovalId, true);
+    pendingApprovalId = null;
+    $("approval-modal").classList.add("hidden");
+  };
+  $("approve-no-btn").onclick = () => {
+    if (pendingApprovalId) SynaBridge.resolveActionApproval(pendingApprovalId, false);
+    pendingApprovalId = null;
+    $("approval-modal").classList.add("hidden");
   };
 }
 
@@ -190,11 +180,11 @@ function bindEvents() {
 window.onBrainStatus = (status) => setStatus(status, "busy");
 window.onBrainReply = (reply) => {
   setStatus("Ready", "idle");
-  appendMessage("assistant", reply);
+  chatCtrl.appendMessage("assistant", reply);
 };
 window.onBrainError = (err) => {
   setStatus("Ready", "idle");
-  showError(err);
+  chatCtrl.appendMessage("error", err);
 };
 window.onVoiceState = (state) => {
   if (state === "listening") {
@@ -209,7 +199,7 @@ window.onVoiceState = (state) => {
     isListening = false;
     $("mic-btn").classList.remove("active");
     setStatus("Ready", "idle");
-    showError(state.slice(6));
+    chatCtrl.appendMessage("error", state.slice(6));
   } else {
     isListening = false;
     $("mic-btn").classList.remove("active");
@@ -217,13 +207,29 @@ window.onVoiceState = (state) => {
   }
 };
 window.onVoiceTranscript = (text) => {
-  appendMessage("user", text);
+  chatCtrl.appendMessage("user", text);
   setStatus("Thinking...", "busy");
   SynaBridge.sendMessage(text);
 };
 window.onMemorySync = (res) => {
-  if (res.ok) appendMessage("assistant", `Memory Sync: ${res.message}`);
-  else showError(`Memory Sync Error: ${res.error}`);
+  if (res.ok) chatCtrl.appendMessage("assistant", `Memory Sync: ${res.message}`);
+  else chatCtrl.appendMessage("error", `Memory Sync Error: ${res.error}`);
+};
+window.onProactiveSuggestion = (rec) => {
+  chatCtrl.appendProactiveCard(rec, (msg) => {
+    $("msg-input").value = msg;
+    sendCurrentInput();
+  });
+};
+window.onActionApprovalRequest = (req) => {
+  pendingApprovalId = req.id;
+  $("approval-summary").textContent = req.summary || "SYNA requests permission to execute a sensitive action.";
+  $("approval-modal").classList.remove("hidden");
+};
+window.onKeyboardState = (state) => {
+  if (state && state.open) {
+    chatCtrl.scrollToBottom();
+  }
 };
 
 document.addEventListener("DOMContentLoaded", init);

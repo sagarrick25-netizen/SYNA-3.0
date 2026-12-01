@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SYNA-3.0"
+rootProject.name = "SYNA-3.1"
 include(":app")

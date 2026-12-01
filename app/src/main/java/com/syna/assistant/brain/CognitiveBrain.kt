@@ -1,63 +1,97 @@
 package com.syna.assistant.brain
 
 import com.syna.assistant.bridge.SettingsStore
+import com.syna.assistant.diagnostics.DiagnosticsManager
 import com.syna.assistant.memory.CentralMemory
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 /**
- * Multi-step agentic cognitive engine supporting Gemini and OpenAI-compatible LLM APIs.
+ * Multi-step agentic cognitive engine using AIProviderRouter, TokenManager,
+ * duplicate-action guards, and structured tool verification.
  */
 class CognitiveBrain(
     private val settings: SettingsStore,
     private val memory: CentralMemory,
     private val promptBuilder: PromptBuilder,
-    private val tools: ToolRegistry
+    private val tools: ToolRegistry,
+    private val router: AIProviderRouter,
+    private val tokenManager: TokenManager,
+    private val diagnostics: DiagnosticsManager? = null
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
-
     fun processUserMessage(
         userText: String,
         onStatus: (String) -> Unit
     ): Result<String> {
-        val apiKey = settings.llmApiKey
-        if (apiKey.isBlank()) {
+        val targets = router.resolveTargets()
+        if (targets.isEmpty()) {
             return Result.failure(IllegalStateException("LLM API Key missing. Please add it in Settings."))
         }
 
         memory.appendMessage("user", userText)
         val systemPrompt = promptBuilder.buildSystemPrompt(userText)
-        val history = memory.getRecentMessages(16)
+        val rawHistory = memory.getRecentMessages(18)
 
-        val result = when (settings.llmProvider) {
-            "openai", "groq", "openrouter" -> runOpenAiLoop(systemPrompt, history, apiKey, onStatus)
-            else -> runGeminiLoop(systemPrompt, history, apiKey, onStatus)
+        var lastError: Throwable? = null
+
+        for (target in targets) {
+            val validated = router.validateModelForProvider(target.provider, target.model)
+            if (validated.isFailure) {
+                lastError = validated.exceptionOrNull()
+                continue
+            }
+
+            val outputBudget = tokenManager.resolveOutputBudget(target.provider, settings.maxOutputTokens)
+            val trimmedHistory = tokenManager.trimHistory(rawHistory, systemPrompt, target.provider, outputBudget)
+
+            val res = when (target.provider) {
+                "openai", "groq", "openrouter" -> runOpenAiLoop(
+                    target = target,
+                    systemPrompt = systemPrompt,
+                    history = trimmedHistory,
+                    maxOutputTokens = outputBudget,
+                    onStatus = onStatus
+                )
+                else -> runGeminiLoop(
+                    target = target,
+                    systemPrompt = systemPrompt,
+                    history = trimmedHistory,
+                    maxOutputTokens = outputBudget,
+                    onStatus = onStatus
+                )
+            }
+
+            if (res.isSuccess) {
+                val reply = res.getOrThrow()
+                memory.appendMessage("assistant", reply)
+                return Result.success(reply)
+            }
+
+            lastError = res.exceptionOrNull()
+            val pEx = lastError as? AIProviderRouter.ProviderException
+            val canFallback = pEx != null && pEx.kind in setOf(
+                AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED,
+                AIProviderRouter.ErrorKind.RATE_LIMITED,
+                AIProviderRouter.ErrorKind.PROVIDER_UNAVAILABLE,
+                AIProviderRouter.ErrorKind.INSUFFICIENT_CREDITS
+            )
+            if (!canFallback) break
+            onStatus("Switching fallback provider...")
         }
 
-        result.onSuccess { reply ->
-            memory.appendMessage("assistant", reply)
-        }
-        return result
+        val finalErr = lastError ?: IllegalStateException("AI request failed")
+        diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage")
+        return Result.failure(finalErr)
     }
 
     private fun runGeminiLoop(
+        target: AIProviderRouter.ProviderTarget,
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        apiKey: String,
+        maxOutputTokens: Int,
         onStatus: (String) -> Unit
     ): Result<String> {
-        val model = settings.effectiveModel()
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
-
+        val url = router.endpointFor(target.provider, target.model, target.apiKey)
         val contents = JSONArray()
         for ((role, text) in history) {
             contents.put(JSONObject().apply {
@@ -69,6 +103,7 @@ class CognitiveBrain(
         val toolDecls = JSONArray().put(
             JSONObject().put("functionDeclarations", tools.getGeminiFunctionDeclarations())
         )
+        val executedSignatures = HashSet<String>()
 
         repeat(6) {
             onStatus("Thinking...")
@@ -76,11 +111,17 @@ class CognitiveBrain(
                 put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
                 put("contents", contents)
                 put("tools", toolDecls)
+                put("generationConfig", JSONObject().put("maxOutputTokens", maxOutputTokens))
             }
 
-            val responseJson = postJson(url, payload, emptyMap()).getOrElse { return Result.failure(it) }
+            val responseJson = router.postJsonWithRetry(target.provider, url, payload, emptyMap())
+                .getOrElse { return Result.failure(it) }
+
             val candidates = responseJson.optJSONArray("candidates")
                 ?: return Result.failure(IllegalStateException("No response candidates from Gemini"))
+            if (candidates.length() == 0) {
+                return Result.failure(IllegalStateException("Empty candidates from Gemini"))
+            }
             val contentObj = candidates.getJSONObject(0).optJSONObject("content")
                 ?: return Result.failure(IllegalStateException("Empty content from Gemini"))
 
@@ -109,8 +150,13 @@ class CognitiveBrain(
             for (fc in functionCalls) {
                 val fnName = fc.getString("name")
                 val fnArgs = fc.optJSONObject("args") ?: JSONObject()
-                onStatus("Running $fnName...")
-                val toolOut = tools.execute(fnName, fnArgs)
+                val sig = "$fnName:${fnArgs}"
+                val toolOut = if (!executedSignatures.add(sig)) {
+                    JSONObject().put("ok", false).put("state", "skipped_duplicate").put("error", "Duplicate tool call prevented.")
+                } else {
+                    onStatus("Running $fnName...")
+                    tools.execute(fnName, fnArgs)
+                }
                 responseParts.put(JSONObject().apply {
                     put("functionResponse", JSONObject().apply {
                         put("name", fnName)
@@ -129,16 +175,14 @@ class CognitiveBrain(
     }
 
     private fun runOpenAiLoop(
+        target: AIProviderRouter.ProviderTarget,
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        apiKey: String,
+        maxOutputTokens: Int,
         onStatus: (String) -> Unit
     ): Result<String> {
-        val url = when (settings.llmProvider) {
-            "groq" -> "https://api.groq.com/openai/v1/chat/completions"
-            "openrouter" -> "https://openrouter.ai/api/v1/chat/completions"
-            else -> "https://api.openai.com/v1/chat/completions"
-        }
+        val url = router.endpointFor(target.provider, target.model, target.apiKey)
+        val headers = router.headersFor(target.provider, target.apiKey)
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
@@ -147,19 +191,25 @@ class CognitiveBrain(
             }
         }
         val toolDefs = tools.getOpenAiTools()
-        val headers = mapOf("Authorization" to "Bearer $apiKey")
+        val executedSignatures = HashSet<String>()
 
         repeat(6) {
             onStatus("Thinking...")
             val payload = JSONObject().apply {
-                put("model", settings.effectiveModel())
+                put("model", target.model)
                 put("messages", messages)
                 put("tools", toolDefs)
+                put("max_tokens", maxOutputTokens)
             }
 
-            val responseJson = postJson(url, payload, headers).getOrElse { return Result.failure(it) }
+            val responseJson = router.postJsonWithRetry(target.provider, url, payload, headers)
+                .getOrElse { return Result.failure(it) }
+
             val choices = responseJson.optJSONArray("choices")
-                ?: return Result.failure(IllegalStateException("No choices from LLM"))
+                ?: return Result.failure(IllegalStateException("No choices from ${target.provider}"))
+            if (choices.length() == 0) {
+                return Result.failure(IllegalStateException("Empty choices from ${target.provider}"))
+            }
             val message = choices.getJSONObject(0).getJSONObject("message")
             messages.put(message)
 
@@ -167,7 +217,7 @@ class CognitiveBrain(
             if (toolCalls == null || toolCalls.length() == 0) {
                 val reply = message.optString("content", "").trim()
                 return if (reply.isNotEmpty()) Result.success(reply)
-                else Result.failure(IllegalStateException("Empty reply from LLM"))
+                else Result.failure(IllegalStateException("Empty reply from ${target.provider}"))
             }
 
             for (i in 0 until toolCalls.length()) {
@@ -176,9 +226,14 @@ class CognitiveBrain(
                 val fn = tc.getJSONObject("function")
                 val fnName = fn.getString("name")
                 val fnArgs = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrDefault(JSONObject())
+                val sig = "$fnName:${fnArgs}"
 
-                onStatus("Running $fnName...")
-                val toolOut = tools.execute(fnName, fnArgs)
+                val toolOut = if (!executedSignatures.add(sig)) {
+                    JSONObject().put("ok", false).put("state", "skipped_duplicate").put("error", "Duplicate tool call prevented.")
+                } else {
+                    onStatus("Running $fnName...")
+                    tools.execute(fnName, fnArgs)
+                }
                 messages.put(JSONObject().apply {
                     put("role", "tool")
                     put("tool_call_id", tcId)
@@ -188,31 +243,5 @@ class CognitiveBrain(
         }
 
         return Result.failure(IllegalStateException("Exceeded maximum reasoning steps"))
-    }
-
-    private fun postJson(
-        url: String,
-        payload: JSONObject,
-        headers: Map<String, String>
-    ): Result<JSONObject> {
-        return try {
-            val builder = Request.Builder()
-                .url(url)
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            headers.forEach { (k, v) -> builder.addHeader(k, v) }
-
-            client.newCall(builder.build()).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val errMsg = runCatching {
-                        JSONObject(bodyStr).optJSONObject("error")?.optString("message")
-                    }.getOrNull() ?: "HTTP ${resp.code}"
-                    return Result.failure(IllegalStateException(errMsg))
-                }
-                Result.success(JSONObject(bodyStr))
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
     }
 }

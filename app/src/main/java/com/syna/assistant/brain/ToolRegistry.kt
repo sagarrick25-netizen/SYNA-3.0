@@ -2,38 +2,49 @@ package com.syna.assistant.brain
 
 import com.syna.assistant.control.PhoneController
 import com.syna.assistant.control.SynaAccessibilityService
+import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.intelligence.DeviceIntelligence
+import com.syna.assistant.intelligence.RoutineEngine
 import com.syna.assistant.memory.CentralMemory
 import com.syna.assistant.memory.CloudMemorySync
+import com.syna.assistant.security.ActionApprovalManager
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Defines all device, memory, and automation tools and dispatches tool calls from the Brain.
+ * Defines all device, intelligence, memory, and automation tools with safety approval gates.
  */
 class ToolRegistry(
     private val phone: PhoneController,
     private val memory: CentralMemory,
-    private val cloudSync: CloudMemorySync
+    private val cloudSync: CloudMemorySync,
+    private val deviceIntelligence: DeviceIntelligence,
+    private val routineEngine: RoutineEngine,
+    private val approvalManager: ActionApprovalManager,
+    private val diagnostics: DiagnosticsManager? = null
 ) {
     fun getGeminiFunctionDeclarations(): JSONArray = JSONArray().apply {
         put(decl("open_app", "Open an installed Android app by name.", mapOf("app_name" to ("string" to "Display name of the app, e.g. WhatsApp, YouTube")), listOf("app_name")))
         put(decl("list_installed_apps", "List installed launcher apps on the phone.", emptyMap(), emptyList()))
-        put(decl("get_device_status", "Get current time, battery level, device model, and accessibility status.", emptyMap(), emptyList()))
+        put(decl("get_device_status", "Get current time, battery, storage, network, and accessibility status.", emptyMap(), emptyList()))
+        put(decl("get_notifications_summary", "Get grouped notification counts and importance summary.", emptyMap(), emptyList()))
         put(decl("toggle_flashlight", "Turn the phone flashlight on or off.", mapOf("enable" to ("boolean" to "true to turn on, false to turn off")), listOf("enable")))
         put(decl("set_alarm", "Set an alarm on the phone.", mapOf("hour" to ("integer" to "24-hour format 0-23"), "minute" to ("integer" to "Minute 0-59"), "message" to ("string" to "Alarm label")), listOf("hour", "minute")))
-        put(decl("make_call", "Call or dial a phone number.", mapOf("phone_number" to ("string" to "Phone number to dial")), listOf("phone_number")))
-        put(decl("send_sms", "Open SMS composer with number and message.", mapOf("phone_number" to ("string" to "Recipient number"), "message" to ("string" to "SMS body")), listOf("phone_number", "message")))
+        put(decl("make_call", "Call or dial a phone number (requires user approval).", mapOf("phone_number" to ("string" to "Phone number to dial")), listOf("phone_number")))
+        put(decl("send_sms", "Open SMS composer with number and message (requires user approval).", mapOf("phone_number" to ("string" to "Recipient number"), "message" to ("string" to "SMS body")), listOf("phone_number", "message")))
         put(decl("open_url", "Open a website URL in the browser.", mapOf("url" to ("string" to "Web URL")), listOf("url")))
-        put(decl("open_settings_panel", "Open Android system settings panel (wifi, bluetooth, accessibility, sound, display, general).", mapOf("panel" to ("string" to "Panel name")), listOf("panel")))
+        put(decl("open_settings_panel", "Open Android system settings panel (wifi, bluetooth, accessibility, sound, display, notifications, general).", mapOf("panel" to ("string" to "Panel name")), listOf("panel")))
         put(decl("inspect_screen", "Read visible UI text and clickable elements on the current screen (requires Accessibility).", emptyMap(), emptyList()))
-        put(decl("tap_ui_text", "Tap an on-screen button or text element (requires Accessibility).", mapOf("text" to ("string" to "Visible text or description to tap")), listOf("text")))
-        put(decl("tap_coordinates", "Tap specific X, Y screen coordinates (requires Accessibility).", mapOf("x" to ("number" to "X pixel"), "y" to ("number" to "Y pixel")), listOf("x", "y")))
-        put(decl("type_text", "Type text into the currently focused input box (requires Accessibility).", mapOf("text" to ("string" to "Text to type")), listOf("text")))
+        put(decl("tap_ui_text", "Tap an on-screen button or text element (requires Accessibility & approval).", mapOf("text" to ("string" to "Visible text or description to tap")), listOf("text")))
+        put(decl("tap_coordinates", "Tap specific X, Y screen coordinates (requires Accessibility & approval).", mapOf("x" to ("number" to "X pixel"), "y" to ("number" to "Y pixel")), listOf("x", "y")))
+        put(decl("type_text", "Type text into the currently focused input box (requires Accessibility & approval).", mapOf("text" to ("string" to "Text to type")), listOf("text")))
         put(decl("swipe_screen", "Swipe the screen up, down, left, or right (requires Accessibility).", mapOf("direction" to ("string" to "up, down, left, or right")), listOf("direction")))
         put(decl("system_navigation", "Perform global Android navigation: back, home, recents, notifications, quick_settings.", mapOf("action" to ("string" to "Navigation action")), listOf("action")))
         put(decl("save_memory", "Save an important fact, preference, or note to Central Memory.", mapOf("category" to ("string" to "Category e.g. preference, contact, task"), "key" to ("string" to "Short unique key"), "value" to ("string" to "Fact details"), "importance" to ("integer" to "1 to 10")), listOf("category", "key", "value")))
         put(decl("search_memory", "Search Central Memory for stored facts.", mapOf("query" to ("string" to "Search keyword or empty for top facts")), listOf("query")))
         put(decl("sync_cloud_memory", "Sync Central Memory snapshot to configured Cloud Memory API.", emptyMap(), emptyList()))
+        put(decl("add_routine", "Save a personal routine reminder.", mapOf("title" to ("string" to "Routine title"), "time" to ("string" to "Time e.g. 07:30"), "action_hint" to ("string" to "Optional action note")), listOf("title", "time")))
+        put(decl("get_routines", "List saved personal routines and quiet hours.", emptyMap(), emptyList()))
     }
 
     fun getOpenAiTools(): JSONArray {
@@ -49,13 +60,24 @@ class ToolRegistry(
     }
 
     fun execute(name: String, args: JSONObject): JSONObject {
+        if (approvalManager.isSensitiveAction(name)) {
+            val approved = approvalManager.requestApprovalBlocking(name, args)
+            if (!approved) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("state", "denied")
+                    .put("error", "User declined or timed out approval for '$name'.")
+            }
+        }
+
         return try {
-            when (name) {
+            val result = when (name) {
                 "open_app" -> phone.openApp(args.optString("app_name"))
                 "list_installed_apps" -> JSONObject().put("ok", true).put("apps", phone.listInstalledApps())
-                "get_device_status" -> phone.getDeviceStatus()
+                "get_device_status" -> deviceIntelligence.getSnapshot().put("ok", true)
+                "get_notifications_summary" -> deviceIntelligence.notifications.getSummaryJson().put("ok", true)
                 "toggle_flashlight" -> phone.toggleFlashlight(args.optBoolean("enable", true))
-                "set_alarm" -> phone.setAlarm(args.optInt("hour", 7), args.optInt("minute", 0), args.optString("message", "SYNA 3.0"))
+                "set_alarm" -> phone.setAlarm(args.optInt("hour", 7), args.optInt("minute", 0), args.optString("message", "SYNA 3.1"))
                 "make_call" -> phone.makeCall(args.optString("phone_number"))
                 "send_sms" -> phone.sendSms(args.optString("phone_number"), args.optString("message"))
                 "open_url" -> phone.openUrl(args.optString("url"))
@@ -81,10 +103,26 @@ class ToolRegistry(
                     if (res.isSuccess) JSONObject().put("ok", true).put("status", res.getOrNull())
                     else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "Sync failed")
                 }
+                "add_routine" -> {
+                    val item = routineEngine.addRoutine(
+                        args.optString("title"),
+                        args.optString("time"),
+                        args.optString("action_hint", "")
+                    )
+                    JSONObject().put("ok", true).put("routine", item)
+                }
+                "get_routines" -> routineEngine.getRoutineContextSummary().put("ok", true)
                 else -> JSONObject().put("ok", false).put("error", "Unknown tool: $name")
             }
+            val ok = result.optBoolean("ok", false)
+            result.put("state", if (ok) "executed" else "failed")
+            result
         } catch (e: Exception) {
-            JSONObject().put("ok", false).put("error", e.message ?: "Tool execution failed")
+            diagnostics?.recordThrowable("ToolExecution:$name", e, "ToolRegistry.execute")
+            JSONObject()
+                .put("ok", false)
+                .put("state", "failed")
+                .put("error", e.message ?: "Tool execution failed")
         }
     }
 
@@ -92,7 +130,7 @@ class ToolRegistry(
         val svc = SynaAccessibilityService.instance
             ?: return JSONObject()
                 .put("ok", false)
-                .put("error", "Accessibility Service is not enabled. Ask user to enable 'SYNA 3.0 Device Control' in Accessibility Settings.")
+                .put("error", "Accessibility Service is not enabled. Ask user to enable 'SYNA 3.1 Device Control' in Accessibility Settings.")
         return block(svc)
     }
 

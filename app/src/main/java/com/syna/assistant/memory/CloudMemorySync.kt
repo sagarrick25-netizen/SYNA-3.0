@@ -1,6 +1,8 @@
 package com.syna.assistant.memory
 
 import com.syna.assistant.bridge.SettingsStore
+import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.security.PrivacyController
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -10,11 +12,13 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Optional Cloud Memory adapter supporting Google Drive API or a custom Cloud JSON endpoint.
+ * Optional Cloud Memory adapter supporting Google Drive API (single-file update) or a custom Cloud JSON endpoint.
  */
 class CloudMemorySync(
     private val settings: SettingsStore,
-    private val memory: CentralMemory
+    private val memory: CentralMemory,
+    private val privacy: PrivacyController? = null,
+    private val diagnostics: DiagnosticsManager? = null
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -27,6 +31,11 @@ class CloudMemorySync(
         if (provider == "local" || apiKey.isBlank()) {
             return Result.success("Local central memory active")
         }
+        if (privacy != null && !privacy.allowCloudMemorySync) {
+            return Result.failure(
+                IllegalStateException("Cloud memory sync is disabled in Privacy Controls. Enable it in Settings to sync.")
+            )
+        }
 
         val snapshot = memory.exportSnapshot().toString()
         return try {
@@ -36,11 +45,27 @@ class CloudMemorySync(
                 else -> Result.success("Local central memory active")
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            diagnostics?.recordThrowable("CloudMemorySync", e, "CloudMemorySync.syncUp")
+            Result.failure(IllegalStateException(PrivacyController.sanitizeForLogs(e.message ?: "Sync failed")))
+        }
+    }
+
+    private fun findExistingDriveFileId(bearerToken: String): String? {
+        val searchReq = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files?q=name%3D%27syna3_central_memory.json%27%20and%20trashed%3Dfalse&fields=files(id,modifiedTime)&pageSize=1")
+            .addHeader("Authorization", "Bearer $bearerToken")
+            .get()
+            .build()
+        return client.newCall(searchReq).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val body = resp.body?.string().orEmpty()
+            val files = JSONObject(body).optJSONArray("files") ?: return@use null
+            if (files.length() > 0) files.getJSONObject(0).optString("id") else null
         }
     }
 
     private fun uploadToGoogleDrive(bearerToken: String, jsonContent: String): Result<String> {
+        val existingId = runCatching { findExistingDriveFileId(bearerToken) }.getOrNull()
         val metadata = JSONObject().apply {
             put("name", "syna3_central_memory.json")
             put("mimeType", "application/json")
@@ -48,32 +73,39 @@ class CloudMemorySync(
 
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
-            .addPart(
-                metadata.toRequestBody("application/json; charset=utf-8".toMediaType())
-            )
-            .addPart(
-                jsonContent.toRequestBody("application/json; charset=utf-8".toMediaType())
-            )
+            .addPart(metadata.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .addPart(jsonContent.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        val request = Request.Builder()
-            .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+        val requestBuilder = Request.Builder()
             .addHeader("Authorization", "Bearer $bearerToken")
-            .post(body)
-            .build()
+
+        val request = if (!existingId.isNullOrBlank()) {
+            requestBuilder
+                .url("https://www.googleapis.com/upload/drive/v3/files/$existingId?uploadType=multipart")
+                .patch(body)
+                .build()
+        } else {
+            requestBuilder
+                .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+                .post(body)
+                .build()
+        }
 
         client.newCall(request).execute().use { response ->
             return if (response.isSuccessful) {
-                Result.success("Synced to Google Drive")
+                Result.success(if (existingId != null) "Updated backup in Google Drive" else "Synced to Google Drive")
             } else {
-                Result.failure(IllegalStateException("Drive sync failed (${response.code})"))
+                val msg = "Drive sync failed (${response.code})"
+                diagnostics?.recordError("CloudMemorySync", msg, "uploadToGoogleDrive")
+                Result.failure(IllegalStateException(msg))
             }
         }
     }
 
     private fun uploadToCustomEndpoint(endpoint: String, apiKey: String, jsonContent: String): Result<String> {
-        if (endpoint.isBlank()) {
-            return Result.failure(IllegalArgumentException("Cloud memory endpoint URL is empty"))
+        if (endpoint.isBlank() || !endpoint.startsWith("https://")) {
+            return Result.failure(IllegalArgumentException("Cloud memory endpoint must be a valid HTTPS URL"))
         }
         val request = Request.Builder()
             .url(endpoint)
@@ -86,7 +118,9 @@ class CloudMemorySync(
             return if (response.isSuccessful) {
                 Result.success("Synced to Cloud Memory endpoint")
             } else {
-                Result.failure(IllegalStateException("Cloud sync failed (${response.code})"))
+                val msg = "Cloud sync failed (${response.code})"
+                diagnostics?.recordError("CloudMemorySync", msg, "uploadToCustomEndpoint")
+                Result.failure(IllegalStateException(msg))
             }
         }
     }

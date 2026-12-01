@@ -1,41 +1,58 @@
 package com.syna.assistant.brain
 
 import com.syna.assistant.bridge.SettingsStore
-import com.syna.assistant.control.PhoneController
+import com.syna.assistant.intelligence.DeviceIntelligence
+import com.syna.assistant.intelligence.RoutineEngine
 import com.syna.assistant.memory.CentralMemory
 import org.json.JSONArray
 
 /**
- * Constructs the cognitive system prompt with live device state and Central Memory context.
+ * Constructs the SYNA 3.1 cognitive system prompt with live device intelligence,
+ * routine context, and Central Memory facts.
  */
 class PromptBuilder(
     private val settings: SettingsStore,
     private val memory: CentralMemory,
-    private val phone: PhoneController
+    private val deviceIntelligence: DeviceIntelligence,
+    private val routineEngine: RoutineEngine
 ) {
     fun buildSystemPrompt(userQuery: String): String {
         val userName = settings.userName.ifBlank { "Friend" }
-        val status = phone.getDeviceStatus()
+        val snap = deviceIntelligence.getSnapshot()
+        val bat = snap.optJSONObject("battery")
+        val sto = snap.optJSONObject("storage")
+        val net = snap.optJSONObject("network")
         val relevantFacts = memory.searchFacts(userQuery, 8)
         val coreFacts = memory.searchFacts("", 10)
-
         val memoryLines = mergeUniqueFacts(relevantFacts, coreFacts)
 
         return buildString {
-            appendLine("You are SYNA 3.0, a highly intelligent, Jarvis-class personal AI assistant running directly on ${userName}'s Android phone.")
-            appendLine("Persona & Reasoning:")
-            appendLine("- Think like a sharp, helpful human partner: understand complex multi-step requests, plan cleanly, and execute tools proactively.")
-            appendLine("- Match the user's language naturally (Hindi, Hinglish, or English). Keep spoken/chat replies concise, warm, and clear.")
-            appendLine("- Never pretend an action succeeded if a tool returned an error; explain clearly or try an alternative tool.")
-            appendLine("- When the user shares personal preferences, contacts, routines, or important facts, save them to Central Memory using save_memory.")
-            appendLine("- For on-screen UI automation, call inspect_screen first to see visible elements before tapping or typing.")
+            appendLine("You are SYNA 3.1, a sharp, natural, personal AI assistant running on ${userName}'s Android phone.")
+            appendLine()
+            appendLine("Communication & Personality:")
+            appendLine("- Match the user's language naturally (Hindi, Hinglish, or English). Preferred style: ${settings.preferredLanguage}.")
+            appendLine("- Be direct, warm, natural, and concise by default. Give detailed answers only when requested.")
+            appendLine("- Avoid unnecessary repetition, robotic filler, or repeating permission advice unless asked.")
+            appendLine("- Never invent device stats, battery levels, notifications, or personal facts. Only use verified data from context or tools.")
+            appendLine("- Never claim an action succeeded unless the tool returned ok=true. If a tool was denied or failed, state it honestly.")
+            appendLine("- When the user shares preferences, routines, or important facts, save them with save_memory.")
+            appendLine("- For on-screen UI automation, call inspect_screen first before tapping or typing.")
             appendLine()
             appendLine("Live Device Context:")
-            appendLine("- User Name: $userName")
-            appendLine("- Time: ${status.optString("time")}")
-            appendLine("- Battery: ${status.optInt("batteryPercent")}% (charging=${status.optBoolean("charging")})")
-            appendLine("- Device: ${status.optString("deviceModel")} (Android ${status.optString("androidVersion")})")
-            appendLine("- Accessibility Control Enabled: ${status.optBoolean("accessibilityEnabled")}")
+            appendLine("- User: $userName")
+            appendLine("- Time: ${snap.optString("time")} (Quiet Hours Active: ${routineEngine.isQuietHours()})")
+            if (bat != null) {
+                appendLine("- Battery: ${bat.optInt("percent")}% (charging=${bat.optBoolean("charging")}, source=${bat.optString("chargingSource")})")
+            }
+            if (sto != null) {
+                appendLine("- Storage: ${sto.optInt("usedPercent")}% used (${sto.optDouble("availableGb")} GB free)")
+            }
+            if (net != null) {
+                appendLine("- Network: ${net.optString("connectionType")} (connected=${net.optBoolean("connected")}, internetValidated=${net.optBoolean("internetValidated")})")
+            }
+            appendLine("- Accessibility Control: ${snap.optBoolean("accessibilityEnabled")}")
+            appendLine("- Notifications: ${snap.optString("notificationsSummary")}")
+
             if (memoryLines.isNotEmpty()) {
                 appendLine()
                 appendLine("Central Memory (Known Facts):")

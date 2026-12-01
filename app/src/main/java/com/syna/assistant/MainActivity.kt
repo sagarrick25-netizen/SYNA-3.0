@@ -4,22 +4,49 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.ViewGroup
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.WebViewAssetLoader
+import com.syna.assistant.brain.AIProviderRouter
 import com.syna.assistant.brain.CognitiveBrain
+import com.syna.assistant.brain.ContextEngine
 import com.syna.assistant.brain.PromptBuilder
+import com.syna.assistant.brain.TokenManager
 import com.syna.assistant.brain.ToolRegistry
 import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.bridge.WebAppBridge
 import com.syna.assistant.control.PhoneController
+import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.intelligence.BatteryMonitor
+import com.syna.assistant.intelligence.DeviceIntelligence
+import com.syna.assistant.intelligence.NetworkMonitor
+import com.syna.assistant.intelligence.NotificationIntelligence
+import com.syna.assistant.intelligence.ProactiveScheduler
+import com.syna.assistant.intelligence.RecommendationEngine
+import com.syna.assistant.intelligence.RoutineEngine
+import com.syna.assistant.intelligence.StorageMonitor
 import com.syna.assistant.memory.CentralMemory
 import com.syna.assistant.memory.CloudMemorySync
+import com.syna.assistant.memory.MemoryManager
+import com.syna.assistant.notifications.SynaNotificationListener
+import com.syna.assistant.scheduler.RoutineScheduler
+import com.syna.assistant.security.ActionApprovalManager
+import com.syna.assistant.security.PrivacyController
 import com.syna.assistant.voice.SynaForegroundService
 import com.syna.assistant.voice.VoiceEngine
 import kotlinx.coroutines.CoroutineScope
@@ -30,57 +57,165 @@ import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val ASSET_HOST = "appassets.androidplatform.net"
+        private const val ENTRY_URL = "https://$ASSET_HOST/assets/ui/index.html"
+    }
+
     private lateinit var webView: WebView
     private lateinit var voiceEngine: VoiceEngine
+    private lateinit var routineScheduler: RoutineScheduler
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Single consistent edge-to-edge + system bar + IME inset strategy
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val insetsController = WindowInsetsControllerCompat(window, window.decorView)
+        insetsController.isAppearanceLightStatusBars = false
+        insetsController.isAppearanceLightNavigationBars = false
+
+        val diagnostics = DiagnosticsManager(this)
+        diagnostics.installUncaughtExceptionHandler()
+
         val settings = SettingsStore(this)
+        val privacy = PrivacyController(this)
         val memory = CentralMemory(this)
-        val cloudSync = CloudMemorySync(settings, memory)
+        val cloudSync = CloudMemorySync(settings, memory, privacy, diagnostics)
+        val memoryManager = MemoryManager(memory, cloudSync)
+
         val phone = PhoneController(this)
-        val promptBuilder = PromptBuilder(settings, memory, phone)
-        val toolRegistry = ToolRegistry(phone, memory, cloudSync)
-        val brain = CognitiveBrain(settings, memory, promptBuilder, toolRegistry)
+        val batteryMonitor = BatteryMonitor(this)
+        val storageMonitor = StorageMonitor()
+        val networkMonitor = NetworkMonitor(this)
+        val notificationIntelligence = NotificationIntelligence(this, privacy)
+        SynaNotificationListener.intelligence = notificationIntelligence
+
+        val deviceIntelligence = DeviceIntelligence(
+            context = this,
+            battery = batteryMonitor,
+            storage = storageMonitor,
+            network = networkMonitor,
+            notifications = notificationIntelligence
+        )
+        val routineEngine = RoutineEngine(this, settings)
+        val contextEngine = ContextEngine(settings, deviceIntelligence, routineEngine)
+        val recommendationEngine = RecommendationEngine(settings, contextEngine)
+        val tokenManager = TokenManager()
+        val router = AIProviderRouter(settings, tokenManager, diagnostics)
+
+        val approvalManager = ActionApprovalManager(privacy) { payload ->
+            emitToJs("onActionApprovalRequest", payload.toString())
+        }
+
+        val promptBuilder = PromptBuilder(settings, memory, deviceIntelligence, routineEngine)
+        val toolRegistry = ToolRegistry(
+            phone = phone,
+            memory = memory,
+            cloudSync = cloudSync,
+            deviceIntelligence = deviceIntelligence,
+            routineEngine = routineEngine,
+            approvalManager = approvalManager,
+            diagnostics = diagnostics
+        )
+        val brain = CognitiveBrain(
+            settings = settings,
+            memory = memory,
+            promptBuilder = promptBuilder,
+            tools = toolRegistry,
+            router = router,
+            tokenManager = tokenManager,
+            diagnostics = diagnostics
+        )
+
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
 
         webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#060913"))
             this.settings.javaScriptEnabled = true
             this.settings.domStorageEnabled = true
-            webViewClient = WebViewClient()
+            this.settings.allowFileAccess = false
+            this.settings.allowContentAccess = false
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    // Keep privileged WebView locked to local app assets only
+                    return request.url.host != ASSET_HOST
+                }
+            }
             webChromeClient = WebChromeClient()
         }
 
         voiceEngine = VoiceEngine(
             context = this,
             settings = settings,
-            onTranscript = { text ->
-                emitToJs("onVoiceTranscript", JSONObject.quote(text))
-            },
-            onVoiceState = { state ->
-                emitToJs("onVoiceState", JSONObject.quote(state))
-            }
+            onTranscript = { text -> emitToJs("onVoiceTranscript", JSONObject.quote(text)) },
+            onVoiceState = { state -> emitToJs("onVoiceState", JSONObject.quote(state)) },
+            diagnostics = diagnostics
         )
 
+        val proactiveScheduler = ProactiveScheduler(privacy, routineEngine, recommendationEngine) { rec ->
+            emitToJs("onProactiveSuggestion", rec.toString())
+        }
+        routineScheduler = RoutineScheduler(routineEngine, proactiveScheduler)
+
         val bridge = WebAppBridge(
+            context = this,
             settings = settings,
-            memory = memory,
-            cloudSync = cloudSync,
+            privacy = privacy,
+            memoryManager = memoryManager,
             brain = brain,
+            router = router,
             phone = phone,
             voice = voiceEngine,
+            deviceIntelligence = deviceIntelligence,
+            routineEngine = routineEngine,
+            recommendationEngine = recommendationEngine,
+            approvalManager = approvalManager,
+            diagnostics = diagnostics,
             scope = scope,
             emitEvent = ::emitToJs
         )
 
         webView.addJavascriptInterface(bridge, "SynaBridge")
-        setContentView(webView)
-        webView.loadUrl("file:///android_asset/ui/index.html")
+
+        val rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#060913"))
+            addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
+            val sysBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            val bottom = maxOf(sysBars.bottom, ime.bottom)
+            view.setPadding(sysBars.left, sysBars.top, sysBars.right, bottom)
+            emitToJs("onKeyboardState", JSONObject().put("open", ime.bottom > 0).put("height", ime.bottom).toString())
+            WindowInsetsCompat.CONSUMED
+        }
+
+        setContentView(rootContainer)
+        webView.loadUrl(ENTRY_URL)
 
         requestRuntimePermissions()
         startAssistantService()
+        routineScheduler.start()
     }
 
     private fun emitToJs(fnName: String, jsonArg: String) {
@@ -116,6 +251,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::routineScheduler.isInitialized) routineScheduler.stop()
         voiceEngine.destroy()
         scope.cancel()
         super.onDestroy()

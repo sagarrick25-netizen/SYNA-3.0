@@ -9,9 +9,10 @@ import org.json.JSONObject
 
 /**
  * Local SQLite Central Memory storing episodic conversation history and semantic long-term facts.
+ * Preserves all existing user data across schema upgrades.
  */
 class CentralMemory(context: Context) :
-    SQLiteOpenHelper(context, "syna_central_memory.db", null, 1) {
+    SQLiteOpenHelper(context, "syna_central_memory.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -22,6 +23,7 @@ class CentralMemory(context: Context) :
                 mem_key TEXT NOT NULL UNIQUE,
                 mem_value TEXT NOT NULL,
                 importance INTEGER DEFAULT 5,
+                pinned INTEGER DEFAULT 0,
                 updated_at INTEGER NOT NULL
             )
             """.trimIndent()
@@ -39,18 +41,24 @@ class CentralMemory(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS memories")
-        db.execSQL("DROP TABLE IF EXISTS messages")
-        onCreate(db)
+        if (oldVersion < 2) {
+            runCatching {
+                db.execSQL("ALTER TABLE memories ADD COLUMN pinned INTEGER DEFAULT 0")
+            }
+        }
     }
 
-    fun saveFact(category: String, key: String, value: String, importance: Int = 5) {
+    fun saveFact(category: String, key: String, value: String, importance: Int = 5, pinned: Boolean = false) {
+        val cleanKey = key.trim()
+        val cleanVal = value.trim()
+        if (cleanKey.isEmpty() || cleanVal.isEmpty()) return
         val now = System.currentTimeMillis()
         val cv = ContentValues().apply {
             put("category", category.trim().ifEmpty { "general" })
-            put("mem_key", key.trim())
-            put("mem_value", value.trim())
+            put("mem_key", cleanKey)
+            put("mem_value", cleanVal)
             put("importance", importance.coerceIn(1, 10))
+            put("pinned", if (pinned) 1 else 0)
             put("updated_at", now)
         }
         writableDatabase.insertWithOnConflict("memories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -61,11 +69,11 @@ class CentralMemory(context: Context) :
         val sql: String
         val args: Array<String>
         if (query.isBlank()) {
-            sql = "SELECT category, mem_key, mem_value, importance, updated_at FROM memories ORDER BY importance DESC, updated_at DESC LIMIT ?"
+            sql = "SELECT category, mem_key, mem_value, importance, pinned, updated_at FROM memories ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?"
             args = arrayOf(limit.toString())
         } else {
             val like = "%${query.trim()}%"
-            sql = "SELECT category, mem_key, mem_value, importance, updated_at FROM memories WHERE mem_key LIKE ? OR mem_value LIKE ? OR category LIKE ? ORDER BY importance DESC, updated_at DESC LIMIT ?"
+            sql = "SELECT category, mem_key, mem_value, importance, pinned, updated_at FROM memories WHERE mem_key LIKE ? OR mem_value LIKE ? OR category LIKE ? ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?"
             args = arrayOf(like, like, like, limit.toString())
         }
         readableDatabase.rawQuery(sql, args).use { cursor ->
@@ -76,7 +84,8 @@ class CentralMemory(context: Context) :
                         put("key", cursor.getString(1))
                         put("value", cursor.getString(2))
                         put("importance", cursor.getInt(3))
-                        put("updatedAt", cursor.getLong(4))
+                        put("pinned", cursor.getInt(4) == 1)
+                        put("updatedAt", cursor.getLong(5))
                     }
                 )
             }
@@ -87,6 +96,10 @@ class CentralMemory(context: Context) :
     fun deleteFact(key: String): Boolean {
         val deleted = writableDatabase.delete("memories", "mem_key = ?", arrayOf(key.trim()))
         return deleted > 0
+    }
+
+    fun clearAllFacts() {
+        writableDatabase.delete("memories", null, null)
     }
 
     fun appendMessage(role: String, content: String) {
@@ -116,8 +129,9 @@ class CentralMemory(context: Context) :
     }
 
     fun exportSnapshot(): JSONObject = JSONObject().apply {
+        put("version", 2)
         put("exportedAt", System.currentTimeMillis())
-        put("facts", searchFacts("", 200))
+        put("facts", searchFacts("", 500))
     }
 
     fun importSnapshot(snapshot: JSONObject): Int {
@@ -129,10 +143,11 @@ class CentralMemory(context: Context) :
             val value = item.optString("value")
             if (key.isNotBlank() && value.isNotBlank()) {
                 saveFact(
-                    item.optString("category", "general"),
-                    key,
-                    value,
-                    item.optInt("importance", 5)
+                    category = item.optString("category", "general"),
+                    key = key,
+                    value = value,
+                    importance = item.optInt("importance", 5),
+                    pinned = item.optBoolean("pinned", false)
                 )
                 count++
             }

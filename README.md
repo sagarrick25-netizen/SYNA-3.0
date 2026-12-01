@@ -1,15 +1,17 @@
-# SYNA 3.0
+# SYNA 3.1 — Personal Android AI Assistant
 
-A modular, Jarvis-class Android AI Assistant built with Kotlin, WebView (HTML/CSS/JS), SQLite Central Memory, Cloud Memory Sync, and Android Accessibility Device Control—designed to build directly into an APK via GitHub Actions without needing a PC.
+SYNA 3.1 is a modular, privacy-first, Jarvis-class Android AI assistant built with **Kotlin**, **Android WebView (`WebViewAssetLoader`)**, **WebGL GLSL Shaders**, **SQLite Central Memory**, and **On-Device Intelligence**.
 
-## Architecture
-- **Cognitive Brain (`brain/`)**: Multi-step ReAct agentic loop supporting Google Gemini, OpenAI, Groq, and OpenRouter with native function/tool calling.
-- **Central Memory (`memory/`)**: Persistent local SQLite episodic & semantic memory (`CentralMemory`) with optional Cloud Sync (`CloudMemorySync` for Google Drive API or custom REST endpoints).
-- **Phone Control (`control/`)**: `PhoneController` (app launcher, alarms, calls, SMS, flashlight, system settings) + `SynaAccessibilityService` (screen inspection, UI element tapping, typing, swiping, global navigation).
-- **Voice & Background (`voice/`)**: Android `SpeechRecognizer` (Hindi/Hinglish/English) + `TextToSpeech` + `SynaForegroundService`.
-- **Modern UI (`assets/ui/`)**: Onboarding (Name → Start), Dual/Multi-API Key Settings, Central Memory viewer, and live voice/chat interface.
+## Key Upgrades in 3.1
+- **Status Bar & Keyboard Fix**: Single `WindowInsetsCompat` (`systemBars` + `ime`) inset strategy keeps the SYNA header pinned below the status bar while only the chat viewport and composer adapt to the keyboard.
+- **Premium Modular Frontend**: Dark navy/cyan glassmorphism, WebGL GLSL orb (`orb.vert` / `orb.frag`) with CSS reduced-motion fallback, safe Markdown rendering, copy actions, and 16-section Settings.
+- **AI Provider Router & Token Manager**: Model validation, provider-specific token budgets, HTTP 429 daily quota vs rate-limit classification, exponential backoff, and automatic fallback.
+- **Advanced Personal Intelligence**: Battery, Storage, Network, Notification Listener (`SynaNotificationListener`), Routine Engine, Context Engine, Recommendation Engine, and Proactive Scheduler.
+- **Security & Privacy**: Android Keystore AES-256-GCM secret storage (`SecureStorage`), masked API keys in UI, cleartext HTTP disabled, backup exclusions, log redaction, and explicit approval gates for sensitive actions.
+- **Diagnostics**: Centralized `DiagnosticsManager` with uncaught exception capture and structured error viewer.
 
-## Building the APK on GitHub Actions
-1. Open the **Actions** tab in this GitHub repository.
-2. Select **Build SYNA 3.0 APK** (runs automatically on every push to `main`).
-3. Download the `SYNA-3.0-debug-apk` artifact and install `app-debug.apk` on your Android phone.
+## Documentation
+- [Architecture](docs/ARCHITECTURE.md)
+- [Permissions](docs/PERMISSIONS.md)
+- [Security](docs/SECURITY.md)
+- [Build Guide](docs/BUILD_GUIDE.md)
