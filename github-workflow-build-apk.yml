@@ -1,4 +1,4 @@
-name: Build SYNA 3.O APK
+name: Build SYNA 3.0 APK
 
 on:
   push:
@@ -29,9 +29,9 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
-      - name: Upload SYNA 3.O APK Artifact
+      - name: Upload SYNA 3.0 APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SYNA-3.O-debug-apk
+          name: SYNA-3.0-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
