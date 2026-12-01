@@ -1,0 +1,121 @@
+package com.syna.assistant.brain
+
+import com.syna.assistant.control.PhoneController
+import com.syna.assistant.control.SynaAccessibilityService
+import com.syna.assistant.memory.CentralMemory
+import com.syna.assistant.memory.CloudMemorySync
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Defines all device, memory, and automation tools and dispatches tool calls from the Brain.
+ */
+class ToolRegistry(
+    private val phone: PhoneController,
+    private val memory: CentralMemory,
+    private val cloudSync: CloudMemorySync
+) {
+    fun getGeminiFunctionDeclarations(): JSONArray = JSONArray().apply {
+        put(decl("open_app", "Open an installed Android app by name.", mapOf("app_name" to ("string" to "Display name of the app, e.g. WhatsApp, YouTube")), listOf("app_name")))
+        put(decl("list_installed_apps", "List installed launcher apps on the phone.", emptyMap(), emptyList()))
+        put(decl("get_device_status", "Get current time, battery level, device model, and accessibility status.", emptyMap(), emptyList()))
+        put(decl("toggle_flashlight", "Turn the phone flashlight on or off.", mapOf("enable" to ("boolean" to "true to turn on, false to turn off")), listOf("enable")))
+        put(decl("set_alarm", "Set an alarm on the phone.", mapOf("hour" to ("integer" to "24-hour format 0-23"), "minute" to ("integer" to "Minute 0-59"), "message" to ("string" to "Alarm label")), listOf("hour", "minute")))
+        put(decl("make_call", "Call or dial a phone number.", mapOf("phone_number" to ("string" to "Phone number to dial")), listOf("phone_number")))
+        put(decl("send_sms", "Open SMS composer with number and message.", mapOf("phone_number" to ("string" to "Recipient number"), "message" to ("string" to "SMS body")), listOf("phone_number", "message")))
+        put(decl("open_url", "Open a website URL in the browser.", mapOf("url" to ("string" to "Web URL")), listOf("url")))
+        put(decl("open_settings_panel", "Open Android system settings panel (wifi, bluetooth, accessibility, sound, display, general).", mapOf("panel" to ("string" to "Panel name")), listOf("panel")))
+        put(decl("inspect_screen", "Read visible UI text and clickable elements on the current screen (requires Accessibility).", emptyMap(), emptyList()))
+        put(decl("tap_ui_text", "Tap an on-screen button or text element (requires Accessibility).", mapOf("text" to ("string" to "Visible text or description to tap")), listOf("text")))
+        put(decl("tap_coordinates", "Tap specific X, Y screen coordinates (requires Accessibility).", mapOf("x" to ("number" to "X pixel"), "y" to ("number" to "Y pixel")), listOf("x", "y")))
+        put(decl("type_text", "Type text into the currently focused input box (requires Accessibility).", mapOf("text" to ("string" to "Text to type")), listOf("text")))
+        put(decl("swipe_screen", "Swipe the screen up, down, left, or right (requires Accessibility).", mapOf("direction" to ("string" to "up, down, left, or right")), listOf("direction")))
+        put(decl("system_navigation", "Perform global Android navigation: back, home, recents, notifications, quick_settings.", mapOf("action" to ("string" to "Navigation action")), listOf("action")))
+        put(decl("save_memory", "Save an important fact, preference, or note to Central Memory.", mapOf("category" to ("string" to "Category e.g. preference, contact, task"), "key" to ("string" to "Short unique key"), "value" to ("string" to "Fact details"), "importance" to ("integer" to "1 to 10")), listOf("category", "key", "value")))
+        put(decl("search_memory", "Search Central Memory for stored facts.", mapOf("query" to ("string" to "Search keyword or empty for top facts")), listOf("query")))
+        put(decl("sync_cloud_memory", "Sync Central Memory snapshot to configured Cloud Memory API.", emptyMap(), emptyList()))
+    }
+
+    fun getOpenAiTools(): JSONArray {
+        val decls = getGeminiFunctionDeclarations()
+        return JSONArray().apply {
+            for (i in 0 until decls.length()) {
+                put(JSONObject().apply {
+                    put("type", "function")
+                    put("function", decls.getJSONObject(i))
+                })
+            }
+        }
+    }
+
+    fun execute(name: String, args: JSONObject): JSONObject {
+        return try {
+            when (name) {
+                "open_app" -> phone.openApp(args.optString("app_name"))
+                "list_installed_apps" -> JSONObject().put("ok", true).put("apps", phone.listInstalledApps())
+                "get_device_status" -> phone.getDeviceStatus()
+                "toggle_flashlight" -> phone.toggleFlashlight(args.optBoolean("enable", true))
+                "set_alarm" -> phone.setAlarm(args.optInt("hour", 7), args.optInt("minute", 0), args.optString("message", "SYNA 3.0"))
+                "make_call" -> phone.makeCall(args.optString("phone_number"))
+                "send_sms" -> phone.sendSms(args.optString("phone_number"), args.optString("message"))
+                "open_url" -> phone.openUrl(args.optString("url"))
+                "open_settings_panel" -> phone.openSettingsPanel(args.optString("panel", "general"))
+                "inspect_screen" -> withAccessibility { it.dumpScreenElements().let { els -> JSONObject().put("ok", true).put("elements", els) } }
+                "tap_ui_text" -> withAccessibility { JSONObject().put("ok", it.clickByText(args.optString("text"))) }
+                "tap_coordinates" -> withAccessibility { JSONObject().put("ok", it.tapCoordinates(args.optDouble("x").toFloat(), args.optDouble("y").toFloat())) }
+                "type_text" -> withAccessibility { JSONObject().put("ok", it.typeText(args.optString("text"))) }
+                "swipe_screen" -> withAccessibility { JSONObject().put("ok", it.swipe(args.optString("direction", "up"))) }
+                "system_navigation" -> withAccessibility { JSONObject().put("ok", it.performSystemAction(args.optString("action", "home"))) }
+                "save_memory" -> {
+                    memory.saveFact(
+                        args.optString("category", "general"),
+                        args.optString("key"),
+                        args.optString("value"),
+                        args.optInt("importance", 5)
+                    )
+                    JSONObject().put("ok", true).put("saved", args.optString("key"))
+                }
+                "search_memory" -> JSONObject().put("ok", true).put("facts", memory.searchFacts(args.optString("query")))
+                "sync_cloud_memory" -> {
+                    val res = cloudSync.syncUp()
+                    if (res.isSuccess) JSONObject().put("ok", true).put("status", res.getOrNull())
+                    else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "Sync failed")
+                }
+                else -> JSONObject().put("ok", false).put("error", "Unknown tool: $name")
+            }
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "Tool execution failed")
+        }
+    }
+
+    private inline fun withAccessibility(block: (SynaAccessibilityService) -> JSONObject): JSONObject {
+        val svc = SynaAccessibilityService.instance
+            ?: return JSONObject()
+                .put("ok", false)
+                .put("error", "Accessibility Service is not enabled. Ask user to enable 'SYNA 3.0 Device Control' in Accessibility Settings.")
+        return block(svc)
+    }
+
+    private fun decl(
+        name: String,
+        description: String,
+        props: Map<String, Pair<String, String>>,
+        required: List<String>
+    ): JSONObject {
+        val properties = JSONObject()
+        props.forEach { (k, v) ->
+            properties.put(k, JSONObject().put("type", v.first).put("description", v.second))
+        }
+        return JSONObject().apply {
+            put("name", name)
+            put("description", description)
+            put("parameters", JSONObject().apply {
+                put("type", "object")
+                put("properties", properties)
+                if (required.isNotEmpty()) {
+                    put("required", JSONArray(required))
+                }
+            })
+        }
+    }
+}

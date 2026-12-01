@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SYNA 3.0</string>
+    <string name="accessibility_service_label">SYNA 3.0 Device Control</string>
+    <string name="accessibility_service_description">Allows SYNA 3.0 to read on-screen UI, tap buttons, scroll, and automate phone tasks on your command.</string>
+</resources>

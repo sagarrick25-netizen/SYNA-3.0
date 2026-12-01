@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>SYNA 3.0</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Onboarding View -->
+  <section id="onboarding-view" class="view hidden">
+    <div class="onboard-card">
+      <div class="orb-wrap">
+        <div class="orb"></div>
+      </div>
+      <h1>SYNA 3.0</h1>
+      <p class="subtitle">Your intelligent Jarvis-class phone assistant. Enter your name to begin.</p>
+      <input id="onboard-name" type="text" placeholder="Your Name (e.g. Sagar)" autocomplete="off" />
+      <button id="start-btn" class="primary-btn">Start</button>
+    </div>
+  </section>
+
+  <!-- Main Chat & Voice View -->
+  <section id="main-view" class="view hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="status-dot"></span>
+        <div>
+          <div class="brand-title">SYNA 3.0</div>
+          <div class="brand-status" id="status-text">Ready</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button id="memory-btn" class="icon-btn" title="Central Memory">Memory</button>
+        <button id="settings-btn" class="icon-btn" title="Settings">Settings</button>
+      </div>
+    </header>
+
+    <div id="key-banner" class="banner hidden">
+      <span>Add your LLM API Key in Settings to activate SYNA's Brain.</span>
+      <button id="banner-settings-btn" class="mini-btn">Open Settings</button>
+    </div>
+
+    <main id="chat-list" class="chat-list"></main>
+
+    <footer class="composer">
+      <button id="mic-btn" class="mic-btn" title="Speak">
+        <span class="mic-ring"></span>
+        <span class="mic-label">MIC</span>
+      </button>
+      <input id="msg-input" type="text" placeholder="Ask SYNA or give a phone command..." autocomplete="off" />
+      <button id="send-btn" class="send-btn">Send</button>
+    </footer>
+  </section>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>SYNA 3.0 Settings</h2>
+        <button id="close-settings" class="close-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <label>Your Name</label>
+        <input id="set-name" type="text" placeholder="Your Name" />
+
+        <div class="section-label">1. AI Brain (LLM API Key)</div>
+        <label>Provider</label>
+        <select id="set-llm-provider">
+          <option value="gemini">Google Gemini</option>
+          <option value="openai">OpenAI</option>
+          <option value="groq">Groq</option>
+          <option value="openrouter">OpenRouter</option>
+        </select>
+        <label>LLM API Key</label>
+        <input id="set-llm-key" type="password" placeholder="Paste Gemini / OpenAI / Groq API Key" />
+        <label>Model (Optional)</label>
+        <input id="set-llm-model" type="text" placeholder="Default: gemini-2.0-flash / gpt-4o-mini" />
+
+        <div class="section-label">2. Central Memory (Cloud API Key)</div>
+        <label>Memory Storage</label>
+        <select id="set-mem-provider">
+          <option value="local">Local SQLite Only</option>
+          <option value="google_drive">Google Drive API</option>
+          <option value="custom_rest">Custom Cloud REST API</option>
+        </select>
+        <label>Cloud Memory API Key / Token</label>
+        <input id="set-mem-key" type="password" placeholder="Drive OAuth Token or Cloud API Key" />
+        <label>Custom Endpoint URL (if Custom REST)</label>
+        <input id="set-mem-endpoint" type="text" placeholder="https://api.example.com/memory" />
+
+        <div class="section-label">3. Voice &amp; Phone Control</div>
+        <label>Voice Language</label>
+        <select id="set-voice-lang">
+          <option value="hi-IN">Hindi / Hinglish (hi-IN)</option>
+          <option value="en-IN">English India (en-IN)</option>
+          <option value="en-US">English US (en-US)</option>
+        </select>
+        <label>Optional Voice API Key</label>
+        <input id="set-voice-key" type="password" placeholder="Optional Cloud TTS Key (Native TTS built-in)" />
+        <label class="checkbox-row">
+          <input id="set-autospeak" type="checkbox" checked />
+          <span>Speak replies aloud automatically</span>
+        </label>
+
+        <div class="control-box">
+          <div>
+            <div class="control-title">Full Phone Control</div>
+            <div class="control-sub" id="acc-status">Checking Accessibility...</div>
+          </div>
+          <button id="open-acc-btn" class="mini-btn">Enable</button>
+        </div>
+
+        <button id="save-settings-btn" class="primary-btn">Save &amp; Apply</button>
+        <div id="settings-toast" class="toast hidden"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Memory Modal -->
+  <div id="memory-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Central Memory</h2>
+        <button id="close-memory" class="close-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="mem-actions">
+          <button id="sync-mem-btn" class="mini-btn">Sync Cloud</button>
+          <button id="clear-chat-btn" class="mini-btn danger">Clear Chat</button>
+        </div>
+        <div id="memory-list" class="memory-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
