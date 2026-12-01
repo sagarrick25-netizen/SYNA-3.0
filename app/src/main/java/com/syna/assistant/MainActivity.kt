@@ -47,8 +47,8 @@ class MainActivity : AppCompatActivity() {
         val brain = CognitiveBrain(settings, memory, promptBuilder, toolRegistry)
 
         webView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
+            this.settings.javaScriptEnabled = true
+            this.settings.domStorageEnabled = true
             webViewClient = WebViewClient()
             webChromeClient = WebChromeClient()
         }
