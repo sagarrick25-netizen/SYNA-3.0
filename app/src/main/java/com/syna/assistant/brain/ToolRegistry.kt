@@ -82,12 +82,12 @@ class ToolRegistry(
                 "send_sms" -> phone.sendSms(args.optString("phone_number"), args.optString("message"))
                 "open_url" -> phone.openUrl(args.optString("url"))
                 "open_settings_panel" -> phone.openSettingsPanel(args.optString("panel", "general"))
-                "inspect_screen" -> withAccessibility { it.dumpScreenElements().let { els -> JSONObject().put("ok", true).put("elements", els) } }
-                "tap_ui_text" -> withAccessibility { JSONObject().put("ok", it.clickByText(args.optString("text"))) }
-                "tap_coordinates" -> withAccessibility { JSONObject().put("ok", it.tapCoordinates(args.optDouble("x").toFloat(), args.optDouble("y").toFloat())) }
-                "type_text" -> withAccessibility { JSONObject().put("ok", it.typeText(args.optString("text"))) }
-                "swipe_screen" -> withAccessibility { JSONObject().put("ok", it.swipe(args.optString("direction", "up"))) }
-                "system_navigation" -> withAccessibility { JSONObject().put("ok", it.performSystemAction(args.optString("action", "home"))) }
+                "inspect_screen" -> withAccessibility { it.dumpScreenElements() }
+                "tap_ui_text" -> withAccessibility { it.clickByText(args.optString("text")) }
+                "tap_coordinates" -> withAccessibility { it.tapCoordinates(args.optDouble("x").toFloat(), args.optDouble("y").toFloat()) }
+                "type_text" -> withAccessibility { it.typeText(args.optString("text")) }
+                "swipe_screen" -> withAccessibility { it.swipe(args.optString("direction", "up")) }
+                "system_navigation" -> withAccessibility { it.performSystemAction(args.optString("action", "home")) }
                 "save_memory" -> {
                     memory.saveFact(
                         args.optString("category", "general"),

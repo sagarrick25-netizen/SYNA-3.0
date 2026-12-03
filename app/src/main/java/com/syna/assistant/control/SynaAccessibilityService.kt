@@ -5,6 +5,8 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
@@ -39,11 +41,11 @@ class SynaAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun dumpScreenElements(maxItems: Int = 40): JSONArray {
+    fun dumpScreenElements(maxItems: Int = 40): JSONObject {
         val result = JSONArray()
-        val root = rootInActiveWindow ?: return result
+        val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window").put("elements", result)
         traverse(root, result, maxItems)
-        return result
+        return JSONObject().put("ok", true).put("elements", result)
     }
 
     private fun traverse(node: AccessibilityNodeInfo?, out: JSONArray, maxItems: Int) {
@@ -69,19 +71,26 @@ class SynaAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun clickByText(query: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val target = findNodeByText(root, query.trim().lowercase()) ?: return false
+    fun clickByText(query: String): JSONObject {
+        val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window")
+        val target = findNodeByText(root, query.trim().lowercase()) ?: return JSONObject().put("ok", false).put("error", "Element not found: $query")
+        
+        // Try to find clickable ancestor
         var current: AccessibilityNodeInfo? = target
         while (current != null) {
             if (current.isClickable) {
-                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                val success = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                return JSONObject().put("ok", success).put("detail", if (success) "Clicked via ACTION_CLICK" else "ACTION_CLICK failed")
             }
             current = current.parent
         }
+        
+        // Fallback to coordinate tap
         val rect = Rect()
         target.getBoundsInScreen(rect)
-        return tapCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+        val tapResult = tapCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+        val success = tapResult.optBoolean("ok", false)
+        return JSONObject().put("ok", success).put("detail", if (success) "Tapped coordinates" else "Coordinate tap failed")
     }
 
     private fun findNodeByText(node: AccessibilityNodeInfo?, query: String): AccessibilityNodeInfo? {
@@ -98,15 +107,16 @@ class SynaAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun typeText(text: String): Boolean {
-        val root = rootInActiveWindow ?: return false
+    fun typeText(text: String): JSONObject {
+        val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window")
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findFirstEditable(root)
-            ?: return false
+            ?: return JSONObject().put("ok", false).put("error", "No editable field found")
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val success = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return JSONObject().put("ok", success).put("detail", if (success) "Text entered" else "ACTION_SET_TEXT failed")
     }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -119,15 +129,44 @@ class SynaAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun tapCoordinates(x: Float, y: Float): Boolean {
+    fun tapCoordinates(x: Float, y: Float): JSONObject {
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
             .build()
-        return dispatchGesture(gesture, null, null)
+        
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var success = false
+        var detail = ""
+        
+        val dispatched = dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription) {
+                success = true
+                detail = "Tap at ($x, $y) completed"
+                latch.countDown()
+            }
+            
+            override fun onCancelled(gestureDescription: GestureDescription) {
+                success = false
+                detail = "Tap at ($x, $y) cancelled"
+                latch.countDown()
+            }
+        }, Handler(Looper.getMainLooper()))
+        
+        if (!dispatched) {
+            return JSONObject().put("ok", false).put("error", "Failed to dispatch tap gesture")
+        }
+        
+        try {
+            latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        
+        return JSONObject().put("ok", success).put("detail", detail)
     }
 
-    fun swipe(direction: String): Boolean {
+    fun swipe(direction: String): JSONObject {
         val dm = resources.displayMetrics
         val cx = dm.widthPixels / 2f
         val cy = dm.heightPixels / 2f
@@ -149,23 +188,56 @@ class SynaAccessibilityService : AccessibilityService() {
                 path.moveTo(dm.widthPixels * 0.2f, cy)
                 path.lineTo(dm.widthPixels * 0.8f, cy)
             }
-            else -> return false
+            else -> return JSONObject().put("ok", false).put("error", "Invalid direction: $direction")
         }
+        
+        // Use a latch to verify gesture completion
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var success = false
+        var detail = ""
+        
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 280L))
             .build()
-        return dispatchGesture(gesture, null, null)
+        
+        val dispatched = dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription) {
+                success = true
+                detail = "Swipe $direction completed"
+                latch.countDown()
+            }
+            
+            override fun onCancelled(gestureDescription: GestureDescription) {
+                success = false
+                detail = "Swipe $direction cancelled"
+                latch.countDown()
+            }
+        }, Handler(Looper.getMainLooper()))
+        
+        if (!dispatched) {
+            return JSONObject().put("ok", false).put("error", "Failed to dispatch gesture")
+        }
+        
+        // Wait briefly for result
+        try {
+            latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        
+        return JSONObject().put("ok", success).put("detail", detail)
     }
 
-    fun performSystemAction(action: String): Boolean {
+    fun performSystemAction(action: String): JSONObject {
         val code = when (action.lowercase()) {
             "back" -> GLOBAL_ACTION_BACK
             "home" -> GLOBAL_ACTION_HOME
             "recents" -> GLOBAL_ACTION_RECENTS
             "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
             "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
-            else -> return false
+            else -> return JSONObject().put("ok", false).put("error", "Unknown action: $action")
         }
-        return performGlobalAction(code)
+        val success = performGlobalAction(code)
+        return JSONObject().put("ok", success).put("detail", if (success) "Performed $action" else "$action failed")
     }
 }

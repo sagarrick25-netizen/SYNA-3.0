@@ -112,13 +112,17 @@ class CentralMemory(context: Context) :
     }
 
     fun getRecentMessages(limit: Int = 16): List<Pair<String, String>> {
-        val list = mutableListOf<Pair<String, String>>()
+        return getRecentMessagesWithTimestamps(limit).map { (role, content, _) -> role to content }
+    }
+
+    fun getRecentMessagesWithTimestamps(limit: Int = 16): List<Triple<String, String, Long>> {
+        val list = mutableListOf<Triple<String, String, Long>>()
         readableDatabase.rawQuery(
-            "SELECT role, content FROM messages ORDER BY id DESC LIMIT ?",
+            "SELECT role, content, timestamp FROM messages ORDER BY id DESC LIMIT ?",
             arrayOf(limit.toString())
         ).use { cursor ->
             while (cursor.moveToNext()) {
-                list.add(cursor.getString(0) to cursor.getString(1))
+                list.add(Triple(cursor.getString(0), cursor.getString(1), cursor.getLong(2)))
             }
         }
         return list.reversed()

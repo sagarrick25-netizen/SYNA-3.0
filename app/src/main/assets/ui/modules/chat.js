@@ -9,6 +9,51 @@ export function escapeHtml(str) {
 }
 
 /**
+ * Normalize text for TTS: strip Markdown syntax, handle emojis, preserve meaningful content.
+ * Does not modify the original text - returns a speech-friendly version.
+ */
+export function normalizeForSpeech(text) {
+  if (!text) return "";
+  let t = String(text);
+  
+  // Remove Markdown formatting but keep the text content
+  t = t.replace(/\*\*([^*]+)\*\*/g, "$1");           // **bold** -> bold
+  t = t.replace(/\*([^*]+)\*/g, "$1");               // *italic* -> italic
+  t = t.replace(/`([^`]+)`/g, "$1");                 // `code` -> code
+  t = t.replace(/```[\w]*\n?([\s\S]*?)```/g, "$1");  // code blocks
+  t = t.replace(/^#{1,6}\s+/gm, "");                 // headings
+  t = t.replace(/^\s*[-*+]\s+/gm, "");               // list bullets
+  t = t.replace(/^\s*\d+\.\s+/gm, "");               // numbered lists
+  t = t.replace(/^\s*>\s+/gm, "");                   // blockquotes
+  t = t.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");     // [link](url) -> link text
+  
+  // Handle emojis: replace common decorative ones with empty, keep meaningful ones as words
+  const emojiMap = {
+    "😊": "smile", "😀": "smile", "😄": "smile", "😁": "grin",
+    "😂": "laugh", "🤣": "laugh", "😍": "love", "😘": "kiss",
+    "👍": "thumbs up", "👎": "thumbs down", "👏": "clap",
+    "🙏": "prayer", "🎉": "celebration", "🔥": "fire",
+    "✨": "sparkles", "💡": "idea", "⚡": "lightning",
+    "📱": "phone", "💻": "laptop", "🖥️": "computer",
+    "❤️": "heart", "🧡": "orange heart", "💛": "yellow heart",
+    "💚": "green heart", "💙": "blue heart", "💜": "purple heart",
+    "🤔": "thinking", "😎": "cool", "😴": "sleeping",
+    "😭": "crying", "😡": "angry", "😱": "screaming",
+    "🤷": "shrug", "👌": "ok", "✅": "check", "❌": "cross",
+    "⚠️": "warning", "ℹ️": "info", "🔔": "bell", "🔕": "mute"
+  };
+  
+  t = t.replace(/[\u{1F300}-\u{1F9FF}]/gu, (match) => {
+    return emojiMap[match] || "";  // Remove unmapped emojis silently
+  });
+  
+  // Clean up extra whitespace
+  t = t.replace(/\s+/g, " ").trim();
+  
+  return t;
+}
+
+/**
  * Safe Markdown renderer supporting code blocks, inline code, bold, italic, and bullet lists.
  * Escapes HTML before applying formatting to prevent XSS.
  */
@@ -53,7 +98,16 @@ export class ChatController {
     });
   }
 
-  appendMessage(role, text) {
+  formatTimestamp(ts) {
+    if (!ts) return "";
+    try {
+      const date = new Date(ts);
+      if (isNaN(date.getTime())) return "";
+      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch { return ""; }
+  }
+
+  appendMessage(role, text, timestamp = null) {
     const wrap = document.createElement("div");
     wrap.className = `msg-wrap ${role}`;
 
@@ -65,9 +119,18 @@ export class ChatController {
       bubble.textContent = text;
     }
 
+    // Add timestamp if provided
+    const ts = this.formatTimestamp(timestamp);
+    if (ts) {
+      const timeEl = document.createElement("span");
+      timeEl.className = "msg-time";
+      timeEl.textContent = ts;
+      bubble.appendChild(timeEl);
+    }
+
     wrap.appendChild(bubble);
 
-    if (role === "assistant" || role === "user") {
+    if (role === "assistant" || role === "user" || role === "error") {
       const actions = document.createElement("div");
       actions.className = "msg-actions";
       const copyBtn = document.createElement("button");
@@ -91,15 +154,40 @@ export class ChatController {
   appendProactiveCard(rec, onAsk) {
     const card = document.createElement("div");
     card.className = "proactive-card";
-    card.innerHTML = `
+    
+    const contentDiv = document.createElement("div");
+    contentDiv.innerHTML = `
       <div class="proactive-tag">SYNA Insight (${escapeHtml(rec.mode || "RECOMMEND")})</div>
       <div class="proactive-text">${escapeHtml(rec.message || "")}</div>
     `;
-    const btn = document.createElement("button");
-    btn.className = "mini-btn";
-    btn.textContent = "Ask SYNA";
-    btn.onclick = () => onAsk(rec.message);
-    card.appendChild(btn);
+    card.appendChild(contentDiv);
+    
+    const btnRow = document.createElement("div");
+    btnRow.style.display = "flex";
+    btnRow.style.gap = "8px";
+    btnRow.style.marginTop = "8px";
+    
+    const askBtn = document.createElement("button");
+    askBtn.className = "mini-btn";
+    askBtn.textContent = "Ask SYNA";
+    askBtn.onclick = () => onAsk(rec.message);
+    btnRow.appendChild(askBtn);
+    
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "copy-btn";
+    copyBtn.style.padding = "2px 8px";
+    copyBtn.style.fontSize = "11px";
+    copyBtn.textContent = "Copy";
+    copyBtn.onclick = () => {
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(rec.message || "").catch(() => {});
+      }
+      copyBtn.textContent = "Copied";
+      setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
+    };
+    btnRow.appendChild(copyBtn);
+    
+    card.appendChild(btnRow);
     this.listEl.appendChild(card);
     this.scrollToBottom();
   }

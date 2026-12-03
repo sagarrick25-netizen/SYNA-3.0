@@ -79,6 +79,10 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("auto_speak", true)
         set(value) = prefs.edit().putBoolean("auto_speak", value).apply()
 
+    var wakeWordEnabled: Boolean
+        get() = prefs.getBoolean("wake_word_enabled", false)
+        set(value) = prefs.edit().putBoolean("wake_word_enabled", value).apply()
+
     var reducedMotion: Boolean
         get() = prefs.getBoolean("reduced_motion", false)
         set(value) = prefs.edit().putBoolean("reduced_motion", value).apply()
@@ -115,6 +119,37 @@ class SettingsStore(context: Context) {
         else -> "gemini-2.0-flash"
     }
 
+    fun getModelSuggestions(provider: String): List<String> = when (provider.lowercase()) {
+        "gemini" -> listOf(
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-1.5-flash",
+            "gemini-1.5-flash-8b",
+            "gemini-1.5-pro"
+        )
+        "openai" -> listOf(
+            "gpt-4o-mini",
+            "gpt-4o",
+            "gpt-4-turbo",
+            "gpt-3.5-turbo"
+        )
+        "groq" -> listOf(
+            "llama-3.3-70b-versatile",
+            "llama-3.1-70b-versatile",
+            "llama-3.1-8b-instant",
+            "mixtral-8x7b-32768",
+            "gemma2-9b-it"
+        )
+        "openrouter" -> listOf(
+            "google/gemini-2.0-flash-001",
+            "google/gemini-2.0-flash-lite-001",
+            "anthropic/claude-3.5-sonnet",
+            "openai/gpt-4o-mini",
+            "meta-llama/llama-3.3-70b-instruct"
+        )
+        else -> emptyList()
+    }
+
     fun hasRequiredKeys(): Boolean = llmApiKey.isNotBlank()
 
     /**
@@ -139,6 +174,7 @@ class SettingsStore(context: Context) {
         put("voiceLanguage", voiceLanguage)
         put("preferredLanguage", preferredLanguage)
         put("autoSpeak", autoSpeak)
+        put("wakeWordEnabled", wakeWordEnabled)
         put("reducedMotion", reducedMotion)
         put("soundEffects", soundEffects)
         put("vibrationFeedback", vibrationFeedback)
@@ -175,6 +211,7 @@ class SettingsStore(context: Context) {
         if (json.has("voiceLanguage")) voiceLanguage = json.optString("voiceLanguage", voiceLanguage)
         if (json.has("preferredLanguage")) preferredLanguage = json.optString("preferredLanguage", preferredLanguage)
         if (json.has("autoSpeak")) autoSpeak = json.optBoolean("autoSpeak", autoSpeak)
+        if (json.has("wakeWordEnabled")) wakeWordEnabled = json.optBoolean("wakeWordEnabled", wakeWordEnabled)
         if (json.has("reducedMotion")) reducedMotion = json.optBoolean("reducedMotion", reducedMotion)
         if (json.has("soundEffects")) soundEffects = json.optBoolean("soundEffects", soundEffects)
         if (json.has("vibrationFeedback")) vibrationFeedback = json.optBoolean("vibrationFeedback", vibrationFeedback)

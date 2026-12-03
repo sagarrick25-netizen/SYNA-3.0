@@ -144,11 +144,30 @@ export class SettingsController {
         this.detailEl.innerHTML = `
           <label>Active Provider: <strong>${escapeHtml(s.llmProvider)}</strong></label>
           <label>Model ID (Leave blank for safe default: ${escapeHtml(PROVIDER_DEFAULT_MODELS[s.llmProvider] || "gemini-2.0-flash")})</label>
-          <input id="s-model" type="text" value="${escapeHtml(s.llmModel || "")}" placeholder="${escapeHtml(PROVIDER_DEFAULT_MODELS[s.llmProvider] || "")}" />
-          <label>Max Output Tokens (256 - 4096)</label>
+          <div class="model-input-row">
+            <input id="s-model" type="text" value="${escapeHtml(s.llmModel || "")}" placeholder="${escapeHtml(PROVIDER_DEFAULT_MODELS[s.llmProvider] || "")}" list="model-suggestions" />
+            <datalist id="model-suggestions"></datalist>
+          </div>
+          <div class="control-sub" id="s-model-hint"></div>
+          <label>Max Output Tokens (256 - 8192)</label>
           <input id="s-tokens" type="number" min="256" max="8192" value="${s.maxOutputTokens || 1024}" />
           <button id="s-save-btn" class="primary-btn">Save Model Config</button>
         `;
+        // Load model suggestions
+        try {
+          const suggestions = JSON.parse(this.bridge.getModelSuggestions(s.llmProvider));
+          const datalist = this.detailEl.querySelector("#model-suggestions");
+          suggestions.forEach(m => {
+            const opt = document.createElement("option");
+            opt.value = m;
+            datalist.appendChild(opt);
+          });
+          this.detailEl.querySelector("#s-model-hint").textContent = suggestions.length 
+            ? `Suggested: ${suggestions.join(", ")}` 
+            : "Enter any valid model ID for this provider";
+        } catch (e) {
+          this.detailEl.querySelector("#s-model-hint").textContent = "Enter a valid model ID";
+        }
         this.detailEl.querySelector("#s-save-btn").onclick = () => this.savePatch({
           llmModel: this.detailEl.querySelector("#s-model").value.trim(),
           maxOutputTokens: Number(this.detailEl.querySelector("#s-tokens").value) || 1024
@@ -190,11 +209,22 @@ export class SettingsController {
             <input id="s-autospeak" type="checkbox" ${s.autoSpeak ? "checked" : ""} />
             <span>Speak replies aloud automatically</span>
           </label>
+          <div class="control-box">
+            <div>
+              <div class="control-title">Wake Word ("Hey SYNA")</div>
+              <div class="control-sub">Foreground-only wake word detection. Uses microphone only while SYNA is open.</div>
+            </div>
+            <label class="checkbox-row" style="margin-top:8px">
+              <input id="s-wakeword" type="checkbox" ${s.wakeWordEnabled ? "checked" : ""} />
+              <span>Enable "Hey SYNA" wake word detection</span>
+            </label>
+          </div>
           <button id="s-save-btn" class="primary-btn">Save Voice Settings</button>
         `;
         this.detailEl.querySelector("#s-save-btn").onclick = () => this.savePatch({
           voiceLanguage: this.detailEl.querySelector("#s-vlang").value,
-          autoSpeak: this.detailEl.querySelector("#s-autospeak").checked
+          autoSpeak: this.detailEl.querySelector("#s-autospeak").checked,
+          wakeWordEnabled: this.detailEl.querySelector("#s-wakeword").checked
         });
         break;
 

@@ -67,7 +67,7 @@ class AIProviderRouter(
                 ProviderException(ErrorKind.INVALID_MODEL, "Invalid model ID format: '$clean'.", provider)
             )
         }
-        // Reject known invalid / mismatched model patterns
+        // Reject known invalid patterns
         val lower = clean.lowercase()
         if (lower.contains("hydrogen")) {
             return Result.failure(
@@ -84,7 +84,7 @@ class AIProviderRouter(
                     return Result.failure(
                         ProviderException(
                             ErrorKind.INVALID_MODEL,
-                            "Direct Google Gemini does not accept slashed OpenRouter model IDs ('$clean'). Use e.g. 'gemini-2.0-flash'.",
+                            "Google Gemini does not accept slashed model IDs ('$clean'). Use format like 'gemini-2.0-flash'.",
                             provider
                         )
                     )
@@ -95,7 +95,7 @@ class AIProviderRouter(
                     return Result.failure(
                         ProviderException(
                             ErrorKind.INVALID_MODEL,
-                            "OpenAI provider does not accept '$clean'. Use e.g. 'gpt-4o-mini'.",
+                            "OpenAI does not accept '$clean'. Use format like 'gpt-4o-mini'.",
                             provider
                         )
                     )
@@ -113,6 +113,7 @@ class AIProviderRouter(
                 }
             }
         }
+        // Allow custom models - validation happens at API call time
         return Result.success(clean)
     }
 

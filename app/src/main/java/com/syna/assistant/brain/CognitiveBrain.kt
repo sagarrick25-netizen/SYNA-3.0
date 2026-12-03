@@ -142,8 +142,11 @@ class CognitiveBrain(
 
             if (functionCalls.isEmpty()) {
                 val finalText = textParts.toString().trim()
-                return if (finalText.isNotEmpty()) Result.success(finalText)
-                else Result.failure(IllegalStateException("Empty reply from Gemini"))
+                // Handle explicit null/"null" from API
+                if (finalText.isEmpty() || finalText.equals("null", ignoreCase = true)) {
+                    return Result.failure(IllegalStateException("Empty reply from Gemini"))
+                }
+                return Result.success(finalText)
             }
 
             val responseParts = JSONArray()
@@ -216,8 +219,11 @@ class CognitiveBrain(
             val toolCalls = message.optJSONArray("tool_calls")
             if (toolCalls == null || toolCalls.length() == 0) {
                 val reply = message.optString("content", "").trim()
-                return if (reply.isNotEmpty()) Result.success(reply)
-                else Result.failure(IllegalStateException("Empty reply from ${target.provider}"))
+                // Handle explicit null/"null" from API
+                if (reply.isEmpty() || reply.equals("null", ignoreCase = true)) {
+                    return Result.failure(IllegalStateException("Empty reply from ${target.provider}"))
+                }
+                return Result.success(reply)
             }
 
             for (i in 0 until toolCalls.length()) {

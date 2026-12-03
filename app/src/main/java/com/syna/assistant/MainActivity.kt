@@ -64,6 +64,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var voiceEngine: VoiceEngine
+    private lateinit var bridge: WebAppBridge
     private lateinit var routineScheduler: RoutineScheduler
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -170,7 +171,7 @@ class MainActivity : AppCompatActivity() {
         }
         routineScheduler = RoutineScheduler(routineEngine, proactiveScheduler)
 
-        val bridge = WebAppBridge(
+        bridge = WebAppBridge(
             context = this,
             settings = settings,
             privacy = privacy,
@@ -247,6 +248,20 @@ class MainActivity : AppCompatActivity() {
             startForegroundService(svcIntent)
         } else {
             startService(svcIntent)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Stop wake word detection when app leaves foreground
+        bridge.stopWakeWord()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Restart wake word detection if enabled and app returns to foreground
+        if (bridge.isWakeWordEnabled()) {
+            bridge.startWakeWord()
         }
     }
 

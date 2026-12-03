@@ -14,6 +14,8 @@ import com.syna.assistant.notifications.SynaNotificationListener
 import com.syna.assistant.security.ActionApprovalManager
 import com.syna.assistant.security.PrivacyController
 import com.syna.assistant.voice.VoiceEngine
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,6 +43,9 @@ class WebAppBridge(
     private val scope: CoroutineScope,
     private val emitEvent: (String, String) -> Unit
 ) {
+    // Track pending messages to prevent duplicates on retry
+    private val pendingMessages = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @JavascriptInterface
     fun getSettings(): String = settings.toJson().toString()
@@ -100,16 +105,45 @@ class WebAppBridge(
     fun sendMessage(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        
+        // Generate a simple message ID based on content hash + timestamp
+        val msgId = "${clean.hashCode()}_${System.currentTimeMillis()}"
+        
+        // Prevent duplicate processing of identical rapid messages
+        if (pendingMessages.putIfAbsent(msgId, true) != null) {
+            return
+        }
+        
         scope.launch(Dispatchers.IO) {
-            val res = brain.processUserMessage(clean) { status ->
-                emitEvent("onBrainStatus", JSONObject.quote(status))
-            }
-            res.onSuccess { reply ->
-                emitEvent("onBrainReply", JSONObject.quote(reply))
-                voice.speak(reply)
-            }.onFailure { err ->
-                val msg = err.message ?: "Brain error"
-                emitEvent("onBrainError", JSONObject.quote(msg))
+            try {
+                val res = brain.processUserMessage(clean) { status ->
+                    emitEvent("onBrainStatus", JSONObject.quote(status))
+                }
+                res.onSuccess { reply ->
+                    // Validate reply before sending to UI
+                    val safeReply = if (reply.isEmpty() || reply.equals("null", ignoreCase = true)) {
+                        "SYNA could not generate a response. Please try again."
+                    } else {
+                        reply
+                    }
+                    emitEvent("onBrainReply", JSONObject.quote(safeReply))
+                    voice.speak(safeReply)
+                }.onFailure { err ->
+                    val msg = err.message ?: "Brain error"
+                    // User-friendly error mapping
+                    val friendlyMsg = when {
+                        msg.contains("API Key", ignoreCase = true) -> "Invalid or missing API key. Please check Settings."
+                        msg.contains("quota", ignoreCase = true) || msg.contains("rate limit", ignoreCase = true) -> "Rate limit reached. Try again later or switch providers."
+                        msg.contains("model", ignoreCase = true) -> "Model not available. Please select a valid model in Settings."
+                        msg.contains("network", ignoreCase = true) || msg.contains("timeout", ignoreCase = true) -> "Network error. Please check your connection."
+                        else -> "SYNA could not generate a response. Please try again."
+                    }
+                    emitEvent("onBrainError", JSONObject.quote(friendlyMsg))
+                    diagnostics?.recordThrowable("WebAppBridge.sendMessage", err, "sendMessage")
+                }
+            } finally {
+                // Clean up after a delay to allow rapid retries of different messages
+                mainHandler.postDelayed({ pendingMessages.remove(msgId) }, 2000)
             }
         }
     }
@@ -126,6 +160,22 @@ class WebAppBridge(
         for ((role, content) in memoryManager.central.getRecentMessages(50)) {
             arr.put(JSONObject().put("role", role).put("content", content))
         }
+        return arr.toString()
+    }
+
+    @JavascriptInterface
+    fun getChatHistoryWithTimestamps(): String {
+        val arr = JSONArray()
+        for ((role, content, timestamp) in memoryManager.central.getRecentMessagesWithTimestamps(50)) {
+            arr.put(JSONObject().put("role", role).put("content", content).put("timestamp", timestamp))
+        }
+        return arr.toString()
+    }
+
+    @JavascriptInterface
+    fun getModelSuggestions(provider: String): String {
+        val arr = JSONArray()
+        settings.getModelSuggestions(provider).forEach { arr.put(it) }
         return arr.toString()
     }
 
@@ -183,6 +233,17 @@ class WebAppBridge(
 
     @JavascriptInterface
     fun stopSpeaking() = voice.stopSpeaking()
+
+    @JavascriptInterface
+    fun startWakeWord() = voice.startWakeWordDetection()
+
+    @JavascriptInterface
+    fun stopWakeWord() = voice.stopWakeWordDetection()
+
+    @JavascriptInterface
+    fun isWakeWordActive(): Boolean = voice.isWakeWordActive()
+
+    fun isWakeWordEnabled(): Boolean = settings.wakeWordEnabled
 
     @JavascriptInterface
     fun getSystemStatus(): String {

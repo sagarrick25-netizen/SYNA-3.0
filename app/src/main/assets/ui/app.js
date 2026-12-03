@@ -7,6 +7,7 @@ const $ = (id) => document.getElementById(id);
 
 let currentSettings = {};
 let isListening = false;
+let wakeWordActive = false;
 let chatCtrl = null;
 let settingsCtrl = null;
 let orbCtrl = null;
@@ -23,12 +24,24 @@ function init() {
 
   currentSettings = JSON.parse(SynaBridge.getSettings());
   orbCtrl.init(Boolean(currentSettings.reducedMotion));
+  
+  // Initialize wake word if enabled
+  if (currentSettings.wakeWordEnabled) {
+    SynaBridge.startWakeWord();
+  }
 
   settingsCtrl = new SettingsController(
     SynaBridge,
     (updated) => {
+      const prevWakeWord = currentSettings.wakeWordEnabled;
       currentSettings = updated;
       refreshKeyBanner();
+      // Handle wake word setting change
+      if (updated.wakeWordEnabled && !prevWakeWord) {
+        SynaBridge.startWakeWord();
+      } else if (!updated.wakeWordEnabled && prevWakeWord) {
+        SynaBridge.stopWakeWord();
+      }
     },
     () => {
       currentSettings = JSON.parse(SynaBridge.getSettings());
@@ -63,7 +76,7 @@ function refreshKeyBanner() {
 
 function loadHistory() {
   chatCtrl.clear();
-  const history = JSON.parse(SynaBridge.getChatHistory());
+  const history = JSON.parse(SynaBridge.getChatHistoryWithTimestamps());
   if (history.length === 0) {
     const name = currentSettings.userName || "Friend";
     chatCtrl.appendMessage(
@@ -71,7 +84,7 @@ function loadHistory() {
       `Namaste ${name}! Main SYNA 3.1 hoon. Aap mujhse baat kar sakte hain ya phone control karne ke liye koi bhi command de sakte hain.`
     );
   } else {
-    history.forEach((m) => chatCtrl.appendMessage(m.role, m.content));
+    history.forEach((m) => chatCtrl.appendMessage(m.role, m.content, m.timestamp));
   }
 }
 
@@ -89,7 +102,7 @@ function sendCurrentInput() {
   const text = input.value.trim();
   if (!text) return;
   input.value = "";
-  chatCtrl.appendMessage("user", text);
+  chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
   SynaBridge.sendMessage(text);
 }
@@ -180,7 +193,7 @@ function bindEvents() {
 window.onBrainStatus = (status) => setStatus(status, "busy");
 window.onBrainReply = (reply) => {
   setStatus("Ready", "idle");
-  chatCtrl.appendMessage("assistant", reply);
+  chatCtrl.appendMessage("assistant", reply, Date.now());
 };
 window.onBrainError = (err) => {
   setStatus("Ready", "idle");
@@ -195,8 +208,12 @@ window.onVoiceState = (state) => {
     isListening = false;
     $("mic-btn").classList.remove("active");
     setStatus("Processing voice...", "busy");
+  } else if (state === "wake_word_detected") {
+    // Silent wake word activation - visual indicator only, no spoken announcement
+    setStatus("Listening...", "listening");
   } else if (state.startsWith("error:")) {
     isListening = false;
+    wakeWordActive = false;
     $("mic-btn").classList.remove("active");
     setStatus("Ready", "idle");
     chatCtrl.appendMessage("error", state.slice(6));
@@ -207,7 +224,7 @@ window.onVoiceState = (state) => {
   }
 };
 window.onVoiceTranscript = (text) => {
-  chatCtrl.appendMessage("user", text);
+  chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
   SynaBridge.sendMessage(text);
 };
@@ -231,5 +248,23 @@ window.onKeyboardState = (state) => {
     chatCtrl.scrollToBottom();
   }
 };
+
+// Global error handlers for stability
+window.addEventListener("error", (e) => {
+  try {
+    SynaBridge?.getDiagnostics?.();
+  } catch (_) {}
+  // Log to diagnostics via bridge if available
+  const msg = e.error?.message || e.message || "Unknown JS error";
+  const stack = e.error?.stack || "";
+  console.error("[SYNA JS Error]", msg, stack);
+});
+
+window.addEventListener("unhandledrejection", (e) => {
+  const msg = e.reason?.message || String(e.reason) || "Unhandled Promise rejection";
+  const stack = e.reason?.stack || "";
+  console.error("[SYNA Unhandled Rejection]", msg, stack);
+  e.preventDefault(); // Prevent default browser handling
+});
 
 document.addEventListener("DOMContentLoaded", init);
