@@ -45,18 +45,44 @@ class VoiceEngine(
     private var wakeWordThread: Thread? = null
     private val WAKE_WORD = "hey syna"
     private val WAKE_WORD_ALT = "hi syna"
+    private val WAKE_CONFIRMATION = "Yes sir."
     private val SAMPLE_RATE = 16000
     private val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
     private val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
     private val FRAME_SIZE = 512 // ~32ms at 16kHz
     private val ENERGY_THRESHOLD = 400.0 // Energy threshold for voice activity detection
     private val VERIFICATION_MAX_RESULTS = 3
+    
+    // Wake word state machine
+    private enum class WakeWordState { IDLE, VERIFYING, CONFIRMED, COMMAND_LISTENING }
+    private val wakeWordState = AtomicReference(WakeWordState.IDLE)
+    private val ttsUtteranceId = "syna_wake_confirm"
+    
+    // Track if we're in a command session (after wake word confirmed)
+    private var commandSessionActive = AtomicBoolean(false)
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             ttsReady = (status == TextToSpeech.SUCCESS)
             if (ttsReady) {
                 tts?.language = Locale.forLanguageTag(settings.voiceLanguage)
+                tts?.setOnUtteranceCompletedListener { utteranceId ->
+                    if (utteranceId == ttsUtteranceId) {
+                        // Wake word confirmation ("Yes sir") finished speaking
+                        // Start command recognition
+                        wakeWordState.set(WakeWordState.COMMAND_LISTENING)
+                        mainHandler.post { startCommandListening() }
+                    } else if (commandSessionActive.get()) {
+                        // AI response TTS finished — re-arm wake word detection
+                        commandSessionActive.set(false)
+                        wakeWordState.set(WakeWordState.IDLE)
+                        mainHandler.postDelayed({
+                            if (settings.wakeWordEnabled && !wakeWordActive.get()) {
+                                startWakeWordDetection()
+                            }
+                        }, 1000)
+                    }
+                }
             }
         }
     }
@@ -125,10 +151,39 @@ class VoiceEngine(
         if (!settings.autoSpeak || text.isBlank()) return
         mainHandler.post {
             if (ttsReady) {
-                tts?.language = Locale.forLanguageTag(settings.voiceLanguage)
-                val speechText = normalizeForSpeech(text)
-                if (speechText.isNotBlank()) {
-                    tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, null, "syna31_tts")
+                try {
+                    tts?.language = Locale.forLanguageTag(settings.voiceLanguage)
+                    val speechText = normalizeForSpeechSafe(text)
+                    if (speechText.isNotBlank()) {
+                        commandSessionActive.set(true)
+                        tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, null, "syna31_tts")
+                    }
+                } catch (e: Exception) {
+                    diagnostics?.recordThrowable("TTS", e, "VoiceEngine.speak")
+                    // TTS failure must never crash the app — response is already shown in chat
+                }
+            }
+        }
+    }
+
+    /**
+     * Force-speak text regardless of autoSpeak setting, with an utterance ID for completion tracking.
+     * Used for wake word confirmation ("Yes sir").
+     */
+    fun speakForce(text: String, utteranceId: String) {
+        if (text.isBlank()) return
+        mainHandler.post {
+            if (ttsReady) {
+                try {
+                    tts?.language = Locale.forLanguageTag(settings.voiceLanguage)
+                    val speechText = normalizeForSpeechSafe(text)
+                    if (speechText.isNotBlank()) {
+                        val params = HashMap<String, String>()
+                        params[TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID] = utteranceId
+                        tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, params)
+                    }
+                } catch (e: Exception) {
+                    diagnostics?.recordThrowable("TTS", e, "VoiceEngine.speakForce")
                 }
             }
         }
@@ -136,6 +191,14 @@ class VoiceEngine(
 
     fun stopSpeaking() {
         mainHandler.post { tts?.stop() }
+    }
+
+    /**
+     * Safe wrapper around normalizeForSpeech that never throws.
+     * Returns the original text if normalization fails for any reason.
+     */
+    private fun normalizeForSpeechSafe(text: String): String {
+        return runCatching { normalizeForSpeech(text) }.getOrDefault(text)
     }
 
     /**
@@ -175,7 +238,9 @@ class VoiceEngine(
         emojiMap.forEach { (emoji, word) -> t = t.replace(emoji, word) }
         
         // Remove any remaining emoji characters (Unicode range for emojis)
-        t = Pattern.compile("[\\u{1F300}-\\u{1F9FF}]", Pattern.UNICODE_CHARACTER_CLASS).matcher(t).replaceAll("")
+        // Note: UNICODE_CHARACTER_CLASS flag is not supported on Android Java runtime.
+        // Use inline Unicode property escape instead, which is supported on Android API 24+.
+        t = Pattern.compile("\\p{Emoji}").matcher(t).replaceAll("")
         
         // Clean up extra whitespace
         t = Pattern.compile("\\s+").matcher(t).replaceAll(" ").trim()
@@ -312,25 +377,20 @@ class VoiceEngine(
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()?.trim()?.lowercase() ?: ""
                 val detected = text.contains(WAKE_WORD) || text.contains(WAKE_WORD_ALT)
-                if (detected && wakeWordActive.get()) {
+                if (detected && wakeWordState.get() == WakeWordState.VERIFYING) {
+                    wakeWordState.set(WakeWordState.CONFIRMED)
                     wakeWordActive.set(false)
-                    onVoiceState("wake_word_detected")
-                    // Start full voice recognition for command
-                    mainHandler.postDelayed({ startListening() }, 200)
+                    // Speak "Yes sir" confirmation, then start command listening on TTS completion
+                    speakForce(WAKE_CONFIRMATION, ttsUtteranceId)
                 } else if (wakeWordActive.get()) {
                     mainHandler.post { startWakeWordAudioLoop() }
                 }
             }
             
+            // Partial results are NOT used for wake word confirmation —
+            // this prevents arbitrary speech like "Hey" from triggering activation.
             override fun onPartialResults(partialResults: Bundle?) {
-                val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val text = matches?.firstOrNull()?.trim()?.lowercase() ?: ""
-                if ((text.contains(WAKE_WORD) || text.contains(WAKE_WORD_ALT)) && wakeWordActive.get()) {
-                    verifier.destroy()
-                    wakeWordActive.set(false)
-                    onVoiceState("wake_word_detected")
-                    mainHandler.postDelayed({ startListening() }, 200)
-                }
+                // Intentionally empty — only final results confirm the wake word
             }
             
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -358,10 +418,22 @@ class VoiceEngine(
         if (!wakeWordActive.get()) return
         mainHandler.post { startWakeWordDetection() }
     }
+
+    /**
+     * Start command recognition after wake word confirmation ("Yes sir") has been spoken.
+     * The command transcript flows through onTranscript → JavaScript → AI pipeline.
+     */
+    private fun startCommandListening() {
+        wakeWordState.set(WakeWordState.COMMAND_LISTENING)
+        commandSessionActive.set(true)
+        mainHandler.postDelayed({ startListening() }, 200)
+    }
     
     fun stopWakeWordDetection() {
         mainHandler.post {
             if (!wakeWordActive.getAndSet(false)) return@post
+            wakeWordState.set(WakeWordState.IDLE)
+            commandSessionActive.set(false)
             runCatching { wakeWordAudioRecord?.stop() }
             runCatching { wakeWordAudioRecord?.release() }
             wakeWordAudioRecord = null

@@ -123,7 +123,7 @@ class AIProviderRouter(
         val primaryModel = settings.effectiveModel()
 
         val targets = mutableListOf<ProviderTarget>()
-        if (primaryKey.isNotBlank()) {
+        if (primaryKey.isNotBlank() && !isProviderOnCooldown(primaryProvider)) {
             targets.add(ProviderTarget(primaryProvider, primaryModel, primaryKey))
         }
 
@@ -132,7 +132,7 @@ class AIProviderRouter(
                 .filter { it != primaryProvider }
             for (fb in fallbacks) {
                 val fbKey = settings.secureStorage.getSecret("llm_api_key_$fb")
-                if (fbKey.isNotBlank()) {
+                if (fbKey.isNotBlank() && !isProviderOnCooldown(fb)) {
                     targets.add(ProviderTarget(fb, settings.defaultModelForProvider(fb), fbKey))
                 }
             }
@@ -147,6 +147,21 @@ class AIProviderRouter(
             return false
         }
         return true
+    }
+
+    private val providerCooldownUntil = ConcurrentHashMap<String, Long>()
+
+    fun isProviderOnCooldown(provider: String): Boolean {
+        val until = providerCooldownUntil[provider.lowercase()] ?: return false
+        if (System.currentTimeMillis() >= until) {
+            providerCooldownUntil.remove(provider.lowercase())
+            return false
+        }
+        return true
+    }
+
+    fun setProviderCooldown(provider: String, cooldownMs: Long) {
+        providerCooldownUntil[provider.lowercase()] = System.currentTimeMillis() + cooldownMs
     }
 
     fun endpointFor(provider: String, model: String, apiKey: String): String {
@@ -207,6 +222,17 @@ class AIProviderRouter(
                         message = ex.message ?: "Provider error",
                         source = provider
                     )
+                    // Set cooldown for non-retryable provider failures
+                    when (ex.kind) {
+                        ErrorKind.INVALID_API_KEY,
+                        ErrorKind.INSUFFICIENT_CREDITS,
+                        ErrorKind.INVALID_MODEL -> {
+                            setProviderCooldown(provider, 30_000) // 30 second cooldown
+                        }
+                        else -> {
+                            // No cooldown for retryable errors
+                        }
+                    }
                 }
                 return res
             }

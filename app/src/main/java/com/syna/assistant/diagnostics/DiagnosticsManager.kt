@@ -6,9 +6,11 @@ import com.syna.assistant.security.PrivacyController
 import org.json.JSONArray
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.security.MessageDigest
 
 /**
  * Centralized diagnostics and structured error capture for SYNA 3.1.
+ * Groups duplicate errors using a stable fingerprint (type + message + source).
  */
 class DiagnosticsManager(context: Context) {
 
@@ -23,10 +25,27 @@ class DiagnosticsManager(context: Context) {
 
     private val lock = Any()
     private val records = mutableListOf<ErrorRecord>()
+    private val fingerprintIndex = mutableMapOf<String, Int>() // fingerprint -> index in records
     private var previousHandler: Thread.UncaughtExceptionHandler? = null
 
     init {
         loadFromPrefs()
+        rebuildFingerprintIndex()
+    }
+
+    private fun rebuildFingerprintIndex() {
+        fingerprintIndex.clear()
+        for ((index, record) in records.withIndex()) {
+            if (record.fingerprint.isNotBlank()) {
+                fingerprintIndex[record.fingerprint] = index
+            }
+        }
+    }
+
+    private fun computeFingerprint(type: String, message: String, source: String): String {
+        val input = "${type.toLowerCase()}|${message.toLowerCase()}|${source.toLowerCase()}"
+        return MessageDigest.getInstance("MD5").digest(input.toByteArray())
+            .joinToString("") { "%02x".format(it) }
     }
 
     fun installUncaughtExceptionHandler() {
@@ -53,17 +72,53 @@ class DiagnosticsManager(context: Context) {
         val safeMsg = PrivacyController.sanitizeForLogs(message)
         val safeDetails = PrivacyController.sanitizeForLogs(details)
         val safeTrace = PrivacyController.sanitizeForLogs(stackTrace)
-        val record = ErrorRecord(
-            type = type,
-            message = safeMsg,
-            source = source,
-            stackTrace = safeTrace,
-            details = safeDetails
-        )
+        val fingerprint = computeFingerprint(type, safeMsg, source)
+        val now = System.currentTimeMillis()
+
         synchronized(lock) {
-            records.add(0, record)
-            while (records.size > MAX_RECORDS) {
-                records.removeAt(records.lastIndex)
+            val existingIndex = fingerprintIndex[fingerprint]
+            if (existingIndex != null) {
+                // Update existing record: increment count, update last occurrence, keep latest stack trace
+                val existing = records[existingIndex]
+                val updated = existing.copy(
+                    occurrenceCount = existing.occurrenceCount + 1,
+                    lastOccurrence = now,
+                    stackTrace = if (safeTrace.isNotBlank()) safeTrace else existing.stackTrace,
+                    timestamp = now
+                )
+                records[existingIndex] = updated
+                // Move to front (most recent first)
+                records.removeAt(existingIndex)
+                records.add(0, updated)
+                // Rebuild index since positions changed
+                rebuildFingerprintIndex()
+            } else {
+                val record = ErrorRecord(
+                    type = type,
+                    message = safeMsg,
+                    source = source,
+                    stackTrace = safeTrace,
+                    details = safeDetails,
+                    fingerprint = fingerprint,
+                    occurrenceCount = 1,
+                    firstOccurrence = now,
+                    lastOccurrence = now
+                )
+                records.add(0, record)
+                fingerprintIndex[fingerprint] = 0
+                // Shift index values for all other records
+                for (i in 1 until records.size) {
+                    val fp = records[i].fingerprint
+                    if (fp.isNotBlank()) {
+                        fingerprintIndex[fp] = i
+                    }
+                }
+                while (records.size > MAX_RECORDS) {
+                    val removed = records.removeAt(records.lastIndex)
+                    if (removed.fingerprint.isNotBlank()) {
+                        fingerprintIndex.remove(removed.fingerprint)
+                    }
+                }
             }
             saveToPrefs()
         }

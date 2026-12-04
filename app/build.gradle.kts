@@ -11,9 +11,33 @@ android {
         applicationId = "com.syna.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "3.1.0"
+        versionCode = 3
+        versionName = "3.1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        create("release") {
+            // Signing credentials must be provided via local.properties or environment variables.
+            // Required properties:
+            //   storeFile=path/to/keystore.jks
+            //   storePassword=your_store_password
+            //   keyAlias=your_key_alias
+            //   keyPassword=your_key_password
+            //
+            // Example local.properties entries:
+            //   SYNA_RELEASE_STORE_FILE=/path/to/syna-release.jks
+            //   SYNA_RELEASE_STORE_PASSWORD=...
+            //   SYNA_RELEASE_KEY_ALIAS=syna-release
+            //   SYNA_RELEASE_KEY_PASSWORD=...
+            //
+            // If these are not provided, the release build will fail (no silently generated key).
+            val storeFileProp = project.findProperty("SYNA_RELEASE_STORE_FILE") as? String
+            storeFile = if (storeFileProp != null) File(storeFileProp) else null
+            storePassword = project.findProperty("SYNA_RELEASE_STORE_PASSWORD") as? String
+            keyAlias = project.findProperty("SYNA_RELEASE_KEY_ALIAS") as? String
+            keyPassword = project.findProperty("SYNA_RELEASE_KEY_PASSWORD") as? String
+        }
     }
 
     buildTypes {
@@ -24,6 +48,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfig = this@android.signingConfigs.getByName("release")
         }
         debug {
             isMinifyEnabled = false

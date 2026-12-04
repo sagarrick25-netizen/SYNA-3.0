@@ -29,8 +29,17 @@ export function renderDiagnostics(container, records) {
   };
   
   records.forEach((rec) => {
+    const occurrenceCount = rec.occurrenceCount || 1;
+    const isDuplicate = occurrenceCount > 1;
+    const firstTime = rec.firstOccurrence
+      ? new Date(rec.firstOccurrence).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : "";
+    const lastTime = rec.lastOccurrence
+      ? new Date(rec.lastOccurrence).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : "";
+
     const card = document.createElement("div");
-    card.className = "diag-card";
+    card.className = `diag-card${isDuplicate ? " diag-duplicate" : ""}`;
     card.innerHTML = `
       <div class="diag-top">
         <span class="diag-type">${escapeHtml(rec.type)}</span>
@@ -39,6 +48,13 @@ export function renderDiagnostics(container, records) {
       </div>
       <div class="diag-msg">${escapeHtml(rec.message)}</div>
       ${rec.source ? `<div class="diag-src">Source: ${escapeHtml(rec.source)}</div>` : ""}
+      ${isDuplicate ? `
+        <div class="diag-dup-info">
+          <span class="diag-dup-count">Occurrences: ${escapeHtml(occurrenceCount.toString())}</span>
+          ${firstTime ? `<span class="diag-dup-first">First: ${escapeHtml(firstTime)}</span>` : ""}
+          ${lastTime ? `<span class="diag-dup-last">Last: ${escapeHtml(lastTime)}</span>` : ""}
+        </div>
+      ` : ""}
       ${rec.details ? `<div class="diag-details">${escapeHtml(rec.details)}</div>` : ""}
       ${rec.stackTrace ? `<details class="diag-trace"><summary>Stack Trace</summary><pre>${escapeHtml(rec.stackTrace)}</pre></details>` : ""}
     `;

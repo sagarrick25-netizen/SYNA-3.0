@@ -13,7 +13,11 @@ data class ErrorRecord(
     val source: String = "",
     val stackTrace: String = "",
     val details: String = "",
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val fingerprint: String = "",
+    val occurrenceCount: Int = 1,
+    val firstOccurrence: Long = System.currentTimeMillis(),
+    val lastOccurrence: Long = System.currentTimeMillis()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -23,6 +27,10 @@ data class ErrorRecord(
         put("stackTrace", stackTrace)
         put("details", details)
         put("timestamp", timestamp)
+        put("fingerprint", fingerprint)
+        put("occurrenceCount", occurrenceCount)
+        put("firstOccurrence", firstOccurrence)
+        put("lastOccurrence", lastOccurrence)
         put(
             "formattedTime",
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(timestamp))
@@ -37,7 +45,11 @@ data class ErrorRecord(
             source = obj.optString("source", ""),
             stackTrace = obj.optString("stackTrace", ""),
             details = obj.optString("details", ""),
-            timestamp = obj.optLong("timestamp", System.currentTimeMillis())
+            timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
+            fingerprint = obj.optString("fingerprint", ""),
+            occurrenceCount = obj.optInt("occurrenceCount", 1),
+            firstOccurrence = obj.optLong("firstOccurrence", System.currentTimeMillis()),
+            lastOccurrence = obj.optLong("lastOccurrence", System.currentTimeMillis())
         )
     }
 }

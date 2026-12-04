@@ -507,6 +507,22 @@ input:focus, select:focus { border-color: var(--accent); }
   border: 1px solid var(--border);
 }
 
+.diag-duplicate {
+  border-left: 3px solid var(--accent);
+}
+.diag-dup-info {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.diag-dup-count { font-weight: 700; color: var(--accent); }
+.diag-dup-first, .diag-dup-last { font-weight: 600; }
+
 .diag-toast {
   position: fixed;
   bottom: 20px;

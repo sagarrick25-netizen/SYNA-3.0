@@ -1,4 +1,4 @@
-name: Build SYNA 3.1 APK
+name: Build SYNA 3.0 APK
 
 on:
   push:
@@ -26,15 +26,26 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Decode release keystore
+        if: secrets.SYNA_RELEASE_STORE_FILE_B64 != ''
+        run: |
+          echo "${{ secrets.SYNA_RELEASE_STORE_FILE_B64 }}" | base64 --decode > /tmp/syna-release.keystore
+          echo "SYNA_RELEASE_STORE_FILE=/tmp/syna-release.keystore" >> $GITHUB_ENV
+
       - name: Run Unit Tests
         run: gradle testDebugUnitTest --no-daemon
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Build Release APK
+        run: >
+          gradle assembleRelease --no-daemon
+          -PSYNA_RELEASE_STORE_FILE="${{ env.SYNA_RELEASE_STORE_FILE }}"
+          -PSYNA_RELEASE_STORE_PASSWORD="${{ secrets.SYNA_RELEASE_STORE_PASSWORD }}"
+          -PSYNA_RELEASE_KEY_ALIAS="${{ secrets.SYNA_RELEASE_KEY_ALIAS }}"
+          -PSYNA_RELEASE_KEY_PASSWORD="${{ secrets.SYNA_RELEASE_KEY_PASSWORD }}"
 
-      - name: Upload SYNA 3.1 APK Artifact
+      - name: Upload SYNA 3.0 Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SYNA-3.1-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: SYNA-3.0-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

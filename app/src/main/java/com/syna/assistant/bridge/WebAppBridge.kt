@@ -105,15 +105,16 @@ class WebAppBridge(
     fun sendMessage(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        
-        // Generate a simple message ID based on content hash + timestamp
-        val msgId = "${clean.hashCode()}_${System.currentTimeMillis()}"
-        
-        // Prevent duplicate processing of identical rapid messages
+
+        // Use content hash as message ID (no timestamp) to prevent
+        // rapid duplicate messages from being processed multiple times
+        val msgId = clean.hashCode().toString()
+
+        // Prevent duplicate processing of identical messages
         if (pendingMessages.putIfAbsent(msgId, true) != null) {
             return
         }
-        
+
         scope.launch(Dispatchers.IO) {
             try {
                 val res = brain.processUserMessage(clean) { status ->
@@ -142,8 +143,8 @@ class WebAppBridge(
                     diagnostics?.recordThrowable("WebAppBridge.sendMessage", err, "sendMessage")
                 }
             } finally {
-                // Clean up after a delay to allow rapid retries of different messages
-                mainHandler.postDelayed({ pendingMessages.remove(msgId) }, 2000)
+                // Clean up after a delay to allow retries of different messages
+                mainHandler.postDelayed({ pendingMessages.remove(msgId) }, 3000)
             }
         }
     }
