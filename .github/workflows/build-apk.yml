@@ -1,3 +1,4 @@
+
 name: Build SYNA 3.0 APK
 
 on:
@@ -7,90 +8,229 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
+      # --------------------------------------------------
+      # 1. Checkout repository
+      # --------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # --------------------------------------------------
+      # 2. Setup Java
+      # --------------------------------------------------
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
+      # --------------------------------------------------
+      # 3. Setup Android SDK
+      # --------------------------------------------------
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
+      # --------------------------------------------------
+      # 4. Setup Gradle
+      # --------------------------------------------------
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
+      # --------------------------------------------------
+      # 5. Validate signing secrets
+      # Release signing only on main/master
+      # --------------------------------------------------
       - name: Validate signing secrets
-        id: validate-secrets
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          SYNA_RELEASE_STORE_FILE_B64: ${{ secrets.SYNA_RELEASE_STORE_FILE_B64 }}
+          SYNA_RELEASE_STORE_PASSWORD: ${{ secrets.SYNA_RELEASE_STORE_PASSWORD }}
+          SYNA_RELEASE_KEY_ALIAS: ${{ secrets.SYNA_RELEASE_KEY_ALIAS }}
+          SYNA_RELEASE_KEY_PASSWORD: ${{ secrets.SYNA_RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+
           MISSING=()
-          [[ -z "${{ secrets.SYNA_RELEASE_STORE_FILE_B64 }}" ]] && MISSING+=("SYNA_RELEASE_STORE_FILE_B64")
-          [[ -z "${{ secrets.SYNA_RELEASE_STORE_PASSWORD }}" ]] && MISSING+=("SYNA_RELEASE_STORE_PASSWORD")
-          [[ -z "${{ secrets.SYNA_RELEASE_KEY_ALIAS }}" ]] && MISSING+=("SYNA_RELEASE_KEY_ALIAS")
-          [[ -z "${{ secrets.SYNA_RELEASE_KEY_PASSWORD }}" ]] && MISSING+=("SYNA_RELEASE_KEY_PASSWORD")
+
+          [[ -z "${SYNA_RELEASE_STORE_FILE_B64:-}" ]] && MISSING+=("SYNA_RELEASE_STORE_FILE_B64")
+          [[ -z "${SYNA_RELEASE_STORE_PASSWORD:-}" ]] && MISSING+=("SYNA_RELEASE_STORE_PASSWORD")
+          [[ -z "${SYNA_RELEASE_KEY_ALIAS:-}" ]] && MISSING+=("SYNA_RELEASE_KEY_ALIAS")
+          [[ -z "${SYNA_RELEASE_KEY_PASSWORD:-}" ]] && MISSING+=("SYNA_RELEASE_KEY_PASSWORD")
 
           if [[ ${#MISSING[@]} -gt 0 ]]; then
             echo "::error::Missing required GitHub secrets: ${MISSING[*]}"
             exit 1
           fi
-          echo "✓ All required signing secrets are present"
 
+          echo "All required signing secrets are present."
+
+      # --------------------------------------------------
+      # 6. Decode release keystore securely
+      # --------------------------------------------------
       - name: Decode release keystore
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          SYNA_RELEASE_STORE_FILE_B64: ${{ secrets.SYNA_RELEASE_STORE_FILE_B64 }}
         run: |
-          echo "${{ secrets.SYNA_RELEASE_STORE_FILE_B64 }}" | base64 --decode > /tmp/syna-release.keystore
-          echo "SYNA_RELEASE_STORE_FILE=/tmp/syna-release.keystore" >> $GITHUB_ENV
+          set -euo pipefail
 
+          umask 077
+
+          KEYSTORE_PATH="$RUNNER_TEMP/syna-release.keystore"
+
+          printf '%s' "$SYNA_RELEASE_STORE_FILE_B64" | base64 --decode > "$KEYSTORE_PATH"
+
+          if [[ ! -s "$KEYSTORE_PATH" ]]; then
+            echo "::error::Decoded keystore is empty or missing."
+            exit 1
+          fi
+
+          chmod 600 "$KEYSTORE_PATH"
+
+          echo "SYNA_RELEASE_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+          echo "Release keystore decoded successfully."
+
+      # --------------------------------------------------
+      # 7. Run unit tests
+      # Runs on push, PR and workflow_dispatch
+      # --------------------------------------------------
       - name: Run Unit Tests
         run: gradle testDebugUnitTest --no-daemon
 
+      # --------------------------------------------------
+      # 8. Build signed release APK
+      # --------------------------------------------------
       - name: Build Release APK
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
-          SYNA_RELEASE_STORE_FILE: /tmp/syna-release.keystore
+          SYNA_RELEASE_STORE_FILE: ${{ runner.temp }}/syna-release.keystore
           SYNA_RELEASE_STORE_PASSWORD: ${{ secrets.SYNA_RELEASE_STORE_PASSWORD }}
           SYNA_RELEASE_KEY_ALIAS: ${{ secrets.SYNA_RELEASE_KEY_ALIAS }}
           SYNA_RELEASE_KEY_PASSWORD: ${{ secrets.SYNA_RELEASE_KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon
+        run: |
+          set -euo pipefail
 
+          if [[ ! -s "$SYNA_RELEASE_STORE_FILE" ]]; then
+            echo "::error::Release keystore not found."
+            exit 1
+          fi
+
+          gradle assembleRelease --no-daemon
+
+      # --------------------------------------------------
+      # 9. Verify APK signature
+      # --------------------------------------------------
       - name: Verify APK signature
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         run: |
           set -euo pipefail
-          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" -type f | head -1)
-          if [[ -z "$APK_PATH" ]]; then
-            echo "::error::Release APK not found"
+
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+
+          if [[ ! -s "$APK_PATH" ]]; then
+            echo "::error::Release APK missing or empty: $APK_PATH"
             exit 1
           fi
-          echo "APK found at: $APK_PATH"
-          apksigner verify --print-certs "$APK_PATH"
 
-      - name: Verify certificate fingerprint matches expected keystore
+          if [[ -z "${ANDROID_HOME:-}" ]]; then
+            echo "::error::ANDROID_HOME is not set."
+            exit 1
+          fi
+
+          APK_SIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+
+          if [[ ! -x "$APK_SIGNER" ]]; then
+            echo "::error::apksigner not found or not executable: $APK_SIGNER"
+            exit 1
+          fi
+
+          "$APK_SIGNER" verify --verbose "$APK_PATH"
+
+          echo "APK signature verification successful."
+
+      # --------------------------------------------------
+      # 10. Verify certificate SHA-256 fingerprint
+      # --------------------------------------------------
+      - name: Verify certificate fingerprint
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         run: |
           set -euo pipefail
-          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" -type f | head -1)
+
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+
+          if [[ ! -s "$APK_PATH" ]]; then
+            echo "::error::Release APK missing or empty."
+            exit 1
+          fi
+
           EXPECTED_FINGERPRINT="BE:C5:FB:3F:B1:89:36:F2:47:09:55:E6:FD:4A:3B:CF:7D:0D:D6:90:C1:A3:18:9E:FA:B9:2D:7E:E5:7E:A9:25"
-          ACTUAL_FINGERPRINT=$(apksigner verify --print-certs "$APK_PATH" 2>&1 | grep -i "SHA-256" | head -1 | sed 's/.*SHA-256: //' | tr -d ' ' | tr '[:lower:]' '[:upper:]')
-          echo "Expected SHA-256: $EXPECTED_FINGERPRINT"
-          echo "Actual SHA-256:   $ACTUAL_FINGERPRINT"
-          if [[ "$ACTUAL_FINGERPRINT" != "$EXPECTED_FINGERPRINT" ]]; then
-            echo "::error::Certificate fingerprint mismatch! Expected $EXPECTED_FINGERPRINT but got $ACTUAL_FINGERPRINT"
+
+          EXPECTED_NORMALIZED=$(printf '%s' "$EXPECTED_FINGERPRINT" | tr -d ':' | tr -d ' ' | tr '[:lower:]' '[:upper:]')
+
+          APK_SIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+
+          if [[ ! -x "$APK_SIGNER" ]]; then
+            echo "::error::apksigner not found."
             exit 1
           fi
-          echo "✓ Certificate fingerprint matches expected keystore"
 
+          CERT_OUTPUT=$("$APK_SIGNER" verify --print-certs "$APK_PATH")
+
+          ACTUAL_FINGERPRINT=$(
+            printf '%s\n' "$CERT_OUTPUT" |
+            awk -F'SHA-256 digest: ' '/SHA-256 digest:/ {print $2; exit}' |
+            tr -d ':[:space:]' |
+            tr '[:lower:]' '[:upper:]'
+          )
+
+          if [[ ! "$ACTUAL_FINGERPRINT" =~ ^[0-9A-F]{64}$ ]]; then
+            echo "::error::Could not extract a valid SHA-256 certificate fingerprint."
+            exit 1
+          fi
+
+          echo "Expected SHA-256: $EXPECTED_NORMALIZED"
+          echo "Actual SHA-256:   $ACTUAL_FINGERPRINT"
+
+          if [[ "$ACTUAL_FINGERPRINT" != "$EXPECTED_NORMALIZED" ]]; then
+            echo "::error::Certificate fingerprint mismatch."
+            exit 1
+          fi
+
+          echo "Certificate fingerprint verified successfully."
+
+      # --------------------------------------------------
+      # 11. Upload verified APK artifact
+      # --------------------------------------------------
       - name: Upload SYNA 3.0 Release APK Artifact
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: actions/upload-artifact@v4
         with:
           name: SYNA-3.0-release-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+      # --------------------------------------------------
+      # 12. Always clean up temporary keystore
+      # --------------------------------------------------
+      - name: Clean up keystore
+        if: ${{ always() && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE_PATH="$RUNNER_TEMP/syna-release.keystore"
+
+          rm -f "$KEYSTORE_PATH"
+
+          echo "Temporary release keystore cleanup completed."
