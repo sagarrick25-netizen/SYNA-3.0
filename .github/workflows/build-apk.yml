@@ -21,6 +21,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 35
+          build-tools-version: 35.0.0
+          ndk-version: r27c
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -68,6 +75,20 @@ jobs:
           fi
           echo "APK found at: $APK_PATH"
           apksigner verify --print-certs "$APK_PATH"
+
+      - name: Verify certificate fingerprint matches expected keystore
+        run: |
+          set -euo pipefail
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" -type f | head -1)
+          EXPECTED_FINGERPRINT="BE:C5:FB:3F:B1:89:36:F2:47:09:55:E6:FD:4A:3B:CF:7D:0D:D6:90:C1:A3:18:9E:FA:B9:2D:7E:E5:7E:A9:25"
+          ACTUAL_FINGERPRINT=$(apksigner verify --print-certs "$APK_PATH" 2>&1 | grep -i "SHA-256" | head -1 | sed 's/.*SHA-256: //' | tr -d ' ' | tr '[:lower:]' '[:upper:]')
+          echo "Expected SHA-256: $EXPECTED_FINGERPRINT"
+          echo "Actual SHA-256:   $ACTUAL_FINGERPRINT"
+          if [[ "$ACTUAL_FINGERPRINT" != "$EXPECTED_FINGERPRINT" ]]; then
+            echo "::error::Certificate fingerprint mismatch! Expected $EXPECTED_FINGERPRINT but got $ACTUAL_FINGERPRINT"
+            exit 1
+          fi
+          echo "✓ Certificate fingerprint matches expected keystore"
 
       - name: Upload SYNA 3.0 Release APK Artifact
         uses: actions/upload-artifact@v4
