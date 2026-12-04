@@ -18,7 +18,8 @@ android {
 
     signingConfigs {
         create("release") {
-            // Signing credentials must be provided via local.properties or environment variables.
+            // Signing credentials must be provided via local.properties, environment variables,
+            // or Gradle project properties (-P flags).
             // Required properties:
             //   storeFile=path/to/keystore.jks
             //   storePassword=your_store_password
@@ -32,11 +33,37 @@ android {
             //   SYNA_RELEASE_KEY_PASSWORD=...
             //
             // If these are not provided, the release build will fail (no silently generated key).
-            val storeFileProp = project.findProperty("SYNA_RELEASE_STORE_FILE") as? String
-            storeFile = if (storeFileProp != null) File(storeFileProp) else null
-            storePassword = project.findProperty("SYNA_RELEASE_STORE_PASSWORD") as? String
-            keyAlias = project.findProperty("SYNA_RELEASE_KEY_ALIAS") as? String
-            keyPassword = project.findProperty("SYNA_RELEASE_KEY_PASSWORD") as? String
+            val storeFileProp = (project.findProperty("SYNA_RELEASE_STORE_FILE") as? String)
+                ?: System.getenv("SYNA_RELEASE_STORE_FILE")
+            val storeFileValue = if (storeFileProp != null && storeFileProp.isNotBlank()) File(storeFileProp) else null
+            val storePasswordProp = (project.findProperty("SYNA_RELEASE_STORE_PASSWORD") as? String)
+                ?: System.getenv("SYNA_RELEASE_STORE_PASSWORD")
+            val storePasswordValue = if (storePasswordProp != null && storePasswordProp.isNotBlank()) storePasswordProp else null
+            val keyAliasProp = (project.findProperty("SYNA_RELEASE_KEY_ALIAS") as? String)
+                ?: System.getenv("SYNA_RELEASE_KEY_ALIAS")
+            val keyAliasValue = if (keyAliasProp != null && keyAliasProp.isNotBlank()) keyAliasProp else null
+            val keyPasswordProp = (project.findProperty("SYNA_RELEASE_KEY_PASSWORD") as? String)
+                ?: System.getenv("SYNA_RELEASE_KEY_PASSWORD")
+            val keyPasswordValue = if (keyPasswordProp != null && keyPasswordProp.isNotBlank()) keyPasswordProp else null
+
+            // Assign values
+            storeFile = storeFileValue
+            storePassword = storePasswordValue
+            keyAlias = keyAliasValue
+            keyPassword = keyPasswordValue
+
+            // Validate required signing configuration at execution time (not configuration time)
+            tasks.matching { it.name.startsWith("packageRelease") }.configureEach {
+                doFirst {
+                    val resolvedStoreFile = storeFile
+                    if (resolvedStoreFile == null || !resolvedStoreFile.exists()) {
+                        throw GradleException("Release signing configuration missing: storeFile not found or does not exist. Set SYNA_RELEASE_STORE_FILE to a valid keystore path.")
+                    }
+                    if (storePassword == null || keyAlias == null || keyPassword == null) {
+                        throw GradleException("Release signing configuration incomplete: missing storePassword, keyAlias, or keyPassword.")
+                    }
+                }
+            }
         }
     }
 
