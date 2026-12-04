@@ -26,8 +26,23 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Validate signing secrets
+        id: validate-secrets
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [[ -z "${{ secrets.SYNA_RELEASE_STORE_FILE_B64 }}" ]] && MISSING+=("SYNA_RELEASE_STORE_FILE_B64")
+          [[ -z "${{ secrets.SYNA_RELEASE_STORE_PASSWORD }}" ]] && MISSING+=("SYNA_RELEASE_STORE_PASSWORD")
+          [[ -z "${{ secrets.SYNA_RELEASE_KEY_ALIAS }}" ]] && MISSING+=("SYNA_RELEASE_KEY_ALIAS")
+          [[ -z "${{ secrets.SYNA_RELEASE_KEY_PASSWORD }}" ]] && MISSING+=("SYNA_RELEASE_KEY_PASSWORD")
+
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "::error::Missing required GitHub secrets: ${MISSING[*]}"
+            exit 1
+          fi
+          echo "✓ All required signing secrets are present"
+
       - name: Decode release keystore
-        if: secrets.SYNA_RELEASE_STORE_FILE_B64 != ''
         run: |
           echo "${{ secrets.SYNA_RELEASE_STORE_FILE_B64 }}" | base64 --decode > /tmp/syna-release.keystore
           echo "SYNA_RELEASE_STORE_FILE=/tmp/syna-release.keystore" >> $GITHUB_ENV
@@ -36,12 +51,23 @@ jobs:
         run: gradle testDebugUnitTest --no-daemon
 
       - name: Build Release APK
-        run: >
-          gradle assembleRelease --no-daemon
-          -PSYNA_RELEASE_STORE_FILE="${{ env.SYNA_RELEASE_STORE_FILE }}"
-          -PSYNA_RELEASE_STORE_PASSWORD="${{ secrets.SYNA_RELEASE_STORE_PASSWORD }}"
-          -PSYNA_RELEASE_KEY_ALIAS="${{ secrets.SYNA_RELEASE_KEY_ALIAS }}"
-          -PSYNA_RELEASE_KEY_PASSWORD="${{ secrets.SYNA_RELEASE_KEY_PASSWORD }}"
+        env:
+          SYNA_RELEASE_STORE_FILE: /tmp/syna-release.keystore
+          SYNA_RELEASE_STORE_PASSWORD: ${{ secrets.SYNA_RELEASE_STORE_PASSWORD }}
+          SYNA_RELEASE_KEY_ALIAS: ${{ secrets.SYNA_RELEASE_KEY_ALIAS }}
+          SYNA_RELEASE_KEY_PASSWORD: ${{ secrets.SYNA_RELEASE_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" -type f | head -1)
+          if [[ -z "$APK_PATH" ]]; then
+            echo "::error::Release APK not found"
+            exit 1
+          fi
+          echo "APK found at: $APK_PATH"
+          apksigner verify --print-certs "$APK_PATH"
 
       - name: Upload SYNA 3.0 Release APK Artifact
         uses: actions/upload-artifact@v4
