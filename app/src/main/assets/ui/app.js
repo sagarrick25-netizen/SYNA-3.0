@@ -199,28 +199,87 @@ window.onBrainError = (err) => {
   setStatus("Ready", "idle");
   chatCtrl.appendMessage("error", err);
 };
+// Voice state machine states emitted by VoiceEngine.transitionTo().
+// Each maps to a distinct UI status so the user always sees the real stage.
 window.onVoiceState = (state) => {
-  if (state === "listening") {
-    isListening = true;
-    $("mic-btn").classList.add("active");
-    setStatus("Listening...", "listening");
-  } else if (state === "processing") {
-    isListening = false;
-    $("mic-btn").classList.remove("active");
-    setStatus("Processing voice...", "busy");
-  } else if (state === "wake_word_detected") {
-    // Silent wake word activation - visual indicator only, no spoken announcement
-    setStatus("Listening...", "listening");
-  } else if (state.startsWith("error:")) {
+  const micBtn = $("mic-btn");
+
+  if (typeof state !== "string") {
     isListening = false;
     wakeWordActive = false;
-    $("mic-btn").classList.remove("active");
+    micBtn.classList.remove("active");
+    setStatus("Ready", "idle");
+    return;
+  }
+
+  if (state.startsWith("error:")) {
+    // Recoverable voice error — surface it, then return to a safe idle state
+    isListening = false;
+    wakeWordActive = false;
+    micBtn.classList.remove("active");
     setStatus("Ready", "idle");
     chatCtrl.appendMessage("error", state.slice(6));
-  } else {
-    isListening = false;
-    $("mic-btn").classList.remove("active");
-    setStatus("Ready", "idle");
+    return;
+  }
+
+  switch (state) {
+    case "idle":
+      isListening = false;
+      wakeWordActive = false;
+      micBtn.classList.remove("active");
+      setStatus("Ready", "idle");
+      break;
+
+    case "wake_word_listening":
+      // Waiting for "Hey SYNA" — armed but not yet capturing a command
+      wakeWordActive = true;
+      isListening = false;
+      micBtn.classList.remove("active");
+      setStatus("Waiting for \"Hey SYNA\"...", "listening");
+      break;
+
+    case "wake_word_detected":
+      wakeWordActive = true;
+      isListening = false;
+      micBtn.classList.remove("active");
+      setStatus("Wake word detected", "busy");
+      break;
+
+    case "acknowledging":
+      // SYNA is speaking "Yes sir."
+      wakeWordActive = true;
+      isListening = false;
+      micBtn.classList.remove("active");
+      setStatus("Yes sir...", "busy");
+      break;
+
+    case "listening":
+      // Command capture is active
+      isListening = true;
+      wakeWordActive = true;
+      micBtn.classList.add("active");
+      setStatus("Listening for command...", "listening");
+      break;
+
+    case "processing":
+      isListening = false;
+      micBtn.classList.remove("active");
+      setStatus("Processing...", "busy");
+      break;
+
+    case "speaking":
+      // TTS playback of the AI response
+      isListening = false;
+      micBtn.classList.remove("active");
+      setStatus("Speaking...", "busy");
+      break;
+
+    default:
+      isListening = false;
+      wakeWordActive = false;
+      micBtn.classList.remove("active");
+      setStatus("Ready", "idle");
+      break;
   }
 };
 window.onVoiceTranscript = (text) => {
@@ -240,6 +299,11 @@ window.onProactiveSuggestion = (rec) => {
 };
 window.onActionApprovalRequest = (req) => {
   pendingApprovalId = req.id;
+  const isTask = req && req.action === "automation_task";
+  $("approval-title").textContent = isTask
+    ? "Allow Automation Task?"
+    : "Action Approval Required";
+  $("approve-yes-btn").textContent = isTask ? "Allow Task" : "Allow Action";
   $("approval-summary").textContent = req.summary || "SYNA requests permission to execute a sensitive action.";
   $("approval-modal").classList.remove("hidden");
 };
@@ -249,21 +313,29 @@ window.onKeyboardState = (state) => {
   }
 };
 
-// Global error handlers for stability
-window.addEventListener("error", (e) => {
+// Global error handlers: forward to native diagnostics through the safe bridge.
+function reportJsError(type, message, stack) {
   try {
-    SynaBridge?.getDiagnostics?.();
-  } catch (_) {}
-  // Log to diagnostics via bridge if available
+    if (typeof SynaBridge !== "undefined" && SynaBridge.logJsError) {
+      SynaBridge.logJsError(type, String(message || ""), String(stack || ""));
+    }
+  } catch (_) {
+    // Diagnostics must never make things worse.
+  }
+}
+
+window.addEventListener("error", (e) => {
   const msg = e.error?.message || e.message || "Unknown JS error";
   const stack = e.error?.stack || "";
   console.error("[SYNA JS Error]", msg, stack);
+  reportJsError("Error", msg, stack);
 });
 
 window.addEventListener("unhandledrejection", (e) => {
   const msg = e.reason?.message || String(e.reason) || "Unhandled Promise rejection";
   const stack = e.reason?.stack || "";
   console.error("[SYNA Unhandled Rejection]", msg, stack);
+  reportJsError("UnhandledRejection", msg, stack);
   e.preventDefault(); // Prevent default browser handling
 });
 

@@ -6,13 +6,14 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /**
  * Local SQLite Central Memory storing episodic conversation history and semantic long-term facts.
  * Preserves all existing user data across schema upgrades.
  */
-class CentralMemory(context: Context) :
-    SQLiteOpenHelper(context, "syna_central_memory.db", null, 2) {
+class CentralMemory(private val appContext: Context) :
+    SQLiteOpenHelper(appContext, "syna_central_memory.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -46,6 +47,32 @@ class CentralMemory(context: Context) :
                 db.execSQL("ALTER TABLE memories ADD COLUMN pinned INTEGER DEFAULT 0")
             }
         }
+    }
+
+    /**
+     * Corruption recovery that preserves data instead of silently deleting it.
+     *
+     * `SQLiteOpenHelper.onCorruption` is not part of the public SDK, so recovery
+     * is applied where corruption actually surfaces: a read. The corrupt file is
+     * copied to a timestamped backup in private storage before it is removed and
+     * recreated, so no data is lost irrecoverably.
+     *
+     * @return true when the database was recovered and the caller may retry.
+     */
+    private fun recoverFromCorruption(): Boolean {
+        return runCatching {
+            val dbFile = appContext.getDatabasePath("syna_central_memory.db")
+            if (dbFile.exists()) {
+                val backup = File(
+                    dbFile.parentFile,
+                    "syna_central_memory.corrupt.${System.currentTimeMillis()}.db"
+                )
+                dbFile.copyTo(backup, overwrite = true)
+                dbFile.delete()
+            }
+            close()
+            true
+        }.getOrDefault(false)
     }
 
     fun saveFact(category: String, key: String, value: String, importance: Int = 5, pinned: Boolean = false) {
@@ -117,13 +144,19 @@ class CentralMemory(context: Context) :
 
     fun getRecentMessagesWithTimestamps(limit: Int = 16): List<Triple<String, String, Long>> {
         val list = mutableListOf<Triple<String, String, Long>>()
-        readableDatabase.rawQuery(
-            "SELECT role, content, timestamp FROM messages ORDER BY id DESC LIMIT ?",
-            arrayOf(limit.toString())
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                list.add(Triple(cursor.getString(0), cursor.getString(1), cursor.getLong(2)))
+        try {
+            readableDatabase.rawQuery(
+                "SELECT role, content, timestamp FROM messages ORDER BY id DESC LIMIT ?",
+                arrayOf(limit.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(Triple(cursor.getString(0), cursor.getString(1), cursor.getLong(2)))
+                }
             }
+        } catch (e: android.database.sqlite.SQLiteDatabaseCorruptException) {
+            // Back up the corrupt file, recreate the database, return empty.
+            recoverFromCorruption()
+            return emptyList()
         }
         return list.reversed()
     }

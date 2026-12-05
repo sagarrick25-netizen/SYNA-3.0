@@ -158,13 +158,11 @@ class MainActivity : AppCompatActivity() {
             webChromeClient = WebChromeClient()
         }
 
-        voiceEngine = VoiceEngine(
-            context = this,
-            settings = settings,
-            onTranscript = { text -> emitToJs("onVoiceTranscript", JSONObject.quote(text)) },
-            onVoiceState = { state -> emitToJs("onVoiceState", JSONObject.quote(state)) },
-            diagnostics = diagnostics
-        )
+        // Voice engine is application-scoped so the wake-word session survives
+        // Activity recreation. Rebind UI delivery to this activity's WebView.
+        val synaApp = application as SynaApplication
+        voiceEngine = synaApp.voiceEngine
+        synaApp.voiceUiCallback = { fn, json -> emitToJs(fn, json) }
 
         val proactiveScheduler = ProactiveScheduler(privacy, routineEngine, recommendationEngine) { rec ->
             emitToJs("onProactiveSuggestion", rec.toString())
@@ -251,23 +249,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-        // Stop wake word detection when app leaves foreground
-        bridge.stopWakeWord()
-    }
-
     override fun onResume() {
         super.onResume()
-        // Restart wake word detection if enabled and app returns to foreground
-        if (bridge.isWakeWordEnabled()) {
+        // (Re)bind voice UI delivery and ensure the wake session is running.
+        (application as? SynaApplication)?.voiceUiCallback = { fn, json -> emitToJs(fn, json) }
+        if (::bridge.isInitialized && bridge.isWakeWordEnabled() && !voiceEngine.isWakeWordActive()) {
             bridge.startWakeWord()
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        // Wake-word detection intentionally keeps running while the microphone
+        // foreground service is alive, so it can work when another app is in
+        // the foreground. Android requires that service for background mic use.
+    }
+
     override fun onDestroy() {
         if (::routineScheduler.isInitialized) routineScheduler.stop()
-        voiceEngine.destroy()
+        // Detach this activity's UI callback, but do NOT destroy the shared
+        // voice engine: the Application owns it and the wake session may continue.
+        (application as? SynaApplication)?.voiceUiCallback = null
         scope.cancel()
         super.onDestroy()
     }

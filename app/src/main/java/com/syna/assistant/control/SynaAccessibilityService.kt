@@ -25,6 +25,46 @@ class SynaAccessibilityService : AccessibilityService() {
         fun isEnabled(): Boolean = instance != null
     }
 
+    // Serializes accessibility operations so two tool calls cannot act on the
+    // same window concurrently (which causes stale-node and wrong-screen taps).
+    private val actionLock = Any()
+
+    // Package the current automation task expects to be in the foreground.
+    // Set when an app is launched for a task; cleared when the task ends.
+    @Volatile
+    private var expectedPackage: String? = null
+
+    fun setExpectedPackage(pkg: String?) {
+        expectedPackage = pkg
+    }
+
+    fun clearExpectedPackage() {
+        expectedPackage = null
+    }
+
+    /** Package of the window currently in the foreground, or null. */
+    fun getActivePackage(): String? = rootInActiveWindow?.packageName?.toString()
+
+    /**
+     * Verify the foreground window belongs to the expected automation target.
+     * When no target is set, any window is accepted (manual use).
+     * SYNA's own package is always accepted (approval UI, settings).
+     */
+    private fun checkTargetWindow(): JSONObject? {
+        val expected = expectedPackage ?: return null
+        val active = getActivePackage() ?: return JSONObject()
+            .put("ok", false)
+            .put("error", "No active window; cannot verify target app '$expected'.")
+        val safe = active == expected || active == "com.syna.assistant"
+        return if (safe) {
+            null
+        } else {
+            JSONObject()
+                .put("ok", false)
+                .put("error", "Foreground app is '$active' but this task targets '$expected'. Action blocked to avoid acting on the wrong screen.")
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -41,11 +81,13 @@ class SynaAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun dumpScreenElements(maxItems: Int = 40): JSONObject {
+    fun dumpScreenElements(maxItems: Int = 40): JSONObject = synchronized(actionLock) {
+        val targetError = checkTargetWindow()
+        if (targetError != null) return targetError.put("elements", JSONArray())
         val result = JSONArray()
         val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window").put("elements", result)
         traverse(root, result, maxItems)
-        return JSONObject().put("ok", true).put("elements", result)
+        JSONObject().put("ok", true).put("package", root.packageName).put("elements", result)
     }
 
     private fun traverse(node: AccessibilityNodeInfo?, out: JSONArray, maxItems: Int) {
@@ -71,7 +113,9 @@ class SynaAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun clickByText(query: String): JSONObject {
+    fun clickByText(query: String): JSONObject = synchronized(actionLock) {
+        val targetError = checkTargetWindow()
+        if (targetError != null) return targetError
         val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window")
         val target = findNodeByText(root, query.trim().lowercase()) ?: return JSONObject().put("ok", false).put("error", "Element not found: $query")
         
@@ -107,7 +151,9 @@ class SynaAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun typeText(text: String): JSONObject {
+    fun typeText(text: String): JSONObject = synchronized(actionLock) {
+        val targetError = checkTargetWindow()
+        if (targetError != null) return targetError
         val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window")
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findFirstEditable(root)
@@ -129,7 +175,9 @@ class SynaAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun tapCoordinates(x: Float, y: Float): JSONObject {
+    fun tapCoordinates(x: Float, y: Float): JSONObject = synchronized(actionLock) {
+        val targetError = checkTargetWindow()
+        if (targetError != null) return targetError
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
@@ -166,7 +214,9 @@ class SynaAccessibilityService : AccessibilityService() {
         return JSONObject().put("ok", success).put("detail", detail)
     }
 
-    fun swipe(direction: String): JSONObject {
+    fun swipe(direction: String): JSONObject = synchronized(actionLock) {
+        val targetError = checkTargetWindow()
+        if (targetError != null) return targetError
         val dm = resources.displayMetrics
         val cx = dm.widthPixels / 2f
         val cy = dm.heightPixels / 2f
@@ -228,7 +278,7 @@ class SynaAccessibilityService : AccessibilityService() {
         return JSONObject().put("ok", success).put("detail", detail)
     }
 
-    fun performSystemAction(action: String): JSONObject {
+    fun performSystemAction(action: String): JSONObject = synchronized(actionLock) {
         val code = when (action.lowercase()) {
             "back" -> GLOBAL_ACTION_BACK
             "home" -> GLOBAL_ACTION_HOME

@@ -59,7 +59,22 @@ class ToolRegistry(
         }
     }
 
-    fun execute(name: String, args: JSONObject): JSONObject {
+    /**
+     * Execute a tool.
+     *
+     * @param taskId identifier of the current automation task, or null for
+     *   non-automation requests. Ordinary automation actions are permitted only
+     *   when a task authorization is active for this id.
+     * @param taskSummary human-readable description used when the user must
+     *   approve the whole task.
+     */
+    fun execute(
+        name: String,
+        args: JSONObject,
+        taskId: String? = null,
+        taskSummary: String = ""
+    ): JSONObject {
+        // Consequential actions always require their own explicit confirmation.
         if (approvalManager.isSensitiveAction(name)) {
             val approved = approvalManager.requestApprovalBlocking(name, args)
             if (!approved) {
@@ -68,11 +83,33 @@ class ToolRegistry(
                     .put("state", "denied")
                     .put("error", "User declined or timed out approval for '$name'.")
             }
+        } else if (approvalManager.isTaskOrdinaryAction(name)) {
+            // Ordinary automation action: needs one task-level authorization.
+            if (!approvalManager.canExecute(name, taskId)) {
+                val grantedId = if (taskId != null) {
+                    approvalManager.requestTaskApprovalBlocking(taskSummary, taskId)
+                } else {
+                    approvalManager.requestTaskApprovalBlocking(taskSummary, "adhoc_${System.currentTimeMillis()}")
+                }
+                if (grantedId == null) {
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("state", "denied")
+                        .put("error", "Automation task was not authorized by the user.")
+                }
+            }
         }
 
         return try {
             val result = when (name) {
-                "open_app" -> phone.openApp(args.optString("app_name"))
+                "open_app" -> phone.openApp(args.optString("app_name")).also { r ->
+                    // Remember the launched package so later accessibility actions
+                    // can verify they are acting on the intended screen.
+                    if (r.optBoolean("ok", false)) {
+                        val pkg = r.optString("package", "")
+                        if (pkg.isNotBlank()) SynaAccessibilityService.instance?.setExpectedPackage(pkg)
+                    }
+                }
                 "list_installed_apps" -> JSONObject().put("ok", true).put("apps", phone.listInstalledApps())
                 "get_device_status" -> deviceIntelligence.getSnapshot().put("ok", true)
                 "get_notifications_summary" -> deviceIntelligence.notifications.getSummaryJson().put("ok", true)
@@ -133,6 +170,33 @@ class ToolRegistry(
                 .put("error", "Accessibility Service is not enabled. Ask user to enable 'SYNA 3.1 Device Control' in Accessibility Settings.")
         return block(svc)
     }
+
+    /**
+     * Revoke the task authorization for [taskId]. Must be called once a request
+     * finishes — whether it succeeded, failed or was cancelled — so ordinary
+     * automation actions cannot run outside an authorized task.
+     */
+    fun releaseTask(taskId: String?) {
+        approvalManager.closeTask(taskId)
+        // Task ended: stop enforcing its target window.
+        SynaAccessibilityService.instance?.clearExpectedPackage()
+    }
+
+    /** Human-readable task description for the task approval prompt. */
+    fun buildTaskSummary(userText: String, targetHint: String = ""): String =
+        approvalManager.buildTaskSummary(userText, targetHint)
+
+    /**
+     * Obtain the single task-level authorization up front, before any external
+     * application is launched. Returns true when the task may proceed.
+     */
+    fun requestTaskAuthorization(taskId: String, taskSummary: String): Boolean {
+        if (approvalManager.hasActiveTask(taskId)) return true
+        return approvalManager.requestTaskApprovalBlocking(taskSummary, taskId) != null
+    }
+
+    /** Exposed for the approval UI so it can render a task-style prompt. */
+    fun isTaskOrdinaryAction(name: String): Boolean = approvalManager.isTaskOrdinaryAction(name)
 
     private fun decl(
         name: String,

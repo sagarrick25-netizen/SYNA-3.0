@@ -291,6 +291,22 @@ class WebAppBridge(
     @JavascriptInterface
     fun getDiagnostics(): String = diagnostics.getErrorsJson().toString()
 
+    /**
+     * Record a JavaScript error / unhandled rejection in native diagnostics.
+     * Values are truncated and sanitized by DiagnosticsManager before storage.
+     */
+    @JavascriptInterface
+    fun logJsError(type: String, message: String, stack: String) {
+        runCatching {
+            diagnostics.recordError(
+                type = "JS:${type.take(40).ifBlank { "Error" }}",
+                message = message.take(500).ifBlank { "Unknown JavaScript error" },
+                source = "WebView",
+                stackTrace = stack.take(2500)
+            )
+        }
+    }
+
     @JavascriptInterface
     fun clearDiagnostics(): String {
         diagnostics.clearErrors()

@@ -5,6 +5,25 @@ import com.syna.assistant.diagnostics.DiagnosticsManager
 import com.syna.assistant.memory.CentralMemory
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Complexity tiers used to bound the reasoning loop.
+ *
+ * The previous implementation used a single fixed `repeat(6)`, which made simple
+ * greetings over-think while multi-step accessibility automation ran out of
+ * steps. Bounds are now task-aware, and always bounded (never unlimited).
+ */
+private enum class TaskComplexity(val maxRounds: Int) {
+    /** Greetings, short factual questions, simple device lookups. */
+    SIMPLE(2),
+
+    /** Normal questions requiring context or a single tool call. */
+    NORMAL(4),
+
+    /** Multi-step cross-app automation or deep multi-tool reasoning. */
+    COMPLEX(8)
+}
 
 /**
  * Multi-step agentic cognitive engine using AIProviderRouter, TokenManager,
@@ -28,12 +47,35 @@ class CognitiveBrain(
             return Result.failure(IllegalStateException("LLM API Key missing. Please add it in Settings."))
         }
 
+        // One bounded task authorization per request. Ordinary automation actions
+        // inside this request share it; it is revoked when the request ends.
+        val taskId = "task_${System.currentTimeMillis()}_${Thread.currentThread().id}"
+        val taskSummary = tools.buildTaskSummary(userText)
+
+        // Adapt the reasoning bound to the request instead of a fixed limit.
+        val complexity = classifyComplexity(userText)
+        val maxRounds = complexity.maxRounds
+        val metrics = RequestMetrics()
+
+        // For automation requests, obtain the single task approval up front,
+        // BEFORE any external application is launched. Asking later would bring
+        // SYNA to the foreground and invalidate screen coordinates.
+        if (complexity == TaskComplexity.COMPLEX) {
+            onStatus("Checking task permission...")
+            val preAuthorized = tools.requestTaskAuthorization(taskId, taskSummary)
+            if (!preAuthorized) {
+                // User declined the task. Continue, but automation actions will be denied.
+                onStatus("Task not authorized. Automation actions will be blocked.")
+            }
+        }
+
         memory.appendMessage("user", userText)
         val systemPrompt = promptBuilder.buildSystemPrompt(userText)
         val rawHistory = memory.getRecentMessages(18)
 
         var lastError: Throwable? = null
 
+        try {
         for (target in targets) {
             val validated = router.validateModelForProvider(target.provider, target.model)
             if (validated.isFailure) {
@@ -50,20 +92,29 @@ class CognitiveBrain(
                     systemPrompt = systemPrompt,
                     history = trimmedHistory,
                     maxOutputTokens = outputBudget,
-                    onStatus = onStatus
+                    onStatus = onStatus,
+                    taskId = taskId,
+                    taskSummary = taskSummary,
+                    maxRounds = maxRounds,
+                    metrics = metrics
                 )
                 else -> runGeminiLoop(
                     target = target,
                     systemPrompt = systemPrompt,
                     history = trimmedHistory,
                     maxOutputTokens = outputBudget,
-                    onStatus = onStatus
+                    onStatus = onStatus,
+                    taskId = taskId,
+                    taskSummary = taskSummary,
+                    maxRounds = maxRounds,
+                    metrics = metrics
                 )
             }
 
             if (res.isSuccess) {
                 val reply = res.getOrThrow()
                 memory.appendMessage("assistant", reply)
+                recordMetrics(metrics, complexity, "success")
                 return Result.success(reply)
             }
 
@@ -78,10 +129,94 @@ class CognitiveBrain(
             if (!canFallback) break
             onStatus("Switching fallback provider...")
         }
+        } finally {
+            // Always revoke the task authorization when the request finishes.
+            tools.releaseTask(taskId)
+        }
 
         val finalErr = lastError ?: IllegalStateException("AI request failed")
         diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage")
+        recordMetrics(metrics, complexity, "failure", finalErr.message)
         return Result.failure(finalErr)
+    }
+
+    // ---------------------------------------------------------------------
+    // Adaptive reasoning bound + instrumentation
+    // ---------------------------------------------------------------------
+
+    /**
+     * Choose a bounded reasoning limit from the request.
+     *
+     * Heuristics (deliberately conservative — they only change the *bound*,
+     * never bypass verification):
+     *  - multi-step automation keywords (open/tap/scroll/search/type across apps)
+     *    -> COMPLEX
+     *  - very short greetings / simple questions -> SIMPLE
+     *  - everything else -> NORMAL
+     */
+    private fun classifyComplexity(userText: String): TaskComplexity {
+        val t = userText.lowercase().trim()
+        if (t.isBlank()) return TaskComplexity.NORMAL
+
+        val automationMarkers = listOf(
+            "open ", "launch", "tap", "click", "scroll", "swipe", "search",
+            "type ", "send a message", "automate", "set alarm", "turn on", "turn off",
+            "go to", "navigate", "read the screen", "what's on my screen", "in youtube",
+            "in whatsapp", "on instagram", "in chrome", "play ",
+            // Hindi / Hinglish commands
+            "kholo", "khol", "chalao", "chala", "khojo", "khoj", "dhundo", "dhud",
+            "tap karo", "scroll karo", "likho", "bhejo", "gaana", "gana",
+            "खोलो", "खोजो", "चलाओ", "गाना", "लिखो", "भेजो", "स्क्रॉल"
+        )
+        val hasAutomation = automationMarkers.any { t.contains(it) }
+
+        val simplePattern = Regex(
+            "^(hi|hey|hello|yo|namaste|namaskar|thanks|thank you|ok|okay|good|" +
+                "nice|cool|bye|goodbye)\\b"
+        )
+        val isGreeting = simplePattern.containsMatchIn(t) && t.length < 40
+        val isSimpleQuestion = t.length < 24 && (
+            t.startsWith("what") || t.startsWith("when") || t.startsWith("who") ||
+                t.startsWith("where") || t.startsWith("time") || t.endsWith("?")
+            )
+
+        return when {
+            hasAutomation -> TaskComplexity.COMPLEX
+            isGreeting || isSimpleQuestion -> TaskComplexity.SIMPLE
+            else -> TaskComplexity.NORMAL
+        }
+    }
+
+    /** Record end-to-end metrics. Reported, not used to claim improvements. */
+    private fun recordMetrics(
+        metrics: RequestMetrics,
+        complexity: TaskComplexity,
+        outcome: String,
+        failureReason: String? = null
+    ) {
+        val providerMs = metrics.providerNanos.get() / 1_000_000
+        val toolMs = metrics.toolNanos.get() / 1_000_000
+        val totalMs = (System.nanoTime() - metrics.startNanos) / 1_000_000
+        val msg = buildString {
+            append("complexity=${complexity.name} rounds=${metrics.rounds.get()} ")
+            append("tools=${metrics.toolCalls.get()} ")
+            append("providerMs=$providerMs toolMs=$toolMs totalMs=$totalMs ")
+            append("timeouts=${metrics.timeoutCount.get()} retries=${metrics.retryCount.get()} ")
+            append("outcome=$outcome")
+            if (failureReason != null) append(" failure=${failureReason.take(120)}")
+        }
+        diagnostics?.recordError(type = "Perf", message = msg, source = "CognitiveBrain")
+    }
+
+    /** Mutable per-request instrumentation counters. */
+    private class RequestMetrics {
+        val startNanos: Long = System.nanoTime()
+        val providerNanos = AtomicLong(0)
+        val toolNanos = AtomicLong(0)
+        val rounds = java.util.concurrent.atomic.AtomicInteger(0)
+        val toolCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val timeoutCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val retryCount = java.util.concurrent.atomic.AtomicInteger(0)
     }
 
     private fun runGeminiLoop(
@@ -89,7 +224,11 @@ class CognitiveBrain(
         systemPrompt: String,
         history: List<Pair<String, String>>,
         maxOutputTokens: Int,
-        onStatus: (String) -> Unit
+        onStatus: (String) -> Unit,
+        taskId: String? = null,
+        taskSummary: String = "",
+        maxRounds: Int = 6,
+        metrics: RequestMetrics? = null
     ): Result<String> {
         val url = router.endpointFor(target.provider, target.model, target.apiKey)
         val contents = JSONArray()
@@ -105,7 +244,8 @@ class CognitiveBrain(
         )
         val executedSignatures = HashSet<String>()
 
-        repeat(6) {
+        repeat(maxRounds) { round ->
+            metrics?.rounds?.incrementAndGet()
             onStatus("Thinking...")
             val payload = JSONObject().apply {
                 put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
@@ -114,8 +254,10 @@ class CognitiveBrain(
                 put("generationConfig", JSONObject().put("maxOutputTokens", maxOutputTokens))
             }
 
+            val t0 = System.nanoTime()
             val responseJson = router.postJsonWithRetry(target.provider, url, payload, emptyMap())
                 .getOrElse { return Result.failure(it) }
+            metrics?.providerNanos?.addAndGet(System.nanoTime() - t0)
 
             val candidates = responseJson.optJSONArray("candidates")
                 ?: return Result.failure(IllegalStateException("No response candidates from Gemini"))
@@ -158,7 +300,11 @@ class CognitiveBrain(
                     JSONObject().put("ok", false).put("state", "skipped_duplicate").put("error", "Duplicate tool call prevented.")
                 } else {
                     onStatus("Running $fnName...")
-                    tools.execute(fnName, fnArgs)
+                    metrics?.toolCalls?.incrementAndGet()
+                    val tt0 = System.nanoTime()
+                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary)
+                    metrics?.toolNanos?.addAndGet(System.nanoTime() - tt0)
+                    out
                 }
                 responseParts.put(JSONObject().apply {
                     put("functionResponse", JSONObject().apply {
@@ -174,7 +320,9 @@ class CognitiveBrain(
             })
         }
 
-        return Result.failure(IllegalStateException("Exceeded maximum reasoning steps"))
+        return Result.failure(
+            IllegalStateException("Reasoning limit reached ($maxRounds rounds) without a final answer. Try a simpler request.")
+        )
     }
 
     private fun runOpenAiLoop(
@@ -182,7 +330,11 @@ class CognitiveBrain(
         systemPrompt: String,
         history: List<Pair<String, String>>,
         maxOutputTokens: Int,
-        onStatus: (String) -> Unit
+        onStatus: (String) -> Unit,
+        taskId: String? = null,
+        taskSummary: String = "",
+        maxRounds: Int = 6,
+        metrics: RequestMetrics? = null
     ): Result<String> {
         val url = router.endpointFor(target.provider, target.model, target.apiKey)
         val headers = router.headersFor(target.provider, target.apiKey)
@@ -196,7 +348,8 @@ class CognitiveBrain(
         val toolDefs = tools.getOpenAiTools()
         val executedSignatures = HashSet<String>()
 
-        repeat(6) {
+        repeat(maxRounds) { round ->
+            metrics?.rounds?.incrementAndGet()
             onStatus("Thinking...")
             val payload = JSONObject().apply {
                 put("model", target.model)
@@ -205,8 +358,10 @@ class CognitiveBrain(
                 put("max_tokens", maxOutputTokens)
             }
 
+            val t0 = System.nanoTime()
             val responseJson = router.postJsonWithRetry(target.provider, url, payload, headers)
                 .getOrElse { return Result.failure(it) }
+            metrics?.providerNanos?.addAndGet(System.nanoTime() - t0)
 
             val choices = responseJson.optJSONArray("choices")
                 ?: return Result.failure(IllegalStateException("No choices from ${target.provider}"))
@@ -238,7 +393,11 @@ class CognitiveBrain(
                     JSONObject().put("ok", false).put("state", "skipped_duplicate").put("error", "Duplicate tool call prevented.")
                 } else {
                     onStatus("Running $fnName...")
-                    tools.execute(fnName, fnArgs)
+                    metrics?.toolCalls?.incrementAndGet()
+                    val tt0 = System.nanoTime()
+                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary)
+                    metrics?.toolNanos?.addAndGet(System.nanoTime() - tt0)
+                    out
                 }
                 messages.put(JSONObject().apply {
                     put("role", "tool")
@@ -248,6 +407,8 @@ class CognitiveBrain(
             }
         }
 
-        return Result.failure(IllegalStateException("Exceeded maximum reasoning steps"))
+        return Result.failure(
+            IllegalStateException("Reasoning limit reached ($maxRounds rounds) without a final answer. Try a simpler request.")
+        )
     }
 }
