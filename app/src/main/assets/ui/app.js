@@ -25,11 +25,6 @@ function init() {
   currentSettings = JSON.parse(SynaBridge.getSettings());
   orbCtrl.init(Boolean(currentSettings.reducedMotion));
   
-  // Initialize wake word if enabled
-  if (currentSettings.wakeWordEnabled) {
-    SynaBridge.startWakeWord();
-  }
-
   settingsCtrl = new SettingsController(
     SynaBridge,
     (updated) => {
@@ -283,9 +278,15 @@ window.onVoiceState = (state) => {
   }
 };
 window.onVoiceTranscript = (text) => {
+  if (typeof text !== "string" || !text.trim()) return;
   chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
   SynaBridge.sendMessage(text);
+};
+window.onUpdateDetected = (update) => {
+  if (!update || !update.version) return;
+  const detected = update.detectedAt ? new Date(update.detectedAt).toLocaleString() : "time unavailable";
+  chatCtrl.appendMessage("assistant", `SYNA has been updated successfully.\n\nVersion: ${update.version}\nPrevious version: ${update.previousVersion || "not recorded"}\nUpdate detected: ${detected}\n\nPhase 1`);
 };
 window.onMemorySync = (res) => {
   if (res.ok) chatCtrl.appendMessage("assistant", `Memory Sync: ${res.message}`);
@@ -304,7 +305,10 @@ window.onActionApprovalRequest = (req) => {
     ? "Allow Automation Task?"
     : "Action Approval Required";
   $("approve-yes-btn").textContent = isTask ? "Allow Task" : "Allow Action";
-  $("approval-summary").textContent = req.summary || "SYNA requests permission to execute a sensitive action.";
+  const taskScope = isTask
+    ? `\n\nTarget app: ${req.targetApp || "the app named in the request"}\nTask ID: ${req.taskId || "unknown"}\nAuthorization duration: ${req.ttlSeconds || 600} seconds`
+    : "";
+  $("approval-summary").textContent = (req.summary || "SYNA requests permission to execute a sensitive action.") + taskScope;
   $("approval-modal").classList.remove("hidden");
 };
 window.onKeyboardState = (state) => {

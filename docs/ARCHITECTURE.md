@@ -7,9 +7,9 @@
 - `notifications/`: `SynaNotificationListener` (`NotificationListenerService`).
 - `memory/`: `CentralMemory` (SQLite v2 with safe migrations), `CloudMemorySync` (single-file Drive update / custom HTTPS), `MemoryManager`.
 - `security/`: `SecureStorage` (Android Keystore AES-256-GCM), `PrivacyController`, `ActionApprovalManager`.
-- `diagnostics/`: `DiagnosticsManager`, `ErrorRecord`.
+- `diagnostics/`: `DiagnosticsManager`, `ErrorRecord`, `UpdateHistoryManager`.
 - `control/`: `PhoneController`, `SynaAccessibilityService`.
-- `voice/`: `VoiceEngine`, `SynaForegroundService`.
+- `voice/`: `VoiceEngine`, `VoiceSessionGate`, `SynaQuickLaunchNotification` (ordinary notification; no microphone service).
 - `bridge/`: `SettingsStore`, `WebAppBridge`.
 - `scheduler/`: `RoutineScheduler`.
 
@@ -17,3 +17,5 @@
 - `index.html`, `styles.css`, `app.js`
 - `modules/`: `chat.js`, `settings.js`, `memory.js`, `diagnostics.js`, `device_dashboard.js`, `notification_center.js`, `animations.js`
 - `shaders/`: `orb.vert`, `orb.frag`
+
+The microphone is Activity-foreground gated. Explicit commands use Android `SpeechRecognizer`; wake-word listening is blocked until a genuine licensed keyword model is integrated. Diagnostics, task authorization, update detection and current limitations are described in [`architecture/`](architecture/PROJECT_ARCHITECTURE.md).

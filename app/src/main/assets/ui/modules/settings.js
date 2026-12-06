@@ -212,7 +212,7 @@ export class SettingsController {
           <div class="control-box">
             <div>
               <div class="control-title">Wake Word ("Hey SYNA")</div>
-              <div class="control-sub">Foreground-only wake word detection. Uses microphone only while SYNA is open.</div>
+              <div class="control-sub">Wake detection currently requires a licensed on-device keyword model. Until one is installed, the microphone button remains available and no background microphone is used.</div>
             </div>
             <label class="checkbox-row" style="margin-top:8px">
               <input id="s-wakeword" type="checkbox" ${s.wakeWordEnabled ? "checked" : ""} />
@@ -393,16 +393,18 @@ export class SettingsController {
 
       case "diagnostics":
         this.detailEl.innerHTML = `
-          <div class="mem-actions">
-            <button id="diag-clear" class="mini-btn danger">Clear Logs</button>
-          </div>
+          <div id="diag-clear-confirm" class="hidden"></div>
           <div id="diag-list"></div>
         `;
-        renderDiagnostics(this.detailEl.querySelector("#diag-list"), JSON.parse(this.bridge.getDiagnostics()));
-        this.detailEl.querySelector("#diag-clear").onclick = () => {
-          this.bridge.clearDiagnostics();
-          this.showSection("diagnostics");
-        };
+        renderDiagnostics(this.detailEl.querySelector("#diag-list"), JSON.parse(this.bridge.getAllDiagnostics()), this.bridge, (confirmAll = false) => {
+          const reload = () => this.showSection("diagnostics");
+          if (!confirmAll) return reload();
+          const confirm = this.detailEl.querySelector("#diag-clear-confirm");
+          confirm.classList.remove("hidden");
+          confirm.innerHTML = `<div class="mem-item"><strong>Clear all diagnostic records?</strong><div class="mem-val">This removes saved errors, performance records, and timeline events.</div><button id="diag-cancel-clear" class="mini-btn">Cancel</button><button id="diag-confirm-clear" class="mini-btn danger">Clear all</button></div>`;
+          confirm.querySelector("#diag-cancel-clear").onclick = () => confirm.classList.add("hidden");
+          confirm.querySelector("#diag-confirm-clear").onclick = () => { this.bridge.clearDiagnostics(); reload(); };
+        }, JSON.parse(this.bridge.getDiagnosticsOverview()));
         break;
 
       case "about":
@@ -410,7 +412,7 @@ export class SettingsController {
           <div class="mem-item">
             <strong>SYNA 3.1 Personal AI Assistant</strong>
             <div class="mem-val">
-              Version: 3.1.0<br/>
+              Version: ${JSON.parse(this.bridge.getUpdateHistory()).version} (code ${JSON.parse(this.bridge.getUpdateHistory()).versionCode})<br/>
               Package: com.syna.assistant<br/>
               Engine: Multi-provider AI Router + Device &amp; Notification Intelligence + Android Keystore Security.
             </div>

@@ -473,6 +473,21 @@ input:focus, select:focus { border-color: var(--accent); }
   border-bottom: 1px solid var(--border);
 }
 .diag-count { font-size: 12px; color: var(--muted); font-weight: 600; }
+.diag-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin: 8px 0 12px; }
+.diag-health { color: var(--muted); font-size: 12px; margin: 8px 0; }
+.diag-health > details { background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 9px; }
+.diag-health summary { cursor: pointer; color: var(--accent); font-weight: 650; }
+.diag-health-section { margin-top: 7px; border-top: 1px solid var(--border); padding-top: 7px; }
+.diag-health pre { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-size: 10px; }
+.diag-stat { display: flex; flex-direction: column; gap: 3px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 9px; }
+.diag-stat strong { color: var(--accent); font-size: 17px; }
+.diag-stat span { color: var(--muted); font-size: 10px; }
+.diag-tabs, .diag-controls { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.diag-tabs button { border: 1px solid var(--border); background: var(--surface); color: var(--muted); border-radius: 20px; padding: 6px 10px; font-size: 11px; }
+.diag-tabs button.active { border-color: var(--accent); color: var(--accent); }
+.diag-controls input, .diag-controls select { min-width: 0; flex: 1 1 120px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 7px; }
+.diag-top label { display: flex; gap: 6px; align-items: center; flex: 1; }
+.diag-card details pre { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .diag-card {
   background: var(--surface-2);
@@ -485,6 +500,11 @@ input:focus, select:focus { border-color: var(--accent); }
 }
 .diag-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; flex-wrap: wrap; gap: 4px; }
 .diag-type { font-weight: 700; color: #fda4af; flex: 1; min-width: 0; }
+.diag-slow .diag-type { color: #fbbf24; }
+.diag-very_slow .diag-type { color: #fb923c; }
+.diag-critical { border-color: rgba(244, 63, 94, .8); }
+.diag-critical .diag-type { color: #fb7185; }
+.diag-event .diag-type { color: var(--accent); }
 .diag-time { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .diag-copy-btn { font-size: 10px; padding: 2px 8px; }
 .diag-msg { margin-bottom: 4px; word-break: break-word; overflow-wrap: anywhere; }

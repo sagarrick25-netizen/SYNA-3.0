@@ -1,11 +1,19 @@
 package com.syna.assistant.bridge
 
 import android.webkit.JavascriptInterface
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Debug
+import android.webkit.WebView
 import com.syna.assistant.brain.AIProviderRouter
 import com.syna.assistant.brain.CognitiveBrain
 import com.syna.assistant.control.PhoneController
 import com.syna.assistant.control.SynaAccessibilityService
 import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.diagnostics.UpdateHistoryManager
 import com.syna.assistant.intelligence.DeviceIntelligence
 import com.syna.assistant.intelligence.RecommendationEngine
 import com.syna.assistant.intelligence.RoutineEngine
@@ -40,6 +48,7 @@ class WebAppBridge(
     private val recommendationEngine: RecommendationEngine,
     private val approvalManager: ActionApprovalManager,
     private val diagnostics: DiagnosticsManager,
+    private val updateHistory: UpdateHistoryManager,
     private val scope: CoroutineScope,
     private val emitEvent: (String, String) -> Unit
 ) {
@@ -140,6 +149,7 @@ class WebAppBridge(
                         else -> "SYNA could not generate a response. Please try again."
                     }
                     emitEvent("onBrainError", JSONObject.quote(friendlyMsg))
+                    voice.onCommandPipelineFailure(friendlyMsg)
                     diagnostics?.recordThrowable("WebAppBridge.sendMessage", err, "sendMessage")
                 }
             } finally {
@@ -291,6 +301,93 @@ class WebAppBridge(
     @JavascriptInterface
     fun getDiagnostics(): String = diagnostics.getErrorsJson().toString()
 
+    @JavascriptInterface
+    fun getAllDiagnostics(): String = diagnostics.getAllJson().toString()
+
+    @JavascriptInterface
+    fun getPerformanceDiagnostics(): String = diagnostics.getPerformanceJson().toString()
+
+    @JavascriptInterface
+    fun getDiagnosticEvents(): String = diagnostics.getEventsJson().toString()
+
+    @JavascriptInterface
+    fun getUpdateHistory(): String = updateHistory.snapshot().toString()
+
+    @JavascriptInterface
+    fun getDiagnosticsOverview(): String = runCatching {
+        val app = context.applicationContext as com.syna.assistant.SynaApplication
+        val runtime = Runtime.getRuntime()
+        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = connectivity.activeNetwork
+        val capabilities = network?.let(connectivity::getNetworkCapabilities)
+        val networkStatus = when {
+            network == null -> "OFFLINE"
+            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true -> "ONLINE"
+            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true -> "UNVERIFIED"
+            else -> "OFFLINE"
+        }
+        val update = updateHistory.snapshot()
+        val webViewVersion = runCatching { WebView.getCurrentWebViewPackage()?.versionName }.getOrNull()
+        JSONObject().apply {
+            put("application", JSONObject().put("name", "SYNA").put("package", context.packageName)
+                .put("version", update.optString("version")).put("versionCode", update.optLong("versionCode"))
+                .put("buildType", if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) "debug" else "release")
+                .put("buildTimestamp", "UNKNOWN").put("installationTime", update.optLong("installationTime"))
+                .put("lastSuccessfulUpdateDetection", update.optLong("lastDetectedUpdate"))
+                .put("previousVersion", update.optString("previousVersion", "not recorded")))
+            put("device", JSONObject().put("androidVersion", Build.VERSION.RELEASE ?: "unknown")
+                .put("apiLevel", Build.VERSION.SDK_INT).put("model", Build.MODEL ?: "unknown"))
+            put("runtime", JSONObject().put("processAlive", true)
+                .put("uptimeMs", (System.currentTimeMillis() - app.processStartedAtMs).coerceAtLeast(0L))
+                .put("heapUsedBytes", runtime.totalMemory() - runtime.freeMemory())
+                .put("heapAllocatedBytes", runtime.totalMemory()).put("heapMaxBytes", runtime.maxMemory())
+                .put("nativeHeapBytes", Debug.getNativeHeapAllocatedSize()).put("cpuMetrics", "UNKNOWN"))
+            put("foreground", voice.isHostForeground())
+            put("voice", voice.getDiagnosticsSnapshot())
+            val accessibilityRecords = diagnostics.getAllJson()
+            var accessibilityActions = 0
+            var accessibilitySuccess = 0
+            var accessibilityFailure = 0
+            var staleWindowDetections = 0
+            var missingNodeErrors = 0
+            var lastSuccessfulAction = ""
+            var lastAccessibilityFailure = ""
+            for (i in 0 until accessibilityRecords.length()) {
+                val record = accessibilityRecords.optJSONObject(i) ?: continue
+                if (record.optString("component") != "Accessibility") continue
+                accessibilityActions++
+                if (record.optString("outcome") == "success") {
+                    accessibilitySuccess++
+                    if (lastSuccessfulAction.isBlank()) lastSuccessfulAction = record.optString("eventType")
+                } else {
+                    accessibilityFailure++
+                    if (lastAccessibilityFailure.isBlank()) lastAccessibilityFailure = record.optString("message")
+                }
+                val metadata = runCatching { JSONObject(record.optString("metadata", "{}")) }.getOrDefault(JSONObject())
+                if (metadata.optString("state") in setOf("wrong_target", "window_unavailable", "stale_snapshot")) staleWindowDetections++
+                if (record.optString("message").contains("element not found", ignoreCase = true)) missingNodeErrors++
+            }
+            put("accessibility", JSONObject().put("enabled", SynaAccessibilityService.isEnabled())
+                .put("connected", SynaAccessibilityService.instance != null)
+                .put("activePackage", SynaAccessibilityService.instance?.getActivePackage() ?: JSONObject.NULL)
+                .put("expectedTargetPackage", SynaAccessibilityService.instance?.getExpectedPackage() ?: JSONObject.NULL)
+                .put("activeTaskScopes", approvalManager.activeTaskScopesJson())
+                .put("retainedActionCount", accessibilityActions).put("retainedSuccessCount", accessibilitySuccess)
+                .put("retainedFailureCount", accessibilityFailure).put("staleWindowDetections", staleWindowDetections)
+                .put("missingNodeErrors", missingNodeErrors).put("lastSuccessfulAction", lastSuccessfulAction)
+                .put("lastFailureReason", lastAccessibilityFailure))
+            put("network", networkStatus)
+            val providerStatus = router.getStatusJson().put("metrics", diagnostics.getPerformanceSummaryJson())
+            put("providers", providerStatus)
+            put("updateHistory", update)
+            put("memory", memoryManager.central.getDiagnosticsSnapshot())
+            put("webView", JSONObject().put("available", webViewVersion != null)
+                .put("version", webViewVersion ?: "UNKNOWN").put("bridge", "PASS"))
+            put("mainThreadResponsiveness", "NOT_MEASURED")
+            put("backgroundTasks", "NOT_APPLICABLE")
+        }
+    }.getOrElse { error -> JSONObject().put("status", "FAIL").put("errorType", error.javaClass.simpleName) }.toString()
+
     /**
      * Record a JavaScript error / unhandled rejection in native diagnostics.
      * Values are truncated and sanitized by DiagnosticsManager before storage.
@@ -311,6 +408,18 @@ class WebAppBridge(
     fun clearDiagnostics(): String {
         diagnostics.clearErrors()
         return JSONObject().put("ok", true).toString()
+    }
+
+    @JavascriptInterface
+    fun clearDiagnosticRecords(idsJson: String): String {
+        return try {
+            val ids = JSONArray(idsJson)
+            val selected = (0 until ids.length()).mapNotNull { ids.optString(it).takeIf(String::isNotBlank) }.toSet()
+            diagnostics.clearRecords(selected)
+            JSONObject().put("ok", true).put("cleared", selected.size).toString()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "Invalid record selection").toString()
+        }
     }
 
     @JavascriptInterface

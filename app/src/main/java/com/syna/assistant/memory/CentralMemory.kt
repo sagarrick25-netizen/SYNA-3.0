@@ -191,4 +191,24 @@ class CentralMemory(private val appContext: Context) :
         }
         return count
     }
+
+    /** Read-only health probe; never returns conversation or memory content. */
+    fun getDiagnosticsSnapshot(): JSONObject = runCatching {
+        val db = readableDatabase
+        fun count(table: String): Long = db.rawQuery("SELECT COUNT(*) FROM $table", null).use {
+            if (it.moveToFirst()) it.getLong(0) else 0L
+        }
+        val integrity = db.rawQuery("PRAGMA integrity_check(1)", null).use {
+            if (it.moveToFirst()) it.getString(0) else "unknown"
+        }
+        JSONObject().put("initialization", "PASS").put("databaseVersion", db.version)
+            .put("migrationStatus", if (db.version >= 2) "CURRENT" else "OUTDATED")
+            .put("readHealth", "PASS").put("writeHealth", "NOT_TESTED")
+            .put("memoryRecordCount", count("memories")).put("messageRecordCount", count("messages"))
+            .put("integrity", integrity).put("corruptionDetected", integrity != "ok")
+            .put("backupRecoveryStatus", "UNKNOWN")
+    }.getOrElse { error ->
+        JSONObject().put("initialization", "UNKNOWN").put("readHealth", "FAIL")
+            .put("errorType", error.javaClass.simpleName)
+    }
 }

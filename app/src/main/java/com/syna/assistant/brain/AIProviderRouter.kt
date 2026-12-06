@@ -191,7 +191,8 @@ class AIProviderRouter(
         url: String,
         payload: JSONObject,
         headers: Map<String, String>,
-        maxRetries: Int = 2
+        maxRetries: Int = 2,
+        onAttemptFailure: ((ErrorKind, Boolean) -> Unit)? = null
     ): Result<JSONObject> {
         if (isQuotaExhausted(provider)) {
             return Result.failure(
@@ -214,6 +215,7 @@ class AIProviderRouter(
             val shouldRetry = ex != null &&
                 (ex.kind == ErrorKind.RATE_LIMITED || ex.kind == ErrorKind.PROVIDER_UNAVAILABLE || ex.kind == ErrorKind.TIMEOUT) &&
                 attempt < maxRetries
+            if (ex != null) onAttemptFailure?.invoke(ex.kind, shouldRetry)
 
             if (!shouldRetry) {
                 if (ex != null) {
@@ -384,6 +386,8 @@ class AIProviderRouter(
     fun getStatusJson(): JSONObject = JSONObject().apply {
         put("activeProvider", settings.llmProvider)
         put("activeModel", settings.effectiveModel())
+        put("apiKeyConfigured", settings.llmApiKey.isNotBlank())
+        put("health", if (settings.llmApiKey.isBlank()) "MISSING_CREDENTIAL" else "CONFIGURED_NOT_PROBED")
         put("fallbackEnabled", settings.fallbackProvidersEnabled)
         put("quotaExhausted", isQuotaExhausted(settings.llmProvider))
         put("usage", tokenManager.getUsageJson())

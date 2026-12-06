@@ -2,23 +2,21 @@ package com.syna.assistant
 
 import android.app.Application
 import com.syna.assistant.bridge.SettingsStore
+import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.diagnostics.UpdateHistoryManager
 import com.syna.assistant.voice.VoiceEngine
 import org.json.JSONObject
 
 /**
- * Application-scoped owner of [VoiceEngine].
- *
- * Why this exists: the wake-word session must survive Activity pause, resume,
- * recreation and navigation while the microphone foreground service runs.
- * Previously VoiceEngine was owned by MainActivity, so leaving the activity
- * (or rotating it) destroyed the listening session.
- *
- * The engine holds no Activity reference. UI events are delivered through
- * [voiceUiCallback], which MainActivity rebinds on every onCreate and clears
- * when the activity is destroyed. If no activity is attached, the engine keeps
- * running silently (wake word still works, UI simply is not updated).
+ * Application-scoped bridge owner. Microphone capture is explicitly gated by
+ * MainActivity foreground lifecycle and stops when that Activity pauses.
  */
 class SynaApplication : Application() {
+
+    val processStartedAtMs: Long = System.currentTimeMillis()
+
+    lateinit var updateHistory: UpdateHistoryManager
+        private set
 
     lateinit var voiceEngine: VoiceEngine
         private set
@@ -29,6 +27,8 @@ class SynaApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        updateHistory = UpdateHistoryManager(this)
+        updateHistory.detectInstalledVersionChange()
         val settings = SettingsStore(this)
         voiceEngine = VoiceEngine(
             context = this,
@@ -39,7 +39,7 @@ class SynaApplication : Application() {
             onVoiceState = { state ->
                 voiceUiCallback?.invoke("onVoiceState", JSONObject.quote(state))
             },
-            diagnostics = null
+            diagnostics = DiagnosticsManager(this)
         )
     }
 }

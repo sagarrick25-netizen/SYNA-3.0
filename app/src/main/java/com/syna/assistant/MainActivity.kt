@@ -47,8 +47,8 @@ import com.syna.assistant.notifications.SynaNotificationListener
 import com.syna.assistant.scheduler.RoutineScheduler
 import com.syna.assistant.security.ActionApprovalManager
 import com.syna.assistant.security.PrivacyController
-import com.syna.assistant.voice.SynaForegroundService
 import com.syna.assistant.voice.VoiceEngine
+import com.syna.assistant.voice.SynaQuickLaunchNotification
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -66,6 +66,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var voiceEngine: VoiceEngine
     private lateinit var bridge: WebAppBridge
     private lateinit var routineScheduler: RoutineScheduler
+    private lateinit var diagnostics: DiagnosticsManager
+    @Volatile private var webPageReady = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -78,8 +80,9 @@ class MainActivity : AppCompatActivity() {
         insetsController.isAppearanceLightStatusBars = false
         insetsController.isAppearanceLightNavigationBars = false
 
-        val diagnostics = DiagnosticsManager(this)
+        diagnostics = DiagnosticsManager(this)
         diagnostics.installUncaughtExceptionHandler()
+        val updateHistory = (application as SynaApplication).updateHistory
 
         val settings = SettingsStore(this)
         val privacy = PrivacyController(this)
@@ -142,6 +145,17 @@ class MainActivity : AppCompatActivity() {
             this.settings.allowFileAccess = false
             this.settings.allowContentAccess = false
             webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    webPageReady = false
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    webPageReady = true
+                    if (::bridge.isInitialized && bridge.isWakeWordEnabled()) bridge.startWakeWord()
+                    val update = updateHistory.consumePendingNotice() ?: return
+                    emitToJs("onUpdateDetected", update.toString())
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest
@@ -183,6 +197,7 @@ class MainActivity : AppCompatActivity() {
             recommendationEngine = recommendationEngine,
             approvalManager = approvalManager,
             diagnostics = diagnostics,
+            updateHistory = updateHistory,
             scope = scope,
             emitEvent = ::emitToJs
         )
@@ -213,14 +228,25 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl(ENTRY_URL)
 
         requestRuntimePermissions()
-        startAssistantService()
+        postQuickLaunchNotificationIfAllowed()
         routineScheduler.start()
     }
 
     private fun emitToJs(fnName: String, jsonArg: String) {
         runOnUiThread {
-            if (::webView.isInitialized) {
-                webView.evaluateJavascript("window.$fnName && window.$fnName($jsonArg);", null)
+            if (::webView.isInitialized && webPageReady) {
+                val safeFunction = JSONObject.quote(fnName)
+                val script = "(function(){try{var f=window[$safeFunction];if(typeof f!=='function')return 'missing';f($jsonArg);return 'ok';}catch(e){return {message:e&&e.message||'callback error',stack:e&&e.stack||''};}})()"
+                webView.evaluateJavascript(script) { raw ->
+                    if (raw == "\"missing\"") {
+                        diagnostics.recordEvent("WARNING", "WARNING", "WebViewBridge", "CallbackMissing", "JavaScript callback was not registered", metadata = "{\"function\":$safeFunction}")
+                    } else if (raw != null && raw.startsWith("{\"message\"")) {
+                        runCatching {
+                            val error = JSONObject(raw)
+                            diagnostics.recordError("NativeToJavaScript", error.optString("message", "Callback failed"), fnName, stackTrace = error.optString("stack", ""))
+                        }
+                    }
+                }
             }
         }
     }
@@ -240,35 +266,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startAssistantService() {
-        val svcIntent = Intent(this, SynaForegroundService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(svcIntent)
-        } else {
-            startService(svcIntent)
+    private fun postQuickLaunchNotificationIfAllowed() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        SynaQuickLaunchNotification.post(this)
+    }
+
+    @Deprecated("Deprecated in Android API")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 101 && grantResults.any { it == PackageManager.PERMISSION_GRANTED }) {
+            postQuickLaunchNotificationIfAllowed()
         }
     }
 
     override fun onResume() {
         super.onResume()
-        // (Re)bind voice UI delivery and ensure the wake session is running.
+        // The Activity is the only foreground-session authority. VoiceEngine is
+        // Application-scoped for bridge continuity, but cannot capture in background.
         (application as? SynaApplication)?.voiceUiCallback = { fn, json -> emitToJs(fn, json) }
-        if (::bridge.isInitialized && bridge.isWakeWordEnabled() && !voiceEngine.isWakeWordActive()) {
+        voiceEngine.setHostForeground(true)
+        if (webPageReady && ::bridge.isInitialized && bridge.isWakeWordEnabled() && !voiceEngine.isWakeWordActive()) {
             bridge.startWakeWord()
         }
     }
 
     override fun onPause() {
         super.onPause()
-        // Wake-word detection intentionally keeps running while the microphone
-        // foreground service is alive, so it can work when another app is in
-        // the foreground. Android requires that service for background mic use.
+        // Background, home-screen and app-switch transitions all invalidate the
+        // active recognizer session and release audio resources.
+        if (::voiceEngine.isInitialized) voiceEngine.setHostForeground(false)
     }
 
     override fun onDestroy() {
+        webPageReady = false
         if (::routineScheduler.isInitialized) routineScheduler.stop()
-        // Detach this activity's UI callback, but do NOT destroy the shared
-        // voice engine: the Application owns it and the wake session may continue.
+        // Detach UI delivery. The foreground session was already stopped in onPause.
         (application as? SynaApplication)?.voiceUiCallback = null
         scope.cancel()
         super.onDestroy()

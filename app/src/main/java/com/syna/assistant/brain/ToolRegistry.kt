@@ -36,7 +36,7 @@ class ToolRegistry(
         put(decl("open_settings_panel", "Open Android system settings panel (wifi, bluetooth, accessibility, sound, display, notifications, general).", mapOf("panel" to ("string" to "Panel name")), listOf("panel")))
         put(decl("inspect_screen", "Read visible UI text and clickable elements on the current screen (requires Accessibility).", emptyMap(), emptyList()))
         put(decl("tap_ui_text", "Tap an on-screen button or text element (requires Accessibility & approval).", mapOf("text" to ("string" to "Visible text or description to tap")), listOf("text")))
-        put(decl("tap_coordinates", "Tap specific X, Y screen coordinates (requires Accessibility & approval).", mapOf("x" to ("number" to "X pixel"), "y" to ("number" to "Y pixel")), listOf("x", "y")))
+        put(decl("tap_coordinates", "Tap X,Y coordinates from the most recent inspect_screen result; include its snapshotId (requires Accessibility & task approval).", mapOf("x" to ("number" to "X pixel"), "y" to ("number" to "Y pixel"), "snapshot_id" to ("string" to "snapshotId returned by inspect_screen")), listOf("x", "y", "snapshot_id")))
         put(decl("type_text", "Type text into the currently focused input box (requires Accessibility & approval).", mapOf("text" to ("string" to "Text to type")), listOf("text")))
         put(decl("swipe_screen", "Swipe the screen up, down, left, or right (requires Accessibility).", mapOf("direction" to ("string" to "up, down, left, or right")), listOf("direction")))
         put(decl("system_navigation", "Perform global Android navigation: back, home, recents, notifications, quick_settings.", mapOf("action" to ("string" to "Navigation action")), listOf("action")))
@@ -86,10 +86,11 @@ class ToolRegistry(
         } else if (approvalManager.isTaskOrdinaryAction(name)) {
             // Ordinary automation action: needs one task-level authorization.
             if (!approvalManager.canExecute(name, taskId)) {
+                val targetApp = if (name == "open_app") args.optString("app_name") else ""
                 val grantedId = if (taskId != null) {
-                    approvalManager.requestTaskApprovalBlocking(taskSummary, taskId)
+                    approvalManager.requestTaskApprovalBlocking(taskSummary, taskId, targetApp = targetApp)
                 } else {
-                    approvalManager.requestTaskApprovalBlocking(taskSummary, "adhoc_${System.currentTimeMillis()}")
+                    approvalManager.requestTaskApprovalBlocking(taskSummary, "adhoc_${System.currentTimeMillis()}", targetApp = targetApp)
                 }
                 if (grantedId == null) {
                     return JSONObject()
@@ -100,6 +101,11 @@ class ToolRegistry(
             }
         }
 
+        if (name == "open_app" && !approvalManager.isTargetAppWithinTaskScope(taskId, args.optString("app_name"))) {
+            return JSONObject().put("ok", false).put("state", "target_out_of_scope")
+                .put("error", "The requested app is outside the approved task scope. Request approval for the intended app before launching it.")
+        }
+
         return try {
             val result = when (name) {
                 "open_app" -> phone.openApp(args.optString("app_name")).also { r ->
@@ -107,7 +113,21 @@ class ToolRegistry(
                     // can verify they are acting on the intended screen.
                     if (r.optBoolean("ok", false)) {
                         val pkg = r.optString("package", "")
-                        if (pkg.isNotBlank()) SynaAccessibilityService.instance?.setExpectedPackage(pkg)
+                        if (pkg.isNotBlank()) {
+                            val service = SynaAccessibilityService.instance
+                            service?.setExpectedPackage(pkg)
+                            val verification = service?.verifyExpectedTarget()
+                            if (verification != null) {
+                                r.put("accepted", true).put("verified", verification.optBoolean("verified", false))
+                                    .put("state", verification.optString("state", "unverified"))
+                                    .put("activePackage", verification.optString("activePackage", ""))
+                                r.put("ok", verification.optBoolean("ok", false))
+                                if (!r.optBoolean("ok", false)) r.put("error", verification.optString("error", "App launch was accepted but the target window was not verified."))
+                            } else {
+                                r.put("accepted", true).put("verified", false).put("state", "unverified").put("ok", false)
+                                    .put("error", "App launch was requested, but accessibility is disconnected so the target window cannot be verified.")
+                            }
+                        }
                     }
                 }
                 "list_installed_apps" -> JSONObject().put("ok", true).put("apps", phone.listInstalledApps())
@@ -119,12 +139,12 @@ class ToolRegistry(
                 "send_sms" -> phone.sendSms(args.optString("phone_number"), args.optString("message"))
                 "open_url" -> phone.openUrl(args.optString("url"))
                 "open_settings_panel" -> phone.openSettingsPanel(args.optString("panel", "general"))
-                "inspect_screen" -> withAccessibility { it.dumpScreenElements() }
-                "tap_ui_text" -> withAccessibility { it.clickByText(args.optString("text")) }
-                "tap_coordinates" -> withAccessibility { it.tapCoordinates(args.optDouble("x").toFloat(), args.optDouble("y").toFloat()) }
-                "type_text" -> withAccessibility { it.typeText(args.optString("text")) }
-                "swipe_screen" -> withAccessibility { it.swipe(args.optString("direction", "up")) }
-                "system_navigation" -> withAccessibility { it.performSystemAction(args.optString("action", "home")) }
+                "inspect_screen" -> withAccessibility(name, taskId) { it.dumpScreenElements() }
+                "tap_ui_text" -> withAccessibility(name, taskId) { it.clickByText(args.optString("text")) }
+                "tap_coordinates" -> withAccessibility(name, taskId) { it.tapCoordinates(args.optDouble("x").toFloat(), args.optDouble("y").toFloat(), args.optString("snapshot_id")) }
+                "type_text" -> withAccessibility(name, taskId) { it.typeText(args.optString("text")) }
+                "swipe_screen" -> withAccessibility(name, taskId) { it.swipe(args.optString("direction", "up")) }
+                "system_navigation" -> withAccessibility(name, taskId) { it.performSystemAction(args.optString("action", "home")) }
                 "save_memory" -> {
                     memory.saveFact(
                         args.optString("category", "general"),
@@ -152,7 +172,8 @@ class ToolRegistry(
                 else -> JSONObject().put("ok", false).put("error", "Unknown tool: $name")
             }
             val ok = result.optBoolean("ok", false)
-            result.put("state", if (ok) "executed" else "failed")
+            if (ok) result.put("state", "executed")
+            else if (!result.has("state")) result.put("state", "failed")
             result
         } catch (e: Exception) {
             diagnostics?.recordThrowable("ToolExecution:$name", e, "ToolRegistry.execute")
@@ -163,12 +184,30 @@ class ToolRegistry(
         }
     }
 
-    private inline fun withAccessibility(block: (SynaAccessibilityService) -> JSONObject): JSONObject {
+    private inline fun withAccessibility(action: String, taskId: String?, block: (SynaAccessibilityService) -> JSONObject): JSONObject {
         val svc = SynaAccessibilityService.instance
             ?: return JSONObject()
                 .put("ok", false)
                 .put("error", "Accessibility Service is not enabled. Ask user to enable 'SYNA 3.1 Device Control' in Accessibility Settings.")
-        return block(svc)
+        val started = System.nanoTime()
+        val result = block(svc)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        val verified = result.optBoolean("verified", result.optBoolean("ok", false))
+        val ok = result.optBoolean("ok", false) && verified
+        diagnostics?.recordEvent(
+            category = if (ok) "EVENT" else "ERROR",
+            severity = if (ok) "INFO" else "ERROR",
+            component = "Accessibility",
+            eventType = action,
+            message = result.optString("detail", result.optString("error", "Accessibility action completed")),
+            metadata = JSONObject().put("latencyMs", elapsedMs).put("accepted", result.optBoolean("accepted", result.optBoolean("ok", false)))
+                .put("verified", verified).put("package", result.optString("package", ""))
+                .put("state", result.optString("state", "")).toString(),
+            taskId = taskId.orEmpty(),
+            outcome = if (ok) "success" else result.optString("state", "failed")
+        )
+        result.put("taskId", taskId ?: JSONObject.NULL).put("latencyMs", elapsedMs).put("verified", verified)
+        return result
     }
 
     /**
@@ -190,9 +229,9 @@ class ToolRegistry(
      * Obtain the single task-level authorization up front, before any external
      * application is launched. Returns true when the task may proceed.
      */
-    fun requestTaskAuthorization(taskId: String, taskSummary: String): Boolean {
+    fun requestTaskAuthorization(taskId: String, taskSummary: String, targetApp: String = ""): Boolean {
         if (approvalManager.hasActiveTask(taskId)) return true
-        return approvalManager.requestTaskApprovalBlocking(taskSummary, taskId) != null
+        return approvalManager.requestTaskApprovalBlocking(taskSummary, taskId, targetApp = targetApp) != null
     }
 
     /** Exposed for the approval UI so it can render a task-style prompt. */

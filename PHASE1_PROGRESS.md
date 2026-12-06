@@ -1,153 +1,84 @@
-# SYNA 3.1 Phase 1 — Progress & Status
+# SYNA Phase 1 Stabilization — Progress
 
-> Project-local progress document. Created because no suitable progress
-> document existed. Do **not** store secrets or private user data here.
+Updated: 2026-12-05. Repository: `projects/SYNA-3.0`. Phase 1 only.
 
----
+## Baseline and preservation
 
-## 1. Initial Project State (Batch 0 — Audit)
+- Branch: `main`; baseline commit: `3d1fc349...` (tracking `origin/main`). No tracked edits existed before this task.
+- User data/untracked inputs preserved unchanged: `.gemini/` (four attachments) and `PHASE1_FIX_PLAN.md`.
+- Initial app identity: `com.syna.assistant`, version `3.1.1`, code `3`; next source release now `3.1.2`, code `4`.
+- No signing credentials, keys, API tokens, or private memory were changed or added to docs.
+- No commits or pushes have been made.
 
-| Item | Value |
+## Confirmed root causes
+
+1. **Wake detection was not keyword recognition.** `VoiceEngine` sampled `AudioRecord` RMS energy, then opened a new SpeechRecognizer after speech had already begun. This could miss “Hey”, repeatedly release/reacquire the mic, provoke recognizer sounds, and did not provide a real wake detector. No keyword model/assets were in the repository.
+2. **Background capture was possible.** `SynaApplication` owned VoiceEngine while `MainActivity.onPause()` did not stop it; a sticky microphone-type foreground service was started. This violated the new foreground-only policy and could fail Android 14+ mic-service prerequisites.
+3. **Command recognition service discovery was incomplete.** Android manifest lacked the package visibility query for `android.speech.RecognitionService`.
+4. **Voice callbacks were not session-scoped.** Old recognizer callbacks could affect a newer/cancelled session; repeated starts could replace audio state without an authoritative single-session gate.
+5. **Accessibility could act on the wrong window.** It checked one immediate root, accepted SYNA’s own package even when an external target was expected, lacked a bounded launch-window wait, and treated API acceptance as action success. `open_app` was not task-authorized in every execution route.
+6. **Diagnostics conflated performance and errors.** CognitiveBrain wrote successful `Perf` records through `recordError`; UI showed these as errors and did not classify severe latency.
+7. **Update history did not exist.** The app did not persist observed package version changes or a real detection time.
+
+## Changes implemented in source
+
+### Voice and lifecycle
+
+- Removed the RMS-energy wake loop and recognizer-based pseudo-verification. Wake remains **BLOCKED** until a genuine licensed keyword model is selected and integrated; no “Yes Sir” can occur without such detection.
+- Explicit command STT now requires foreground eligibility and mic permission, rejects duplicate sessions, invalidates stale callbacks by generation, distinguishes timeout/no-match/permission/start/empty-result errors, and never submits blank transcript text.
+- TTS uses utterance progress callbacks and unique IDs; counts/latencies are collected, and stale callbacks are ignored.
+- `MainActivity.onPause()` stops recognizer/TTS and invalidates the session. Manifest no longer declares a microphone foreground service or mic FGS permission. Android speech-recognition service query was added.
+- Preserved quick-launch notification behavior as a normal notification (no background service/microphone).
+- UI says wake detection needs a licensed model; transcript callback guards blank values.
+
+### Accessibility
+
+- `open_app` is task-authorized before launch and target app hint/task ID are included in approval. App launch is checked against approved target scope.
+- Accessibility waits boundedly for a usable root, allows only the target package, serializes operations, and reads a fresh root for each action.
+- Click/type/swipe report accepted vs verified outcome; unverified actions are not returned as success. Coordinate taps require a recent `inspect_screen` snapshot ID and fail if the screen/package/tree changed.
+- Tool results and action latency/task ID are recorded. Task authorization and target package are cleared in task cleanup.
+
+### Diagnostics
+
+- Added categories `ERROR`, `WARNING`, `PERFORMANCE`, and `EVENT`; historical `Perf` entries are retained but separated from errors; historical `VoiceState` entries migrate to events.
+- End-to-end latency bands: normal ≤2s, slow >2–10s, very slow >10–30s, critical >30s. Thus 132.5s success is **CRITICAL**.
+- Added performance metadata and actual timeout/retry instrumentation, voice counters, provider routing/fallback events, accessibility action records, DB integrity/read health, Android/runtime/network/WebView/provider/update overview.
+- Records are sanitized and bounded to 250. Dashboard has health details, error/warning/performance/timeline tabs, search, severity filter, pagination, copy, JSON export, clear-selected and confirmed clear-all.
+- Unknown/unmeasured values remain `UNKNOWN`/`NOT_TESTED`; no audio/transcript/private memory content is included.
+
+### Version and docs
+
+- Incremented `versionName` to `3.1.2` and `versionCode` to `4`; package ID/signing config unchanged.
+- Added update history manager. First install establishes baseline; later verified version changes are stored and announced once. Previous version is “not recorded” when unavailable. Detection timestamp is explicitly startup detection time.
+- Added architecture, component, voice, accessibility, diagnostics, memory/data, update, source-index, plan, and feature-status docs under `docs/architecture/`; corrected stale `docs/ARCHITECTURE.md`, build-guide claims, and this progress file.
+
+## Verification log
+
+| Check | Result |
 |---|---|
-| Repository | `/data/user/0/ai.antigem/files/home/projects/SYNA-3.0` |
-| Branch | `main` tracking `origin/main` |
-| Commit | `fbf579c` "fix: secure and finalize Android release APK workflow" |
-| Version | `versionName = 3.1.1`, `versionCode = 3` |
-| applicationId | `com.syna.assistant` |
-| Working tree | 1 modified file, 1 untracked plan file |
+| `./gradlew :app:compileDebugKotlin --no-daemon -x :app:processDebugResources --rerun-tasks` | PASS after fixing a Kotlin modifier error in `SynaQuickLaunchNotification.kt`. Kotlin sources compile; this does not verify Android resources or package an APK. |
+| `./gradlew testDebugUnitTest --no-daemon` | BLOCKED before tests: cached AAPT2 is incompatible with this ARM64 host (`Syntax error: "(" unexpected`) during `:app:processDebugResources`. |
+| `./gradlew :app:compileDebugUnitTestKotlin --no-daemon -x :app:processDebugResources` | BLOCKED because the missing `R.jar` is produced by the skipped/failed resource step. Test sources were not compiled or run. |
+| Node syntax checks for `app.js` and all UI module JS | PASS. |
+| XML parse for main manifest/accessibility config | PASS. |
+| `git diff --check` | PASS. |
+| Full APK (`assembleDebug`/`assembleRelease`) | NOT BUILT; resource processing blocked by host AAPT2 architecture. |
+| Real-device acceptance | NOT TESTED — REAL DEVICE REQUIRED. |
 
-**Modified at audit time (pre-existing, from interrupted session):**
-- `app/src/main/java/com/syna/assistant/voice/VoiceEngine.kt` (+345 / -27)
+## Feature status
 
-**Untracked at audit time:**
-- `PHASE1_FIX_PLAN.md` (previous session's plan)
+- Wake-word detection and “Yes Sir”: **BLOCKED** pending licensed model selection; no model bundled.
+- Foreground-only microphone, manual STT session guard, command bridge: **PARTIALLY COMPLETE**, physical-device verification required.
+- TTS and transcript pipeline: **PARTIALLY COMPLETE**, provider/network/device integration required.
+- Accessibility task permission/window checks: **PARTIALLY COMPLETE**, YouTube acceptance flow not run on device.
+- Diagnostics architecture/dashboard: **PARTIALLY COMPLETE**, automated runtime/UI tests blocked by AAPT2.
+- Update tracking: **PARTIALLY COMPLETE**, signed in-place upgrade and data retention not verified.
+- Technical architecture docs: **COMPLETE IN SOURCE**, subject to final review.
+- Phase 2: **NOT STARTED**.
 
----
+## Remaining gates
 
-## 2. Interrupted-Session Recovery Findings
-
-Treated current source as source of truth; previous claims re-verified.
-
-| Claimed work | Actual verified state |
-|---|---|
-| Larger wake-word state machine introduced | **SAVED** — 10-state enum present |
-| VERIFYING state bug identified | **SAVED + FIXED** — replaced with `WAKE_WORD_DETECTION`/`WAKE_DETECTED` gate |
-| STT state transitions modified | **SAVED** — transcript + empty-transcript paths transition |
-| TTS state transitions modified | **SAVED** — `TTS_PLAYBACK`, exception + not-ready recovery |
-| Speech-language selection improved | **SAVED** — `resolveSpeechLocale()`, `resolveEnglishLocale()` |
-| Pronunciation dictionary considered | **SAVED** — `PRONUNCIATION_DICTIONARY` + `applyPronunciationDictionary()` |
-| Kotlin compilation checked | **RE-VERIFIED** — fresh `--rerun-tasks` compile: **BUILD SUCCESSFUL** (warnings only) |
-| ActionApprovalManager task-level approval started | **NOT WRITTEN** — file is byte-identical to committed version |
-
-### Root cause found (critical, previously reported)
-
-`WakeWordState.VERIFYING` was **never assigned** anywhere, only read at the
-wake-result check. Therefore `detected && state == VERIFYING` was always false
-and the wake phrase could never be confirmed.
-
-Observed symptoms this explains:
-- microphone stays active with no activation
-- user speaks a command, nothing is processed
-- detector loops until the app is force-closed
-
-**This is now fixed** by accepting the phrase while in `WAKE_WORD_DETECTION` /
-`WAKE_DETECTED` and transitioning to `ACKNOWLEDGEMENT` → TTS → command capture.
-
-### Consistency checks performed
-- Only **one** `WakeWordState` enum in the whole project — no duplicate state machines. ✅
-- No duplicate Manager/Engine/Service classes. ✅
-- `ActionApprovalManager.kt` is clean/unmodified — no partial or corrupt rewrite. ✅
-
----
-
-## 3. Newly Identified Gaps (this audit)
-
-| # | Gap | Root cause | Impact |
-|---|---|---|---|
-| G1 | JS `onVoiceState` does not handle new emitted states `wake_word_listening`, `acknowledging`, `speaking` | Native emits them, UI only knows `listening`/`processing`/`wake_word_detected` | UI shows "Ready" while actually listening/acknowledging/speaking |
-| G2 | Wake word is activity-scoped | `VoiceEngine` is owned by `MainActivity`; `onPause()` stops it; `SynaForegroundService` only posts a notification | Wake word cannot work with another app foreground |
-| G3 | Per-action approval | `ActionApprovalManager.isSensitiveAction()` lists `tap_ui_text`, `tap_coordinates`, `type_text` | Every tap in a cross-app task re-prompts; target app is backgrounded; subsequent taps hit wrong screen |
-| G4 | `CognitiveBrain` fixed `repeat(6)` | No task-complexity awareness | Accessibility tasks hit "Exceeded maximum reasoning steps"; simple queries over-think |
-| G5 | No fresh-window verification before taps | `SynaAccessibilityService.clickByText()` etc. read `rootInActiveWindow` directly | Stale node/coordinate execution possible |
-
----
-
-## 4. Batch Plan & Status
-
-| Batch | Scope | Status |
-|---|---|---|
-| 0 | Audit + recovery + progress doc | **DONE** (this file) |
-| 1 | VoiceEngine stabilization | **DONE** (saved by prior session, verified compiling) + JS state handling pending |
-| 2 | TTS locale + pronunciation | **DONE** (saved, verified compiling) |
-| 3 | Accessibility task authorization | PENDING |
-| 4 | Accessibility execution reliability | PENDING |
-| 5 | CognitiveBrain adaptive reasoning | PENDING |
-| 6 | Diagnostics | PENDING |
-| 7 | Memory persistence verification | PENDING |
-| 8 | Chat/UI reliability | PENDING |
-| 9 | Integration verification | PENDING |
-
-### Batch 1 completion (wake-word lifecycle)
-- `startWakeWordDetection()` now re-arms when `wakeWordActive` is true but the
-  AudioRecord was released for verification (previous bug: detector silently died).
-- `verificationInProgress` guard prevents overlapping SpeechRecognizer verifications.
-- `wakeWordVerifier` is tracked and destroyed on stop; `verificationInProgress` reset.
-- `startListening()` releases the wake AudioRecord first (single mic owner).
-- `stopListening()` transitions to IDLE instead of posting a raw state string.
-
-### Batch 2 completion (task authorization)
-- `ActionApprovalManager` rewritten: task IDs, TTL (10 min), `canExecute`,
-  `hasActiveTask`, `closeTask`, sensitive-action set (`make_call`, `send_sms`,
-  `delete_data`, `purchase`, `payment`, `change_security`).
-- `ToolRegistry.execute(name, args, taskId, taskSummary)` enforces it.
-- `CognitiveBrain` creates a task ID per request, pre-authorizes COMPLEX
-  (automation) requests **before** any app is launched, and revokes in `finally`.
-- Approval modal now distinguishes task approval ("Allow Task") from action approval.
-
-### Batch 3 completion (accessibility reliability)
-- `SynaAccessibilityService` serializes actions with `actionLock`.
-- `expectedPackage` is set after a successful `open_app` and checked before every
-  accessibility action (`checkTargetWindow`).
-- Target-window mismatch returns an explicit error instead of acting on the wrong screen.
-
-### Batch 4 (background wake word) - PARTIAL
-- `SynaApplication` now owns `VoiceEngine`; Activity recreation no longer destroys it.
-- `MainActivity.onPause` no longer stops the wake session (microphone foreground
-  service keeps the process alive); UI callbacks rebind on resume.
-- **NOT TESTED on a real device.** Android background-mic rules still apply.
-
-### Batch 5 completion (adaptive reasoning)
-- `classifyComplexity()` now decides the loop bound (`SIMPLE 2 / NORMAL 4 / COMPLEX 8`).
-- `RequestMetrics` records provider/tool latency, rounds, tool calls and outcome to Diagnostics.
-- Reasoning-limit failure message now states the limit and suggests a simpler request.
-
-### Batch 6 completion (diagnostics / memory)
-- JS `error`/`unhandledrejection` are forwarded to native diagnostics via `logJsError`.
-- Memory corruption: on `SQLiteDatabaseCorruptException` the database file is backed
-  up (timestamped copy) before recreation; data is not silently deleted.
-
-### Environment limitation (affects all build verification)
-`processDebugResources` fails because the cached AAPT2 binary is x86-64 while
-this device is ARM64. Verification therefore uses
-`./gradlew :app:compileDebugKotlin --no-daemon -x :app:processDebugResources`,
-which compiles all Kotlin but does **not** prove a full APK build.
-
----
-
-## 5. Verification Log
-
-| Date | Command | Result |
-|---|---|---|
-| 2026-12-05 | `./gradlew :app:compileDebugKotlin --no-daemon -x :app:processDebugResources --rerun-tasks` | **BUILD SUCCESSFUL** (deprecation warnings only) |
-
-Full APK build (`assembleRelease`, `assembleDebug`) is **BLOCKED** by the
-AAPT2 architecture mismatch. Real-device testing is **NOT PERFORMED** — no
-emulator or device is available in this environment.
-
----
-
-## 6. Next Action
-
-Batch 3: task-level authorization in `ActionApprovalManager.kt`
-(task IDs, scope, TTL, sensitive-action classification), wired through
-`ToolRegistry` and `WebAppBridge`, followed by JS approval UI support.
+1. Choose/provide a genuine wake detector model with clear license and required artifact/credentials.
+2. Run JVM tests on an x86_64 Android build host (AAPT2-compatible); run a full debug/release build.
+3. On a physical Android device validate manual STT/TTS, wake when model is integrated, no mic after backgrounding, no app-generated restart tones, YouTube approval/search/type/result verification, diagnostics, and in-place update without data loss.
+4. Verify release package/version/signature continuity using the existing signing certificate. No APK is currently produced by this environment.

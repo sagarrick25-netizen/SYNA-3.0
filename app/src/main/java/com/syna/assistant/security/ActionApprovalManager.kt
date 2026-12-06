@@ -47,6 +47,7 @@ class ActionApprovalManager(
          * They are NOT permitted without any authorization.
          */
         val TASK_ORDINARY = setOf(
+            "open_app",
             "tap_ui_text",
             "tap_coordinates",
             "type_text",
@@ -81,6 +82,7 @@ class ActionApprovalManager(
     data class TaskAuthorization(
         val taskId: String,
         val summary: String,
+        val targetApp: String,
         val grantedAt: Long,
         val expiresAt: Long
     )
@@ -126,6 +128,12 @@ class ActionApprovalManager(
         return true
     }
 
+    fun isTargetAppWithinTaskScope(taskId: String?, appName: String): Boolean {
+        if (!hasActiveTask(taskId)) return false
+        val task = activeTasks[taskId] ?: return false
+        return TaskScopePolicy.allowsApp(task.targetApp, task.summary, appName)
+    }
+
     /**
      * Ask the user to authorize one bounded automation task.
      *
@@ -138,11 +146,12 @@ class ActionApprovalManager(
     fun requestTaskApprovalBlocking(
         summary: String,
         taskId: String,
-        timeoutSeconds: Long = TASK_TIMEOUT_SECONDS
+        timeoutSeconds: Long = TASK_TIMEOUT_SECONDS,
+        targetApp: String = ""
     ): String? {
         if (!privacy.requireSensitiveActionApproval) {
             // Approval disabled by the user — grant the task without prompting.
-            return grantTask(taskId, summary, TASK_TTL_MS).taskId
+            return grantTask(taskId, summary, targetApp, TASK_TTL_MS).taskId
         }
 
         val id = UUID.randomUUID().toString().take(8)
@@ -154,6 +163,8 @@ class ActionApprovalManager(
             put("action", "automation_task")
             put("summary", summary)
             put("taskId", taskId)
+            put("targetApp", targetApp)
+            put("ttlSeconds", TASK_TTL_MS / 1000L)
             put("args", JSONObject())
         }
         onRequestApproval(payload)
@@ -166,18 +177,19 @@ class ActionApprovalManager(
         }
 
         return if (approved) {
-            grantTask(taskId, summary, TASK_TTL_MS).taskId
+            grantTask(taskId, summary, targetApp, TASK_TTL_MS).taskId
         } else {
             null
         }
     }
 
     /** Grant a task authorization without prompting (internal / approval-off). */
-    private fun grantTask(taskId: String, summary: String, ttlMs: Long): TaskAuthorization {
+    private fun grantTask(taskId: String, summary: String, targetApp: String, ttlMs: Long): TaskAuthorization {
         val now = System.currentTimeMillis()
         val auth = TaskAuthorization(
             taskId = taskId,
             summary = summary,
+            targetApp = targetApp,
             grantedAt = now,
             expiresAt = now + ttlMs
         )
@@ -196,6 +208,14 @@ class ActionApprovalManager(
 
     /** Revoke every task authorization (e.g. service shutdown). */
     fun closeAllTasks() = activeTasks.clear()
+
+    /** Diagnostic-safe task scope snapshot; deliberately omits user command text. */
+    fun activeTaskScopesJson(): org.json.JSONArray = org.json.JSONArray().apply {
+        activeTasks.values.forEach { task ->
+            if (hasActiveTask(task.taskId)) put(JSONObject().put("taskId", task.taskId)
+                .put("targetApp", task.targetApp).put("grantedAt", task.grantedAt).put("expiresAt", task.expiresAt))
+        }
+    }
 
     /** Human-readable description used for the task approval prompt. */
     fun buildTaskSummary(userCommand: String, targetHint: String = ""): String {

@@ -7,10 +7,12 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 /**
  * Accessibility Service enabling SYNA 3.0 to inspect screen UI and perform taps, typing, and navigation.
@@ -33,36 +35,104 @@ class SynaAccessibilityService : AccessibilityService() {
     // Set when an app is launched for a task; cleared when the task ends.
     @Volatile
     private var expectedPackage: String? = null
+    @Volatile
+    private var expectedPackageSetAtMs: Long = 0L
+    private data class ScreenSnapshot(val id: String, val packageName: String, val capturedAtMs: Long, val signature: String)
+    @Volatile private var lastScreenSnapshot: ScreenSnapshot? = null
 
     fun setExpectedPackage(pkg: String?) {
-        expectedPackage = pkg
+        synchronized(actionLock) {
+            expectedPackage = pkg
+            expectedPackageSetAtMs = SystemClock.uptimeMillis()
+            lastScreenSnapshot = null
+        }
     }
 
     fun clearExpectedPackage() {
-        expectedPackage = null
+        synchronized(actionLock) {
+            expectedPackage = null
+            expectedPackageSetAtMs = 0L
+            lastScreenSnapshot = null
+        }
     }
 
     /** Package of the window currently in the foreground, or null. */
     fun getActivePackage(): String? = rootInActiveWindow?.packageName?.toString()
+    fun getExpectedPackage(): String? = expectedPackage
 
-    /**
-     * Verify the foreground window belongs to the expected automation target.
-     * When no target is set, any window is accepted (manual use).
-     * SYNA's own package is always accepted (approval UI, settings).
-     */
-    private fun checkTargetWindow(): JSONObject? {
-        val expected = expectedPackage ?: return null
-        val active = getActivePackage() ?: return JSONObject()
-            .put("ok", false)
-            .put("error", "No active window; cannot verify target app '$expected'.")
-        val safe = active == expected || active == "com.syna.assistant"
-        return if (safe) {
-            null
-        } else {
-            JSONObject()
-                .put("ok", false)
-                .put("error", "Foreground app is '$active' but this task targets '$expected'. Action blocked to avoid acting on the wrong screen.")
+    fun verifyExpectedTarget(): JSONObject = synchronized(actionLock) {
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("verified", false).put("state", "window_unavailable")
+        JSONObject().put("ok", true).put("verified", true).put("state", "verified")
+            .put("expectedPackage", expectedPackage ?: JSONObject.NULL).put("activePackage", root.packageName)
+    }
+
+    private data class RootResult(val root: AccessibilityNodeInfo?, val error: JSONObject?)
+
+    /** Always acquire a fresh root; tolerate brief window transitions for at most 1.2s. */
+    private fun acquireFreshRoot(): RootResult {
+        val deadline = SystemClock.uptimeMillis() + 4_000L
+        var observedPackage: String? = null
+        do {
+            val root = rootInActiveWindow
+            val active = root?.packageName?.toString()
+            if (active != null) observedPackage = active
+            val expected = expectedPackage
+            val launchGrace = SystemClock.uptimeMillis() - expectedPackageSetAtMs < 2_500L
+            if (root != null && expected != null && !com.syna.assistant.security.TaskScopePolicy.isCurrentWindow(expected, active) &&
+                (active == "com.syna.assistant" || launchGrace) && SystemClock.uptimeMillis() < deadline) {
+                try { Thread.sleep(50L) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+                continue
+            }
+            if (root != null && !com.syna.assistant.security.TaskScopePolicy.isCurrentWindow(expected, active)) {
+                return RootResult(null, JSONObject().put("ok", false).put("state", "wrong_target")
+                    .put("expectedPackage", expected).put("activePackage", active)
+                    .put("error", "Foreground app changed; expected '$expected' but found '$active'."))
+            }
+            if (root != null) return RootResult(root, null)
+            if (SystemClock.uptimeMillis() >= deadline) break
+            try { Thread.sleep(50L) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        } while (true)
+        val expected = expectedPackage
+        return RootResult(null, JSONObject().put("ok", false).put("state", "window_unavailable")
+            .put("expectedPackage", expected ?: JSONObject.NULL).put("activePackage", observedPackage ?: JSONObject.NULL)
+            .put("error", if (expected != null) "No active window for target '$expected' after waiting." else "No active accessibility window after waiting."))
+    }
+
+    private fun windowSignature(root: AccessibilityNodeInfo): String {
+        val parts = ArrayList<String>(32)
+        parts.add("window=${root.windowId};package=${root.packageName}")
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || parts.size >= 80 || depth > 12) return
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            parts.add(listOf(node.className, node.text, node.contentDescription, node.isClickable, node.isEditable, node.isFocused, bounds.toShortString()).joinToString("|"))
+            for (i in 0 until node.childCount) visit(node.getChild(i), depth + 1)
         }
+        visit(root, 0)
+        return parts.joinToString("\n")
+    }
+
+    private fun verificationResult(accepted: Boolean, before: String, expectedText: String? = null): JSONObject {
+        if (!accepted) return JSONObject().put("ok", false).put("accepted", false).put("verified", false)
+            .put("state", "action_rejected").put("error", "Accessibility API rejected the action.")
+        try { Thread.sleep(350L) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error.put("accepted", true).put("verified", false)
+        val after = fresh.root ?: return JSONObject().put("ok", false).put("accepted", true).put("verified", false).put("state", "unverified")
+        val changed = windowSignature(after) != before
+        val textFound = expectedText?.let { findNodeByText(after, it.lowercase()) != null } ?: false
+        val verified = changed || textFound
+        return JSONObject().put("ok", verified).put("accepted", true).put("verified", verified)
+            .put("state", if (verified) "verified" else "unverified")
+            .put("package", after.packageName).put("detail", if (verified) "Resulting UI state changed or expected text appeared." else "Action API accepted the request, but the resulting UI could not be verified.")
     }
 
     override fun onServiceConnected() {
@@ -82,12 +152,15 @@ class SynaAccessibilityService : AccessibilityService() {
     }
 
     fun dumpScreenElements(maxItems: Int = 40): JSONObject = synchronized(actionLock) {
-        val targetError = checkTargetWindow()
-        if (targetError != null) return targetError.put("elements", JSONArray())
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error.put("elements", JSONArray())
         val result = JSONArray()
-        val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window").put("elements", result)
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("error", "No active window").put("elements", result)
+        val snapshot = ScreenSnapshot(UUID.randomUUID().toString(), root.packageName.toString(), SystemClock.uptimeMillis(), windowSignature(root))
         traverse(root, result, maxItems)
-        JSONObject().put("ok", true).put("package", root.packageName).put("elements", result)
+        lastScreenSnapshot = snapshot
+        JSONObject().put("ok", true).put("package", root.packageName).put("snapshotId", snapshot.id)
+            .put("capturedAt", System.currentTimeMillis()).put("elements", result)
     }
 
     private fun traverse(node: AccessibilityNodeInfo?, out: JSONArray, maxItems: Int) {
@@ -114,9 +187,10 @@ class SynaAccessibilityService : AccessibilityService() {
     }
 
     fun clickByText(query: String): JSONObject = synchronized(actionLock) {
-        val targetError = checkTargetWindow()
-        if (targetError != null) return targetError
-        val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window")
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable").put("error", "No active window")
+        val before = windowSignature(root)
         val target = findNodeByText(root, query.trim().lowercase()) ?: return JSONObject().put("ok", false).put("error", "Element not found: $query")
         
         // Try to find clickable ancestor
@@ -124,17 +198,13 @@ class SynaAccessibilityService : AccessibilityService() {
         while (current != null) {
             if (current.isClickable) {
                 val success = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                return JSONObject().put("ok", success).put("detail", if (success) "Clicked via ACTION_CLICK" else "ACTION_CLICK failed")
+                return verificationResult(success, before).put("action", "ACTION_CLICK")
             }
             current = current.parent
         }
         
-        // Fallback to coordinate tap
-        val rect = Rect()
-        target.getBoundsInScreen(rect)
-        val tapResult = tapCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
-        val success = tapResult.optBoolean("ok", false)
-        return JSONObject().put("ok", success).put("detail", if (success) "Tapped coordinates" else "Coordinate tap failed")
+        return JSONObject().put("ok", false).put("accepted", false).put("verified", false)
+            .put("state", "not_clickable").put("error", "Element was found but no clickable node or ancestor exists: $query")
     }
 
     private fun findNodeByText(node: AccessibilityNodeInfo?, query: String): AccessibilityNodeInfo? {
@@ -152,9 +222,9 @@ class SynaAccessibilityService : AccessibilityService() {
     }
 
     fun typeText(text: String): JSONObject = synchronized(actionLock) {
-        val targetError = checkTargetWindow()
-        if (targetError != null) return targetError
-        val root = rootInActiveWindow ?: return JSONObject().put("ok", false).put("error", "No active window")
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable").put("error", "No active window")
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findFirstEditable(root)
             ?: return JSONObject().put("ok", false).put("error", "No editable field found")
@@ -162,7 +232,7 @@ class SynaAccessibilityService : AccessibilityService() {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val success = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        return JSONObject().put("ok", success).put("detail", if (success) "Text entered" else "ACTION_SET_TEXT failed")
+        return verificationResult(success, windowSignature(root), text).put("action", "ACTION_SET_TEXT")
     }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -175,9 +245,21 @@ class SynaAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun tapCoordinates(x: Float, y: Float): JSONObject = synchronized(actionLock) {
-        val targetError = checkTargetWindow()
-        if (targetError != null) return targetError
+    fun tapCoordinates(x: Float, y: Float, snapshotId: String): JSONObject = synchronized(actionLock) {
+        val snapshot = lastScreenSnapshot
+            ?: return JSONObject().put("ok", false).put("state", "stale_snapshot").put("error", "Inspect the current screen before requesting a coordinate tap.")
+        if (snapshot.id != snapshotId || SystemClock.uptimeMillis() - snapshot.capturedAtMs > 15_000L) {
+            return JSONObject().put("ok", false).put("state", "stale_snapshot").put("error", "Screen snapshot is missing, stale, or belongs to a previous inspection. Inspect again.")
+        }
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable").put("error", "No active window")
+        if (root.packageName.toString() != snapshot.packageName || windowSignature(root) != snapshot.signature) {
+            lastScreenSnapshot = null
+            return JSONObject().put("ok", false).put("state", "stale_snapshot").put("error", "The screen changed after inspection. Inspect again before using coordinates.")
+        }
+        lastScreenSnapshot = null
+        val before = windowSignature(root)
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
@@ -211,12 +293,14 @@ class SynaAccessibilityService : AccessibilityService() {
             Thread.currentThread().interrupt()
         }
         
-        return JSONObject().put("ok", success).put("detail", detail)
+        return verificationResult(success, before).put("action", "coordinate_tap").put("gestureDetail", detail)
     }
 
     fun swipe(direction: String): JSONObject = synchronized(actionLock) {
-        val targetError = checkTargetWindow()
-        if (targetError != null) return targetError
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable").put("error", "No active window")
+        val before = windowSignature(root)
         val dm = resources.displayMetrics
         val cx = dm.widthPixels / 2f
         val cy = dm.heightPixels / 2f
@@ -275,10 +359,12 @@ class SynaAccessibilityService : AccessibilityService() {
             Thread.currentThread().interrupt()
         }
         
-        return JSONObject().put("ok", success).put("detail", detail)
+        return verificationResult(success, before).put("action", "swipe").put("gestureDetail", detail)
     }
 
     fun performSystemAction(action: String): JSONObject = synchronized(actionLock) {
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
         val code = when (action.lowercase()) {
             "back" -> GLOBAL_ACTION_BACK
             "home" -> GLOBAL_ACTION_HOME
@@ -288,6 +374,8 @@ class SynaAccessibilityService : AccessibilityService() {
             else -> return JSONObject().put("ok", false).put("error", "Unknown action: $action")
         }
         val success = performGlobalAction(code)
-        return JSONObject().put("ok", success).put("detail", if (success) "Performed $action" else "$action failed")
+        return JSONObject().put("ok", false).put("accepted", success).put("verified", false)
+            .put("state", if (success) "unverified" else "action_rejected")
+            .put("detail", if (success) "Global action was accepted but resulting screen was not verified." else "$action failed")
     }
 }

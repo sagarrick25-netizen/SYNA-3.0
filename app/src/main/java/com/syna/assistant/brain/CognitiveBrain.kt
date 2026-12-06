@@ -50,7 +50,8 @@ class CognitiveBrain(
         // One bounded task authorization per request. Ordinary automation actions
         // inside this request share it; it is revoked when the request ends.
         val taskId = "task_${System.currentTimeMillis()}_${Thread.currentThread().id}"
-        val taskSummary = tools.buildTaskSummary(userText)
+        val targetHint = inferTargetApp(userText)
+        val taskSummary = tools.buildTaskSummary(userText, targetHint)
 
         // Adapt the reasoning bound to the request instead of a fixed limit.
         val complexity = classifyComplexity(userText)
@@ -62,7 +63,7 @@ class CognitiveBrain(
         // SYNA to the foreground and invalidate screen coordinates.
         if (complexity == TaskComplexity.COMPLEX) {
             onStatus("Checking task permission...")
-            val preAuthorized = tools.requestTaskAuthorization(taskId, taskSummary)
+            val preAuthorized = tools.requestTaskAuthorization(taskId, taskSummary, targetHint)
             if (!preAuthorized) {
                 // User declined the task. Continue, but automation actions will be denied.
                 onStatus("Task not authorized. Automation actions will be blocked.")
@@ -77,6 +78,11 @@ class CognitiveBrain(
 
         try {
         for (target in targets) {
+            diagnostics?.recordEvent("EVENT", "INFO", "AIProviderRouter", "ProviderSelected",
+                "Provider selected for request", metadata = JSONObject().put("provider", target.provider).put("model", target.model).toString(),
+                taskId = taskId, outcome = "selected")
+            metrics.lastProvider = target.provider
+            metrics.lastModel = target.model
             val validated = router.validateModelForProvider(target.provider, target.model)
             if (validated.isFailure) {
                 lastError = validated.exceptionOrNull()
@@ -114,7 +120,7 @@ class CognitiveBrain(
             if (res.isSuccess) {
                 val reply = res.getOrThrow()
                 memory.appendMessage("assistant", reply)
-                recordMetrics(metrics, complexity, "success")
+                recordMetrics(metrics, complexity, "success", taskId = taskId)
                 return Result.success(reply)
             }
 
@@ -127,6 +133,9 @@ class CognitiveBrain(
                 AIProviderRouter.ErrorKind.INSUFFICIENT_CREDITS
             )
             if (!canFallback) break
+            diagnostics?.recordEvent("EVENT", "WARNING", "AIProviderRouter", "ProviderFallback",
+                "Provider request failed; moving to configured fallback", metadata = JSONObject().put("provider", target.provider).put("errorType", pEx?.kind?.name ?: "unknown").toString(),
+                taskId = taskId, outcome = "fallback")
             onStatus("Switching fallback provider...")
         }
         } finally {
@@ -136,7 +145,7 @@ class CognitiveBrain(
 
         val finalErr = lastError ?: IllegalStateException("AI request failed")
         diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage")
-        recordMetrics(metrics, complexity, "failure", finalErr.message)
+        recordMetrics(metrics, complexity, "failure", finalErr.message, taskId)
         return Result.failure(finalErr)
     }
 
@@ -187,12 +196,20 @@ class CognitiveBrain(
         }
     }
 
+    private fun inferTargetApp(userText: String): String {
+        val text = userText.lowercase()
+        return listOf("YouTube", "WhatsApp", "Instagram", "Chrome", "Settings", "Maps")
+            .firstOrNull { text.contains(it.lowercase()) }
+            .orEmpty()
+    }
+
     /** Record end-to-end metrics. Reported, not used to claim improvements. */
     private fun recordMetrics(
         metrics: RequestMetrics,
         complexity: TaskComplexity,
         outcome: String,
-        failureReason: String? = null
+        failureReason: String? = null,
+        taskId: String = ""
     ) {
         val providerMs = metrics.providerNanos.get() / 1_000_000
         val toolMs = metrics.toolNanos.get() / 1_000_000
@@ -205,18 +222,35 @@ class CognitiveBrain(
             append("outcome=$outcome")
             if (failureReason != null) append(" failure=${failureReason.take(120)}")
         }
-        diagnostics?.recordError(type = "Perf", message = msg, source = "CognitiveBrain")
+        val metadata = JSONObject().put("complexity", complexity.name).put("rounds", metrics.rounds.get())
+            .put("toolCount", metrics.toolCalls.get()).put("providerMs", providerMs).put("toolMs", toolMs)
+            .put("slowestProviderCallMs", metrics.providerMaxNanos.get() / 1_000_000)
+            .put("providerRequestCount", metrics.rounds.get() + metrics.retryCount.get())
+            .put("totalMs", totalMs).put("timeouts", metrics.timeoutCount.get()).put("retries", metrics.retryCount.get())
+            .put("outcome", outcome).put("provider", metrics.lastProvider).put("model", metrics.lastModel)
+        diagnostics?.recordError(type = "Perf", message = msg, source = "CognitiveBrain",
+            category = "PERFORMANCE", metadata = metadata.toString(), taskId = taskId, outcome = outcome)
     }
 
     /** Mutable per-request instrumentation counters. */
     private class RequestMetrics {
         val startNanos: Long = System.nanoTime()
         val providerNanos = AtomicLong(0)
+        val providerMaxNanos = AtomicLong(0)
         val toolNanos = AtomicLong(0)
         val rounds = java.util.concurrent.atomic.AtomicInteger(0)
         val toolCalls = java.util.concurrent.atomic.AtomicInteger(0)
         val timeoutCount = java.util.concurrent.atomic.AtomicInteger(0)
         val retryCount = java.util.concurrent.atomic.AtomicInteger(0)
+        @Volatile var lastProvider: String = ""
+        @Volatile var lastModel: String = ""
+        fun recordProviderLatency(nanos: Long) {
+            providerNanos.addAndGet(nanos)
+            while (true) {
+                val old = providerMaxNanos.get()
+                if (nanos <= old || providerMaxNanos.compareAndSet(old, nanos)) break
+            }
+        }
     }
 
     private fun runGeminiLoop(
@@ -255,9 +289,12 @@ class CognitiveBrain(
             }
 
             val t0 = System.nanoTime()
-            val responseJson = router.postJsonWithRetry(target.provider, url, payload, emptyMap())
-                .getOrElse { return Result.failure(it) }
-            metrics?.providerNanos?.addAndGet(System.nanoTime() - t0)
+            val responseResult = router.postJsonWithRetry(target.provider, url, payload, emptyMap(), onAttemptFailure = { kind, retry ->
+                if (kind == AIProviderRouter.ErrorKind.TIMEOUT) metrics?.timeoutCount?.incrementAndGet()
+                if (retry) metrics?.retryCount?.incrementAndGet()
+            })
+            metrics?.recordProviderLatency(System.nanoTime() - t0)
+            val responseJson = responseResult.getOrElse { return Result.failure(it) }
 
             val candidates = responseJson.optJSONArray("candidates")
                 ?: return Result.failure(IllegalStateException("No response candidates from Gemini"))
@@ -359,9 +396,12 @@ class CognitiveBrain(
             }
 
             val t0 = System.nanoTime()
-            val responseJson = router.postJsonWithRetry(target.provider, url, payload, headers)
-                .getOrElse { return Result.failure(it) }
-            metrics?.providerNanos?.addAndGet(System.nanoTime() - t0)
+            val responseResult = router.postJsonWithRetry(target.provider, url, payload, headers, onAttemptFailure = { kind, retry ->
+                if (kind == AIProviderRouter.ErrorKind.TIMEOUT) metrics?.timeoutCount?.incrementAndGet()
+                if (retry) metrics?.retryCount?.incrementAndGet()
+            })
+            metrics?.recordProviderLatency(System.nanoTime() - t0)
+            val responseJson = responseResult.getOrElse { return Result.failure(it) }
 
             val choices = responseJson.optJSONArray("choices")
                 ?: return Result.failure(IllegalStateException("No choices from ${target.provider}"))

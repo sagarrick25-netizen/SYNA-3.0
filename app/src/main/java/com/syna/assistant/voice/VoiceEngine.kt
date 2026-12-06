@@ -4,9 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +11,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
 import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.diagnostics.DiagnosticsManager
@@ -24,7 +22,9 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Handles Android Speech-to-Text (STT) and Text-to-Speech (TTS) with permission checks and lifecycle cleanup.
- * Wake word detection runs ONLY when app is in foreground using lightweight AudioRecord energy detection.
+ * Microphone use is allowed only during an active foreground Activity session.
+ * A genuine wake-word backend is not bundled; energy-triggered SpeechRecognizer
+ * retries are intentionally disabled because they are not keyword detection.
  * Continuous SpeechRecognizer is NOT used for wake word detection.
  */
 class VoiceEngine(
@@ -39,19 +39,8 @@ class VoiceEngine(
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     
-    // Wake word detection - foreground only, AudioRecord-based energy detection
-    private val wakeWordActive = AtomicBoolean(false)
-    private var wakeWordAudioRecord: AudioRecord? = null
-    private var wakeWordThread: Thread? = null
-    private val WAKE_WORD = "hey syna"
-    private val WAKE_WORD_ALT = "hi syna"
-    private val WAKE_CONFIRMATION = "Yes sir."
-    private val SAMPLE_RATE = 16000
-    private val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
-    private val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
-    private val FRAME_SIZE = 512 // ~32ms at 16kHz
-    private val ENERGY_THRESHOLD = 400.0 // Energy threshold for voice activity detection
-    private val VERIFICATION_MAX_RESULTS = 3
+    private val sessionGate = VoiceSessionGate()
+    @Volatile private var hostForeground = false
 
     /**
      * Pronunciation dictionary for the SPEECH copy of assistant responses.
@@ -132,23 +121,19 @@ class VoiceEngine(
         "navigate" to "nav i gayt"
     )
     
-    /**
-     * Voice state machine per Phase 1 requirements.
-     * IDLE → WAKE_WORD_DETECTION → WAKE_DETECTED → ACKNOWLEDGEMENT
-     *      → COMMAND_LISTENING → SPEECH_RECOGNITION → COMMAND_PROCESSING
-     *      → RESPONSE_GENERATION → TTS_PLAYBACK → IDLE
-     */
+    /** Wake states stay unreachable until a genuine keyword model is integrated. */
     private enum class WakeWordState {
-        IDLE,
-        WAKE_WORD_DETECTION,
+        DISABLED,
+        WAKE_LISTENING,
+        WAKE_VERIFYING,
         WAKE_DETECTED,
         ACKNOWLEDGEMENT,
         COMMAND_LISTENING,
-        SPEECH_RECOGNITION,
         COMMAND_PROCESSING,
-        RESPONSE_GENERATION,
-        TTS_PLAYBACK,
-        ERROR
+        SPEAKING,
+        RETURNING_TO_WAKE,
+        ERROR_RECOVERY,
+        STOPPED
     }
 
     /**
@@ -158,62 +143,83 @@ class VoiceEngine(
     private fun transitionTo(newState: WakeWordState, detail: String = "") {
         val previous = wakeWordState.getAndSet(newState)
         if (previous == newState) return
-        diagnostics?.recordError(
-            type = "VoiceState",
+        lastTransitionAtMs = System.currentTimeMillis()
+        diagnostics?.recordEvent(
+            category = "EVENT",
+            severity = "INFO",
+            component = "VoiceEngine",
+            eventType = "VoiceStateTransition",
             message = "$previous -> $newState${if (detail.isNotBlank()) " ($detail)" else ""}",
-            source = "VoiceEngine.transitionTo"
+            outcome = newState.name
         )
         val uiState = when (newState) {
-            WakeWordState.IDLE -> "idle"
-            WakeWordState.WAKE_WORD_DETECTION -> "wake_word_listening"
+            WakeWordState.DISABLED, WakeWordState.STOPPED -> "idle"
+            WakeWordState.WAKE_LISTENING, WakeWordState.WAKE_VERIFYING -> "wake_word_listening"
             WakeWordState.WAKE_DETECTED -> "wake_word_detected"
             WakeWordState.ACKNOWLEDGEMENT -> "acknowledging"
             WakeWordState.COMMAND_LISTENING -> "listening"
-            WakeWordState.SPEECH_RECOGNITION -> "listening"
             WakeWordState.COMMAND_PROCESSING -> "processing"
-            WakeWordState.RESPONSE_GENERATION -> "processing"
-            WakeWordState.TTS_PLAYBACK -> "speaking"
-            WakeWordState.ERROR -> "error:Voice processing failed"
+            WakeWordState.SPEAKING -> "speaking"
+            WakeWordState.RETURNING_TO_WAKE -> "idle"
+            WakeWordState.ERROR_RECOVERY -> "error:Voice processing failed"
         }
         onVoiceState(uiState)
     }
 
-    private val wakeWordState = AtomicReference(WakeWordState.IDLE)
-    private val ttsUtteranceId = "syna_wake_confirm"
+    private val wakeWordState = AtomicReference(WakeWordState.DISABLED)
 
     // Track if we're in a command session (after wake word confirmed)
     private val commandSessionActive = AtomicBoolean(false)
+    private val ttsGeneration = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var activeTtsUtteranceId: String? = null
+    private val wakeUnavailableNoticeShown = AtomicBoolean(false)
 
-    // Prevent overlapping SpeechRecognizer verifications. A single energy burst
-    // can enqueue several verification posts; only one may own the recognizer.
-    private val verificationInProgress = AtomicBoolean(false)
-
-    // The active wake-word verifier, tracked so it can be destroyed on stop.
-    @Volatile
-    private var wakeWordVerifier: SpeechRecognizer? = null
+    @Volatile private var activeCommandSession: Long? = null
+    @Volatile private var recognizerReady = false
+    @Volatile private var sttStartedAtMs: Long = 0L
+    @Volatile private var lastSttLatencyMs: Long = 0L
+    @Volatile private var lastVoiceError: String = ""
+    @Volatile private var lastTransitionAtMs: Long = System.currentTimeMillis()
+    private val sttSuccessCount = java.util.concurrent.atomic.AtomicLong(0)
+    private val sttFailureCount = java.util.concurrent.atomic.AtomicLong(0)
+    private val emptyTranscriptCount = java.util.concurrent.atomic.AtomicLong(0)
+    private val ttsSuccessCount = java.util.concurrent.atomic.AtomicLong(0)
+    private val ttsFailureCount = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var ttsStartedAtMs: Long = 0L
+    @Volatile private var lastTtsLatencyMs: Long = 0L
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             ttsReady = (status == TextToSpeech.SUCCESS)
             if (ttsReady) {
                 tts?.language = Locale.forLanguageTag(settings.voiceLanguage)
-                tts?.setOnUtteranceCompletedListener { utteranceId ->
-                    if (utteranceId == ttsUtteranceId) {
-                        // "Yes sir." finished speaking — begin command capture
-                        transitionTo(WakeWordState.COMMAND_LISTENING)
-                        mainHandler.post { startCommandListening() }
-                    } else if (commandSessionActive.get()) {
-                        // AI response TTS finished — re-arm wake word detection
-                        commandSessionActive.set(false)
-                        transitionTo(WakeWordState.IDLE)
-                        mainHandler.postDelayed({
-                            if (settings.wakeWordEnabled && wakeWordState.get() == WakeWordState.IDLE) {
-                                startWakeWordDetection()
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId == activeTtsUtteranceId) mainHandler.post {
+                            activeTtsUtteranceId = null
+                            ttsSuccessCount.incrementAndGet()
+                            lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
+                            if (commandSessionActive.getAndSet(false)) {
+                                transitionTo(WakeWordState.RETURNING_TO_WAKE)
+                                transitionTo(WakeWordState.DISABLED)
                             }
-                        }, 1000)
+                        }
                     }
-                }
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId == activeTtsUtteranceId) mainHandler.post {
+                            activeTtsUtteranceId = null
+                            ttsFailureCount.incrementAndGet()
+                            lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
+                            lastVoiceError = "Text-to-speech playback failed"
+                            diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.onUtteranceError")
+                            commandSessionActive.set(false)
+                            transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
+                        }
+                    }
+                })
             } else {
+                ttsFailureCount.incrementAndGet()
                 diagnostics?.recordError(
                     type = "TTS",
                     message = "TextToSpeech initialization failed (status=$status)",
@@ -230,56 +236,144 @@ class VoiceEngine(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun isHostForeground(): Boolean = hostForeground
+
+    fun getDiagnosticsSnapshot(): org.json.JSONObject = org.json.JSONObject().apply {
+        put("microphonePermission", if (hasMicPermission()) "PASS" else "FAIL")
+        put("microphoneSessionState", when {
+            activeCommandSession == null -> "STOPPED"
+            recognizerReady -> "ACTIVE"
+            else -> "STARTING"
+        })
+        put("audioSessionOwner", if (activeCommandSession != null) "SpeechRecognizer" else "NONE")
+        put("audioRecordInitialization", "NOT_USED")
+        put("audioRecordRecordingState", "NOT_USED")
+        put("wakeWordModelLoaded", false)
+        put("wakeWordDetectorState", "UNAVAILABLE_NO_MODEL")
+        put("wakeDetectionCount", 0)
+        put("lastSuccessfulWakeEvent", org.json.JSONObject.NULL)
+        put("wakeVerificationFailures", "NOT_APPLICABLE_NO_MODEL")
+        put("duplicateDetectionPreventionCount", "NOT_APPLICABLE_NO_MODEL")
+        put("sttInitialization", if (SpeechRecognizer.isRecognitionAvailable(context)) "AVAILABLE" else "UNAVAILABLE")
+        put("sttSuccessCount", sttSuccessCount.get())
+        put("sttFailureCount", sttFailureCount.get())
+        put("emptyTranscriptCount", emptyTranscriptCount.get())
+        put("sttLatencyMs", lastSttLatencyMs)
+        put("ttsInitialization", if (ttsReady) "READY" else "NOT_READY")
+        put("ttsSuccessCount", ttsSuccessCount.get())
+        put("ttsFailureCount", ttsFailureCount.get())
+        put("ttsLatencyMs", lastTtsLatencyMs)
+        put("lastVoiceError", lastVoiceError)
+        put("lastState", wakeWordState.get().name)
+        put("lastTransitionAt", lastTransitionAtMs)
+        put("foreground", hostForeground)
+    }
+
     fun startListening() {
         mainHandler.post {
+            if (commandSessionActive.get()) {
+                onVoiceState("error:Your previous voice request is still processing")
+                return@post
+            }
+            if (!hostForeground) {
+                diagnostics?.recordError("VoiceRecognition", "Command listening refused while SYNA is not foreground", "VoiceEngine.startListening")
+                return@post
+            }
             if (!hasMicPermission()) {
+                lastVoiceError = "Microphone permission denied"
+                diagnostics?.recordError("MicrophonePermission", lastVoiceError, "VoiceEngine.startListening")
                 onVoiceState("error:Microphone permission denied. Please allow RECORD_AUDIO in Android Settings.")
                 return@post
             }
-            // Only one microphone consumer at a time: release wake-word capture
-            // before creating the SpeechRecognizer (AudioRecord + recognizer
-            // cannot safely share the mic).
-            runCatching { wakeWordAudioRecord?.stop() }
-            runCatching { wakeWordAudioRecord?.release() }
-            wakeWordAudioRecord = null
+            val sessionId = sessionGate.begin() ?: return@post
+            activeCommandSession = sessionId
+            recognizerReady = false
+            commandSessionActive.set(true)
+            sttStartedAtMs = System.currentTimeMillis()
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                sessionGate.cancel()
+                activeCommandSession = null
+                commandSessionActive.set(false)
+                lastVoiceError = "Speech recognition service unavailable"
+                sttFailureCount.incrementAndGet()
+                diagnostics?.recordError("VoiceRecognition", lastVoiceError, "VoiceEngine.startListening")
                 onVoiceState("error:Speech recognition unavailable on this device")
                 return@post
             }
             tts?.stop()
+            activeTtsUtteranceId = null
+            runCatching { recognizer?.cancel() }
             recognizer?.destroy()
-            recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+            val createdRecognizer = try {
+                SpeechRecognizer.createSpeechRecognizer(context)
+            } catch (e: Exception) {
+                sessionGate.cancel()
+                activeCommandSession = null
+                commandSessionActive.set(false)
+                sttFailureCount.incrementAndGet()
+                lastVoiceError = e.message ?: e.javaClass.simpleName
+                diagnostics?.recordThrowable("VoiceRecognition", e, "VoiceEngine.createSpeechRecognizer")
+                onVoiceState("error:Speech recognition service could not initialize")
+                return@post
+            }
+            recognizer = createdRecognizer.apply {
                 setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) = onVoiceState("listening")
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        if (sessionGate.isCurrent(sessionId)) {
+                            recognizerReady = true
+                            transitionTo(WakeWordState.COMMAND_LISTENING, "SpeechRecognizer ready")
+                        }
+                    }
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(rmsdB: Float) {}
                     override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() = onVoiceState("processing")
+                    override fun onEndOfSpeech() {
+                        if (sessionGate.isCurrent(sessionId)) {
+                            recognizerReady = false
+                            transitionTo(WakeWordState.COMMAND_PROCESSING, "SpeechRecognizer ended capture")
+                        }
+                    }
                     override fun onError(error: Int) {
+                        if (!sessionGate.isCurrent(sessionId)) return
                         val msg = mapError(error)
-                        if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                            diagnostics?.recordError("VoiceRecognition", msg, "VoiceEngine.onError")
+                        val kind = when (error) {
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Speech recognition timed out without speech"
+                            SpeechRecognizer.ERROR_NO_MATCH -> "Speech was heard but no transcript matched"
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Speech recognition permission denied"
+                            else -> msg
                         }
-                        transitionTo(WakeWordState.COMMAND_PROCESSING, "STT error: $msg")
-                        if (msg.isNotEmpty()) {
-                            onVoiceState("error:$msg")
-                        }
-                        // Recover to IDLE so a later wake-word attempt still works
-                        mainHandler.postDelayed({
-                            commandSessionActive.set(false)
-                            transitionTo(WakeWordState.IDLE, "STT error recovery")
-                            if (settings.wakeWordEnabled) {
-                                startWakeWordDetection()
-                            }
-                        }, 1200)
+                        diagnostics?.recordError("VoiceRecognition", kind, "VoiceEngine.onError", details = "errorCode=$error")
+                        lastVoiceError = kind
+                        lastSttLatencyMs = System.currentTimeMillis() - sttStartedAtMs
+                        sttFailureCount.incrementAndGet()
+                        sessionGate.cancel()
+                        releaseRecognizer(sessionId)
+                        activeCommandSession = null
+                        recognizerReady = false
+                        transitionTo(WakeWordState.ERROR_RECOVERY, "STT error: $msg")
+                        transitionTo(WakeWordState.DISABLED, "STT session ended")
+                        commandSessionActive.set(false)
+                        onVoiceState("error:${if (msg.isNotEmpty()) msg else kind}")
                     }
                     override fun onResults(results: Bundle?) {
+                        if (!sessionGate.isCurrent(sessionId)) return
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val text = matches?.firstOrNull().orEmpty().trim()
+                        sessionGate.cancel()
+                        releaseRecognizer(sessionId)
+                        activeCommandSession = null
+                        recognizerReady = false
                         if (text.isNotEmpty()) {
+                            lastSttLatencyMs = System.currentTimeMillis() - sttStartedAtMs
+                            sttSuccessCount.incrementAndGet()
+                            diagnostics?.recordEvent("EVENT", "INFO", "VoiceEngine", "STTCompleted", "Speech transcript received",
+                                metadata = "{\"latencyMs\":${System.currentTimeMillis() - sttStartedAtMs}}", outcome = "success")
                             transitionTo(WakeWordState.COMMAND_PROCESSING, "STT transcript received")
                             onTranscript(text)
                         } else {
+                            emptyTranscriptCount.incrementAndGet()
+                            sttFailureCount.incrementAndGet()
+                            lastVoiceError = "Empty speech-to-text transcription"
                             // Empty transcription — surface it instead of silently dropping
                             diagnostics?.recordError(
                                 type = "VoiceRecognition",
@@ -287,7 +381,9 @@ class VoiceEngine(
                                 source = "VoiceEngine.onResults"
                             )
                             commandSessionActive.set(false)
-                            transitionTo(WakeWordState.IDLE, "empty transcript")
+                            transitionTo(WakeWordState.ERROR_RECOVERY, "empty transcript")
+                            transitionTo(WakeWordState.DISABLED)
+                            onVoiceState("error:Speech recognition returned an empty transcript")
                         }
                     }
                     override fun onPartialResults(partialResults: Bundle?) {}
@@ -300,39 +396,108 @@ class VoiceEngine(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, settings.voiceLanguage)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
-            recognizer?.startListening(intent)
+            try {
+                recognizer?.startListening(intent)
+            } catch (e: Exception) {
+                sessionGate.cancel()
+                activeCommandSession = null
+                commandSessionActive.set(false)
+                sttFailureCount.incrementAndGet()
+                lastVoiceError = e.message ?: e.javaClass.simpleName
+                diagnostics?.recordThrowable("VoiceRecognition", e, "VoiceEngine.startListening")
+                runCatching { recognizer?.destroy() }
+                recognizer = null
+                onVoiceState("error:Speech recognition could not start: ${e.message ?: "unknown error"}")
+            }
         }
     }
 
     fun stopListening() {
+        sessionGate.cancel()
+        activeCommandSession = null
+        recognizerReady = false
         mainHandler.post {
             runCatching { recognizer?.stopListening() }
-            transitionTo(WakeWordState.IDLE, "manual stop")
+            runCatching { recognizer?.cancel() }
+            runCatching { recognizer?.destroy() }
+            recognizer = null
+            commandSessionActive.set(false)
+            transitionTo(WakeWordState.STOPPED, "manual stop")
+        }
+    }
+
+    fun onCommandPipelineFailure(reason: String) {
+        commandSessionActive.set(false)
+        activeCommandSession = null
+                recognizerReady = false
+        lastVoiceError = reason
+        diagnostics?.recordEvent("ERROR", "ERROR", "VoiceEngine", "CommandPipelineFailed", reason, outcome = "failed")
+        mainHandler.post {
+            transitionTo(WakeWordState.ERROR_RECOVERY, "command pipeline failed")
+            transitionTo(WakeWordState.DISABLED)
+        }
+    }
+
+    private fun releaseRecognizer(sessionId: Long) {
+        if (activeCommandSession != sessionId) return
+        runCatching { recognizer?.destroy() }
+        recognizer = null
+    }
+
+    /** Sole Activity owner sets this on resume/pause; pause invalidates callbacks immediately. */
+    fun setHostForeground(foreground: Boolean) {
+        hostForeground = foreground
+        sessionGate.setForeground(foreground)
+        if (!foreground) {
+            activeCommandSession = null
+                recognizerReady = false
+            mainHandler.post {
+                runCatching { recognizer?.cancel() }
+                runCatching { recognizer?.destroy() }
+                recognizer = null
+                commandSessionActive.set(false)
+                activeTtsUtteranceId = null
+                runCatching { tts?.stop() }
+                transitionTo(WakeWordState.STOPPED, "Activity left foreground")
+            }
         }
     }
 
     fun speak(text: String) {
+        if (!hostForeground) return
         if (!settings.autoSpeak || text.isBlank()) {
             // Voice output disabled — response is already in chat; ensure we return to IDLE
             if (commandSessionActive.get()) {
                 commandSessionActive.set(false)
                 mainHandler.postDelayed({
-                    transitionTo(WakeWordState.IDLE, "autoSpeak disabled")
-                    if (settings.wakeWordEnabled) startWakeWordDetection()
+                    transitionTo(WakeWordState.DISABLED, "autoSpeak disabled")
                 }, 500)
             }
             return
         }
         mainHandler.post {
+            if (!hostForeground) return@post
             if (ttsReady) {
                 try {
-                    transitionTo(WakeWordState.TTS_PLAYBACK, "speaking AI response")
+                    transitionTo(WakeWordState.SPEAKING, "speaking AI response")
                     val speechLocale = resolveSpeechLocale(text)
                     tts?.language = speechLocale
                     val speechText = prepareSpeechText(text)
                     if (speechText.isNotBlank()) {
                         commandSessionActive.set(true)
-                        tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, null, "syna31_tts")
+                        val utteranceId = "syna_tts_${ttsGeneration.incrementAndGet()}"
+                        activeTtsUtteranceId = utteranceId
+                        ttsStartedAtMs = System.currentTimeMillis()
+                        val result = tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+                        if (result == TextToSpeech.ERROR) {
+                            activeTtsUtteranceId = null
+                            ttsFailureCount.incrementAndGet()
+                            lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
+                            lastVoiceError = "Text-to-speech request rejected"
+                            diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.speak")
+                            commandSessionActive.set(false)
+                            transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
+                        }
                     } else {
                         diagnostics?.recordError(
                             type = "TTS",
@@ -340,59 +505,33 @@ class VoiceEngine(
                             source = "VoiceEngine.speak"
                         )
                         commandSessionActive.set(false)
-                        transitionTo(WakeWordState.IDLE, "empty TTS text")
+                        transitionTo(WakeWordState.DISABLED, "empty TTS text")
                     }
                 } catch (e: Exception) {
                     diagnostics?.recordThrowable("TTS", e, "VoiceEngine.speak")
+                    activeTtsUtteranceId = null
                     // TTS failure must never crash the app — response is already shown in chat
                     commandSessionActive.set(false)
-                    transitionTo(WakeWordState.IDLE, "TTS exception")
-                    if (settings.wakeWordEnabled) startWakeWordDetection()
+                    transitionTo(WakeWordState.ERROR_RECOVERY, "TTS exception")
                 }
             } else {
                 // TTS not ready — chat still shows the response, do not crash
+                ttsFailureCount.incrementAndGet()
                 diagnostics?.recordError(
                     type = "TTS",
                     message = "TextToSpeech not ready; response shown in chat without speech",
                     source = "VoiceEngine.speak"
                 )
                 commandSessionActive.set(false)
-                transitionTo(WakeWordState.IDLE, "TTS not ready")
-            }
-        }
-    }
-
-    /**
-     * Force-speak text regardless of autoSpeak setting, with an utterance ID for completion tracking.
-     * Used for wake word confirmation ("Yes sir").
-     */
-    fun speakForce(text: String, utteranceId: String) {
-        if (text.isBlank()) return
-        mainHandler.post {
-            if (ttsReady) {
-                try {
-                    tts?.language = resolveSpeechLocale(text)
-                    val speechText = prepareSpeechText(text)
-                    if (speechText.isNotBlank()) {
-                        val params = HashMap<String, String>()
-                        params[TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID] = utteranceId
-                        tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, params)
-                    } else {
-                        diagnostics?.recordError(
-                            type = "TTS",
-                            message = "Acknowledgement speech text empty",
-                            source = "VoiceEngine.speakForce"
-                        )
-                    }
-                } catch (e: Exception) {
-                    diagnostics?.recordThrowable("TTS", e, "VoiceEngine.speakForce")
-                }
+                transitionTo(WakeWordState.ERROR_RECOVERY, "TTS not ready")
             }
         }
     }
 
     fun stopSpeaking() {
-        mainHandler.post { tts?.stop() }
+        activeTtsUtteranceId = null
+        commandSessionActive.set(false)
+        mainHandler.post { tts?.stop(); transitionTo(WakeWordState.DISABLED, "speech stopped") }
     }
 
     /**
@@ -546,6 +685,9 @@ class VoiceEngine(
     }
 
     fun destroy() {
+        sessionGate.setForeground(false)
+        activeCommandSession = null
+            recognizerReady = false
         mainHandler.post {
             stopWakeWordDetection()
             runCatching { recognizer?.destroy() }
@@ -558,242 +700,22 @@ class VoiceEngine(
         }
     }
 
-    /**
-     * Start wake word detection using AudioRecord energy detection.
-     * Runs only while the app is in foreground. Uses lightweight energy-based VAD:
-     * AudioRecord captures audio, energy is computed per frame, and when speech
-     * energy exceeds threshold, SpeechRecognizer briefly verifies "Hey SYNA".
-     * No continuous SpeechRecognizer is used.
-     */
+    /** Wake activation is unavailable until a genuine licensed keyword model is integrated. */
     fun startWakeWordDetection() {
         mainHandler.post {
-            // Re-entrancy: only skip when the audio loop is actually running.
-            // After a wake-word verification the AudioRecord is released while
-            // wakeWordActive stays true; in that state we must re-arm capture,
-            // otherwise the detector silently dies (previous bug).
-            if (wakeWordActive.get() && wakeWordAudioRecord != null) return@post
-            wakeWordActive.set(true)
-            if (!hasMicPermission()) {
-                onVoiceState("error:Microphone permission denied for wake word")
-                wakeWordActive.set(false)
-                return@post
-            }
-            
-            val minBufferSize = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT
-            )
-            if (minBufferSize == AudioRecord.ERROR || minBufferSize == AudioRecord.ERROR_BAD_VALUE) {
-                diagnostics?.recordError("WakeWord", "AudioRecord buffer size error", "startWakeWordDetection")
-                wakeWordActive.set(false)
-                return@post
-            }
-            
-            wakeWordAudioRecord = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                CHANNEL_CONFIG,
-                AUDIO_FORMAT,
-                minBufferSize
-            )
-            
-            if (wakeWordAudioRecord!!.state != AudioRecord.STATE_INITIALIZED) {
-                diagnostics?.recordError("WakeWord", "AudioRecord not initialized", "startWakeWordDetection")
-                wakeWordAudioRecord = null
-                wakeWordActive.set(false)
-                return@post
-            }
-            
-            wakeWordAudioRecord!!.startRecording()
-            transitionTo(WakeWordState.WAKE_WORD_DETECTION, "AudioRecord armed")
-            wakeWordThread = Thread({ runWakeWordDetectionLoop() }, "syna-wake-word")
-            wakeWordThread!!.isDaemon = true
-            wakeWordThread!!.start()
+            if (!hostForeground || !settings.wakeWordEnabled) return@post
+            if (!wakeUnavailableNoticeShown.compareAndSet(false, true)) return@post
+            diagnostics?.recordEvent("WARNING", "WARNING", "VoiceEngine", "WakeWordUnavailable",
+                "No genuine keyword model is installed; wake listening is safely disabled", outcome = "blocked")
+            onVoiceState("error:Hey SYNA wake detection is unavailable until a licensed on-device keyword model is installed. You can still use the microphone button.")
         }
-    }
-    
-    private fun runWakeWordDetectionLoop() {
-        val buffer = ShortArray(FRAME_SIZE)
-        var consecutiveEnergyFrames = 0
-        var silenceFrames = 0
-        
-        while (wakeWordActive.get()) {
-            val audioRecord = wakeWordAudioRecord ?: break
-            val read = audioRecord.read(buffer, 0, FRAME_SIZE)
-            if (read <= 0) continue
-            
-            val energy = computeEnergy(buffer, read)
-            
-            if (energy > ENERGY_THRESHOLD) {
-                consecutiveEnergyFrames++
-                silenceFrames = 0
-                if (consecutiveEnergyFrames >= 3) {
-                    // Potential speech detected - verify with SpeechRecognizer
-                    consecutiveEnergyFrames = 0
-                    silenceFrames = 0
-                    mainHandler.post { verifyWakeWordWithRecognizer() }
-                    // Brief pause to allow verification
-                    Thread.sleep(500)
-                }
-            } else {
-                silenceFrames++
-                if (silenceFrames > 50) {
-                    consecutiveEnergyFrames = 0
-                }
-            }
-        }
-    }
-    
-    private fun computeEnergy(buffer: ShortArray, length: Int): Double {
-        var sum = 0L
-        for (i in 0 until length) {
-            sum += buffer[i].toLong() * buffer[i].toLong()
-        }
-        return Math.sqrt(sum.toDouble() / length)
-    }
-    
-    private fun verifyWakeWordWithRecognizer() {
-        if (!wakeWordActive.get()) return
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) return
-
-        // Only one verification may own the recognizer at a time. A single
-        // energy burst can enqueue several posts; drop the extras.
-        if (!verificationInProgress.compareAndSet(false, true)) return
-
-        runCatching { wakeWordAudioRecord?.stop() }
-        runCatching { wakeWordAudioRecord?.release() }
-        wakeWordAudioRecord = null
-
-        val verifier = SpeechRecognizer.createSpeechRecognizer(context)
-        wakeWordVerifier = verifier
-        verifier.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            
-            override fun onError(error: Int) {
-                verifier.destroy()
-                if (wakeWordVerifier === verifier) wakeWordVerifier = null
-                verificationInProgress.set(false)
-                val msg = mapError(error)
-                diagnostics?.recordError(
-                    type = "WakeWord",
-                    message = "Verification recognizer error: $msg",
-                    source = "verifyWakeWordWithRecognizer.onError"
-                )
-                // Recoverable errors: re-arm the wake word detector.
-                // Fatal/permission errors: return to IDLE rather than looping forever.
-                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
-                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                    error == SpeechRecognizer.ERROR_AUDIO
-                ) {
-                    wakeWordActive.set(false)
-                    transitionTo(WakeWordState.IDLE, "verifier fatal error: $msg")
-                } else if (wakeWordActive.get()) {
-                    mainHandler.post { startWakeWordAudioLoop() }
-                }
-            }
-            
-            override fun onResults(results: Bundle?) {
-                verifier.destroy()
-                if (wakeWordVerifier === verifier) wakeWordVerifier = null
-                verificationInProgress.set(false)
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val text = matches?.firstOrNull()?.trim()?.lowercase() ?: ""
-                val detected = text.contains(WAKE_WORD) || text.contains(WAKE_WORD_ALT)
-                // FIX: previously required WakeWordState.VERIFYING which was never
-                // assigned, so the wake phrase could never be confirmed. Accept the
-                // phrase whenever we are still in the wake-word detection stage.
-                val inWakeStage = wakeWordState.get() in setOf(
-                    WakeWordState.WAKE_WORD_DETECTION,
-                    WakeWordState.WAKE_DETECTED
-                )
-                if (detected && inWakeStage && wakeWordActive.get()) {
-                    wakeWordActive.set(false)
-                    transitionTo(WakeWordState.WAKE_DETECTED, "phrase matched")
-                    mainHandler.postDelayed({
-                        transitionTo(WakeWordState.ACKNOWLEDGEMENT)
-                        speakForce(WAKE_CONFIRMATION, ttsUtteranceId)
-                    }, 80)
-                } else if (wakeWordActive.get()) {
-                    // False wake detection or non-matching speech — re-arm detector
-                    diagnostics?.recordError(
-                        type = "WakeWord",
-                        message = "Verification did not match wake phrase (heard='${text.take(60)}')",
-                        source = "verifyWakeWordWithRecognizer"
-                    )
-                    mainHandler.post { startWakeWordAudioLoop() }
-                }
-            }
-            
-            // Partial results are NOT used for wake word confirmation —
-            // this prevents arbitrary speech like "Hey" from triggering activation.
-            override fun onPartialResults(partialResults: Bundle?) {
-                // Intentionally empty — only final results confirm the wake word
-            }
-            
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-        
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, settings.voiceLanguage)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, settings.voiceLanguage)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, VERIFICATION_MAX_RESULTS)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        }
-        try {
-            verifier.startListening(intent)
-        } catch (e: Exception) {
-            verifier.destroy()
-            if (wakeWordVerifier === verifier) wakeWordVerifier = null
-            verificationInProgress.set(false)
-            diagnostics?.recordThrowable("WakeWord", e, "verifyWakeWordWithRecognizer")
-            if (wakeWordActive.get()) {
-                mainHandler.post { startWakeWordAudioLoop() }
-            }
-        }
-    }
-    
-    private fun startWakeWordAudioLoop() {
-        if (!wakeWordActive.get()) return
-        mainHandler.post { startWakeWordDetection() }
     }
 
-    /**
-     * Start command recognition after wake word confirmation ("Yes sir") has been spoken.
-     * The command transcript flows through onTranscript → JavaScript → AI pipeline.
-     */
-    private fun startCommandListening() {
-        commandSessionActive.set(true)
-        transitionTo(WakeWordState.COMMAND_LISTENING, "command capture starting")
-        mainHandler.postDelayed({ startListening() }, 200)
-    }
-    
     fun stopWakeWordDetection() {
-        mainHandler.post {
-            if (!wakeWordActive.getAndSet(false)) {
-                // Still reset state in case we are mid-command
-                if (wakeWordState.get() == WakeWordState.IDLE) return@post
-            }
-            runCatching { wakeWordAudioRecord?.stop() }
-            runCatching { wakeWordAudioRecord?.release() }
-            wakeWordAudioRecord = null
-            wakeWordThread = null
-            runCatching { wakeWordVerifier?.cancel() }
-            runCatching { wakeWordVerifier?.destroy() }
-            wakeWordVerifier = null
-            verificationInProgress.set(false)
-            runCatching { recognizer?.stopListening() }
-            runCatching { recognizer?.destroy() }
-            recognizer = null
-            commandSessionActive.set(false)
-            transitionTo(WakeWordState.IDLE, "stopped")
-        }
+        mainHandler.post { transitionTo(WakeWordState.DISABLED, "wake-word preference disabled") }
     }
-    
-    fun isWakeWordActive(): Boolean = wakeWordActive.get()
+
+    fun isWakeWordActive(): Boolean = false
 
     private fun mapError(code: Int): String = when (code) {
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."

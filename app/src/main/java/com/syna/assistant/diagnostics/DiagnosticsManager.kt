@@ -7,6 +7,7 @@ import org.json.JSONArray
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Centralized diagnostics and structured error capture for SYNA 3.1.
@@ -17,7 +18,7 @@ class DiagnosticsManager(context: Context) {
     companion object {
         private const val PREFS_NAME = "syna_diagnostics_prefs"
         private const val KEY_RECORDS = "error_records"
-        private const val MAX_RECORDS = 80
+        private const val MAX_RECORDS = 250
     }
 
     private val prefs: SharedPreferences =
@@ -43,7 +44,7 @@ class DiagnosticsManager(context: Context) {
     }
 
     private fun computeFingerprint(type: String, message: String, source: String): String {
-        val input = "${type.toLowerCase()}|${message.toLowerCase()}|${source.toLowerCase()}"
+        val input = "${type.lowercase(Locale.ROOT)}|${message.lowercase(Locale.ROOT)}|${source.lowercase(Locale.ROOT)}"
         return MessageDigest.getInstance("MD5").digest(input.toByteArray())
             .joinToString("") { "%02x".format(it) }
     }
@@ -67,11 +68,22 @@ class DiagnosticsManager(context: Context) {
         message: String,
         source: String = "",
         details: String = "",
-        stackTrace: String = ""
+        stackTrace: String = "",
+        category: String = if (type == "Perf") "PERFORMANCE" else "ERROR",
+        severity: String? = null,
+        metadata: String = "{}",
+        taskId: String = "",
+        sessionId: String = "",
+        outcome: String = "",
+        recoveryAction: String = "",
+        recoverySucceeded: Boolean? = null
     ) {
+        try {
         val safeMsg = PrivacyController.sanitizeForLogs(message)
         val safeDetails = PrivacyController.sanitizeForLogs(details)
         val safeTrace = PrivacyController.sanitizeForLogs(stackTrace)
+        val safeMetadata = PrivacyController.sanitizeForLogs(metadata).take(2000)
+        val resolvedSeverity = severity ?: if (category == "PERFORMANCE") latencySeverity(safeMsg) else "ERROR"
         val fingerprint = computeFingerprint(type, safeMsg, source)
         val now = System.currentTimeMillis()
 
@@ -84,7 +96,14 @@ class DiagnosticsManager(context: Context) {
                     occurrenceCount = existing.occurrenceCount + 1,
                     lastOccurrence = now,
                     stackTrace = if (safeTrace.isNotBlank()) safeTrace else existing.stackTrace,
-                    timestamp = now
+                    timestamp = now,
+                    severity = resolvedSeverity,
+                    metadata = safeMetadata,
+                    taskId = taskId,
+                    sessionId = sessionId,
+                    outcome = outcome,
+                    recoveryAction = recoveryAction,
+                    recoverySucceeded = recoverySucceeded
                 )
                 records[existingIndex] = updated
                 // Move to front (most recent first)
@@ -102,7 +121,17 @@ class DiagnosticsManager(context: Context) {
                     fingerprint = fingerprint,
                     occurrenceCount = 1,
                     firstOccurrence = now,
-                    lastOccurrence = now
+                    lastOccurrence = now,
+                    category = category,
+                    severity = resolvedSeverity,
+                    component = source,
+                    eventType = type,
+                    metadata = safeMetadata,
+                    taskId = taskId,
+                    sessionId = sessionId,
+                    outcome = outcome,
+                    recoveryAction = recoveryAction,
+                    recoverySucceeded = recoverySucceeded
                 )
                 records.add(0, record)
                 fingerprintIndex[fingerprint] = 0
@@ -122,7 +151,32 @@ class DiagnosticsManager(context: Context) {
             }
             saveToPrefs()
         }
+        } catch (_: Throwable) {
+            // Diagnostics must never take down a caller.
+        }
     }
+
+    fun recordEvent(
+        category: String,
+        severity: String,
+        component: String,
+        eventType: String,
+        message: String,
+        metadata: String = "{}",
+        taskId: String = "",
+        sessionId: String = "",
+        outcome: String = ""
+    ) = recordError(
+        type = eventType,
+        message = message,
+        source = component,
+        category = category,
+        severity = severity,
+        metadata = metadata,
+        taskId = taskId,
+        sessionId = sessionId,
+        outcome = outcome
+    )
 
     fun recordThrowable(
         type: String,
@@ -147,15 +201,59 @@ class DiagnosticsManager(context: Context) {
     fun getErrorsJson(): JSONArray {
         synchronized(lock) {
             val arr = JSONArray()
-            records.forEach { arr.put(it.toJson()) }
+            records.filter { it.category == "ERROR" || it.category == "WARNING" }.forEach { arr.put(it.toJson()) }
             return arr
         }
     }
+
+    fun getAllJson(): JSONArray = getCategoryJson(null)
+    fun getPerformanceJson(): JSONArray = getCategoryJson("PERFORMANCE")
+    fun getEventsJson(): JSONArray = getCategoryJson("EVENT")
+
+    fun getPerformanceSummaryJson(): org.json.JSONObject = synchronized(lock) {
+        val performance = records.filter { it.category == "PERFORMANCE" }
+        var providerMsTotal = 0L
+        var providerCallCount = 0L
+        var slowestProviderMs = 0L
+        var retryCount = 0L
+        var timeoutCount = 0L
+        var successCount = 0
+        var failureCount = 0
+        performance.forEach { record ->
+            val meta = runCatching { org.json.JSONObject(record.metadata) }.getOrDefault(org.json.JSONObject())
+            providerMsTotal += meta.optLong("providerMs", 0L)
+            providerCallCount += meta.optLong("providerRequestCount", meta.optLong("rounds", 0L))
+            slowestProviderMs = maxOf(slowestProviderMs, meta.optLong("slowestProviderCallMs", 0L))
+            retryCount += meta.optLong("retries", 0L)
+            timeoutCount += meta.optLong("timeouts", 0L)
+            if (record.outcome == "success") successCount++ else if (record.outcome == "failure") failureCount++
+        }
+        org.json.JSONObject().put("requestCount", providerCallCount).put("taskCount", performance.size)
+            .put("successCount", successCount).put("failureCount", failureCount)
+            .put("averageProviderMs", if (providerCallCount > 0) providerMsTotal / providerCallCount else 0L)
+            .put("slowestProviderOperationMs", slowestProviderMs).put("retryCount", retryCount)
+            .put("timeoutCount", timeoutCount).put("tokenUsage", "UNKNOWN_UNLESS_PROVIDER_REPORTS")
+    }
+
+    private fun getCategoryJson(category: String?): JSONArray = synchronized(lock) {
+        JSONArray().apply { records.filter { category == null || it.category == category }.forEach { put(it.toJson()) } }
+    }
+
+    private fun latencySeverity(message: String): String = LatencySeverity.fromMessage(message)
 
     fun clearErrors() {
         synchronized(lock) {
             records.clear()
             prefs.edit().remove(KEY_RECORDS).apply()
+        }
+    }
+
+    fun clearRecords(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        synchronized(lock) {
+            records.removeAll { it.id in ids }
+            rebuildFingerprintIndex()
+            saveToPrefs()
         }
     }
 
@@ -166,7 +264,8 @@ class DiagnosticsManager(context: Context) {
             synchronized(lock) {
                 records.clear()
                 for (i in 0 until arr.length()) {
-                    records.add(ErrorRecord.fromJson(arr.getJSONObject(i)))
+                    val record = ErrorRecord.fromJson(arr.getJSONObject(i))
+                    records.add(if (record.category == "PERFORMANCE") record.copy(severity = latencySeverity(record.message)) else record)
                 }
             }
         } catch (_: Exception) {
