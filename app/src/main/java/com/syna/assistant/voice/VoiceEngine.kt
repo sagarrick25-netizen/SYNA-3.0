@@ -4,6 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,7 +19,6 @@ import androidx.core.content.ContextCompat
 import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.diagnostics.DiagnosticsManager
 import java.util.Locale
-import java.util.regex.Pattern
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -30,7 +32,7 @@ import java.util.concurrent.atomic.AtomicReference
 class VoiceEngine(
     private val context: Context,
     private val settings: SettingsStore,
-    private val onTranscript: (String) -> Unit,
+    private val onTranscript: (String, String) -> Unit,
     private val onVoiceState: (String) -> Unit,
     private val diagnostics: DiagnosticsManager? = null
 ) {
@@ -38,8 +40,28 @@ class VoiceEngine(
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            mainHandler.post {
+                if (activeTtsUtteranceId != null) {
+                    activeTtsUtteranceId = null
+                    runCatching { tts?.stop() }
+                    ttsFailureCount.incrementAndGet()
+                    lastVoiceError = "Speech interrupted by audio focus loss"
+                    diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.audioFocus")
+                    requestGate.activeId()?.let(requestGate::finish)
+                    commandSessionActive.set(false)
+                    abandonAudioFocus()
+                    transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
+                }
+            }
+        }
+    }
     
     private val sessionGate = VoiceSessionGate()
+    private val requestGate = VoiceRequestGate()
     @Volatile private var hostForeground = false
 
     /**
@@ -197,23 +219,31 @@ class VoiceEngine(
                     override fun onStart(utteranceId: String?) = Unit
                     override fun onDone(utteranceId: String?) {
                         if (utteranceId != null && utteranceId == activeTtsUtteranceId) mainHandler.post {
+                            if (utteranceId != activeTtsUtteranceId) return@post
                             activeTtsUtteranceId = null
                             ttsSuccessCount.incrementAndGet()
                             lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
+                            diagnostics?.recordEvent("EVENT", "INFO", "VoiceEngine", "TTSCompleted", "Speech playback completed",
+                                metadata = org.json.JSONObject().put("latencyMs", lastTtsLatencyMs).toString(), outcome = "success")
                             if (commandSessionActive.getAndSet(false)) {
                                 transitionTo(WakeWordState.RETURNING_TO_WAKE)
                                 transitionTo(WakeWordState.DISABLED)
                             }
+                            requestGate.activeId()?.let(requestGate::finish)
+                            abandonAudioFocus()
                         }
                     }
                     override fun onError(utteranceId: String?) {
                         if (utteranceId != null && utteranceId == activeTtsUtteranceId) mainHandler.post {
+                            if (utteranceId != activeTtsUtteranceId) return@post
                             activeTtsUtteranceId = null
                             ttsFailureCount.incrementAndGet()
                             lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
                             lastVoiceError = "Text-to-speech playback failed"
                             diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.onUtteranceError")
                             commandSessionActive.set(false)
+                            requestGate.activeId()?.let(requestGate::finish)
+                            abandonAudioFocus()
                             transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
                         }
                     }
@@ -369,7 +399,13 @@ class VoiceEngine(
                             diagnostics?.recordEvent("EVENT", "INFO", "VoiceEngine", "STTCompleted", "Speech transcript received",
                                 metadata = "{\"latencyMs\":${System.currentTimeMillis() - sttStartedAtMs}}", outcome = "success")
                             transitionTo(WakeWordState.COMMAND_PROCESSING, "STT transcript received")
-                            onTranscript(text)
+                            val requestId = java.util.UUID.randomUUID().toString()
+                            if (!requestGate.begin(requestId)) {
+                                commandSessionActive.set(false)
+                                onVoiceState("error:Another voice request is already processing")
+                                return
+                            }
+                            onTranscript(text, requestId)
                         } else {
                             emptyTranscriptCount.incrementAndGet()
                             sttFailureCount.incrementAndGet()
@@ -426,7 +462,9 @@ class VoiceEngine(
         }
     }
 
-    fun onCommandPipelineFailure(reason: String) {
+    fun onCommandPipelineFailure(reason: String, requestId: String = "") {
+        if (requestId.isNotBlank() && !requestGate.isCurrent(requestId)) return
+        if (requestId.isBlank()) requestGate.clear() else requestGate.finish(requestId)
         commandSessionActive.set(false)
         activeCommandSession = null
                 recognizerReady = false
@@ -435,6 +473,29 @@ class VoiceEngine(
         mainHandler.post {
             transitionTo(WakeWordState.ERROR_RECOVERY, "command pipeline failed")
             transitionTo(WakeWordState.DISABLED)
+        }
+    }
+
+    fun cancelRequest(requestId: String) {
+        if (!requestGate.finish(requestId)) return
+        commandSessionActive.set(false)
+        lastVoiceError = "Voice request cancelled"
+        diagnostics?.recordEvent("EVENT", "WARNING", "VoiceEngine", "VoiceRequestCancelled", lastVoiceError,
+            sessionId = requestId, correlationId = requestId, outcome = "cancelled")
+        mainHandler.post {
+            activeTtsUtteranceId = null
+            runCatching { tts?.stop() }
+            abandonAudioFocus()
+            transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
+            transitionTo(WakeWordState.DISABLED, "request cancelled")
+        }
+    }
+
+    fun onRequestPipelineFinished(requestId: String) {
+        if (requestGate.isCurrent(requestId) && !settings.autoSpeak) {
+            requestGate.finish(requestId)
+            commandSessionActive.set(false)
+            transitionTo(WakeWordState.DISABLED, "speech output disabled")
         }
     }
 
@@ -457,18 +518,24 @@ class VoiceEngine(
                 recognizer = null
                 commandSessionActive.set(false)
                 activeTtsUtteranceId = null
+                requestGate.clear()
                 runCatching { tts?.stop() }
                 transitionTo(WakeWordState.STOPPED, "Activity left foreground")
             }
         }
     }
 
-    fun speak(text: String) {
-        if (!hostForeground) return
+    fun speak(text: String, requestId: String = "") {
+        if (requestId.isNotBlank() && !requestGate.isCurrent(requestId)) return
+        if (!hostForeground) {
+            if (requestId.isNotBlank()) requestGate.finish(requestId)
+            return
+        }
         if (!settings.autoSpeak || text.isBlank()) {
             // Voice output disabled — response is already in chat; ensure we return to IDLE
             if (commandSessionActive.get()) {
                 commandSessionActive.set(false)
+                if (requestId.isNotBlank()) requestGate.finish(requestId)
                 mainHandler.postDelayed({
                     transitionTo(WakeWordState.DISABLED, "autoSpeak disabled")
                 }, 500)
@@ -476,9 +543,18 @@ class VoiceEngine(
             return
         }
         mainHandler.post {
-            if (!hostForeground) return@post
+            if (!hostForeground || (requestId.isNotBlank() && !requestGate.isCurrent(requestId))) return@post
             if (ttsReady) {
                 try {
+                    if (!requestAudioFocus()) {
+                        ttsFailureCount.incrementAndGet()
+                        lastVoiceError = "Audio focus unavailable for speech"
+                        diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.audioFocus")
+                        if (requestId.isNotBlank()) requestGate.finish(requestId)
+                        commandSessionActive.set(false)
+                        transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
+                        return@post
+                    }
                     transitionTo(WakeWordState.SPEAKING, "speaking AI response")
                     val speechLocale = resolveSpeechLocale(text)
                     tts?.language = speechLocale
@@ -488,14 +564,30 @@ class VoiceEngine(
                         val utteranceId = "syna_tts_${ttsGeneration.incrementAndGet()}"
                         activeTtsUtteranceId = utteranceId
                         ttsStartedAtMs = System.currentTimeMillis()
+                        mainHandler.postDelayed({
+                            if (activeTtsUtteranceId == utteranceId) {
+                                activeTtsUtteranceId = null
+                                runCatching { tts?.stop() }
+                                ttsFailureCount.incrementAndGet()
+                                lastVoiceError = "Text-to-speech playback timed out"
+                                diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.watchdog",
+                                    sessionId = requestId, correlationId = requestId)
+                                commandSessionActive.set(false)
+                                if (requestId.isNotBlank()) requestGate.finish(requestId)
+                                abandonAudioFocus()
+                                transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
+                            }
+                        }, 180_000L)
                         val result = tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-                        if (result == TextToSpeech.ERROR) {
+                        if (result != TextToSpeech.SUCCESS) {
                             activeTtsUtteranceId = null
                             ttsFailureCount.incrementAndGet()
                             lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
                             lastVoiceError = "Text-to-speech request rejected"
                             diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.speak")
                             commandSessionActive.set(false)
+                            if (requestId.isNotBlank()) requestGate.finish(requestId)
+                            abandonAudioFocus()
                             transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
                         }
                     } else {
@@ -504,6 +596,7 @@ class VoiceEngine(
                             message = "Normalized speech text was empty; original preserved in chat",
                             source = "VoiceEngine.speak"
                         )
+                        if (requestId.isNotBlank()) requestGate.finish(requestId)
                         commandSessionActive.set(false)
                         transitionTo(WakeWordState.DISABLED, "empty TTS text")
                     }
@@ -512,6 +605,8 @@ class VoiceEngine(
                     activeTtsUtteranceId = null
                     // TTS failure must never crash the app — response is already shown in chat
                     commandSessionActive.set(false)
+                    if (requestId.isNotBlank()) requestGate.finish(requestId)
+                    abandonAudioFocus()
                     transitionTo(WakeWordState.ERROR_RECOVERY, "TTS exception")
                 }
             } else {
@@ -523,15 +618,34 @@ class VoiceEngine(
                     source = "VoiceEngine.speak"
                 )
                 commandSessionActive.set(false)
+                if (requestId.isNotBlank()) requestGate.finish(requestId)
+                abandonAudioFocus()
                 transitionTo(WakeWordState.ERROR_RECOVERY, "TTS not ready")
             }
         }
     }
 
     fun stopSpeaking() {
+        requestGate.clear()
         activeTtsUtteranceId = null
         commandSessionActive.set(false)
-        mainHandler.post { tts?.stop(); transitionTo(WakeWordState.DISABLED, "speech stopped") }
+        mainHandler.post { tts?.stop(); abandonAudioFocus(); transitionTo(WakeWordState.DISABLED, "speech stopped") }
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+            .setWillPauseWhenDucked(false)
+            .build()
+        audioFocusRequest = request
+        return audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonAudioFocus() {
+        audioFocusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
+        audioFocusRequest = null
     }
 
     /**
@@ -637,51 +751,9 @@ class VoiceEngine(
         return runCatching { applyPronunciationDictionary(normalized) }.getOrDefault(normalized)
     }
 
-    /**
-     * Normalize text for TTS: strip Markdown, handle emojis, preserve numbers/URLs/technical terms.
-     * Mirrors the JS normalizeForSpeech in chat.js
-     */
+    /** Normalize the separate TTS copy; displayed Markdown remains untouched. */
     fun normalizeForSpeech(text: String): String {
-        if (text.isBlank()) return ""
-        var t = text
-        
-        // Remove Markdown formatting
-        t = Pattern.compile("\\*\\*([^*]+)\\*\\*").matcher(t).replaceAll("$1")           // **bold**
-        t = Pattern.compile("\\*([^*]+)\\*").matcher(t).replaceAll("$1")               // *italic*
-        t = Pattern.compile("`([^`]+)`").matcher(t).replaceAll("$1")                   // `code`
-        t = Pattern.compile("```[\\w]*\\n?([\\s\\S]*?)```", Pattern.DOTALL).matcher(t).replaceAll("$1")  // code blocks
-        t = Pattern.compile("^#{1,6}\\s+", Pattern.MULTILINE).matcher(t).replaceAll("") // headings
-        t = Pattern.compile("^\\s*[-*+]\\s+", Pattern.MULTILINE).matcher(t).replaceAll("") // list bullets
-        t = Pattern.compile("^\\s*\\d+\\.\\s+", Pattern.MULTILINE).matcher(t).replaceAll("") // numbered lists
-        t = Pattern.compile("^\\s*>\\s+", Pattern.MULTILINE).matcher(t).replaceAll("")  // blockquotes
-        t = Pattern.compile("\\[([^\\]]+)\\]\\([^)]+\\)").matcher(t).replaceAll("$1")    // [link](url)
-        
-        // Emoji replacements (subset of common ones)
-        val emojiMap = mapOf(
-            "😊" to "smile", "😀" to "smile", "😄" to "smile", "😁" to "grin",
-            "😂" to "laugh", "🤣" to "laugh", "😍" to "love", "😘" to "kiss",
-            "👍" to "thumbs up", "👎" to "thumbs down", "👏" to "clap",
-            "🙏" to "prayer", "🎉" to "celebration", "🔥" to "fire",
-            "✨" to "sparkles", "💡" to "idea", "⚡" to "lightning",
-            "📱" to "phone", "💻" to "laptop", "🖥️" to "computer",
-            "❤️" to "heart", "🧡" to "orange heart", "💛" to "yellow heart",
-            "💚" to "green heart", "💙" to "blue heart", "💜" to "purple heart",
-            "🤔" to "thinking", "😎" to "cool", "😴" to "sleeping",
-            "😭" to "crying", "😡" to "angry", "😱" to "screaming",
-            "🤷" to "shrug", "👌" to "ok", "✅" to "check", "❌" to "cross",
-            "⚠️" to "warning", "ℹ️" to "info", "🔔" to "bell", "🔕" to "mute"
-        )
-        emojiMap.forEach { (emoji, word) -> t = t.replace(emoji, word) }
-        
-        // Remove any remaining emoji characters (Unicode range for emojis)
-        // Note: UNICODE_CHARACTER_CLASS flag is not supported on Android Java runtime.
-        // Use inline Unicode property escape instead, which is supported on Android API 24+.
-        t = Pattern.compile("\\p{Emoji}").matcher(t).replaceAll("")
-        
-        // Clean up extra whitespace
-        t = Pattern.compile("\\s+").matcher(t).replaceAll(" ").trim()
-        
-        return t
+        return SpeechTextNormalizer.normalize(text)
     }
 
     fun destroy() {

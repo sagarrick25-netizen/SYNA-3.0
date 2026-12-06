@@ -51,6 +51,8 @@ class ActionApprovalManager(
             "tap_ui_text",
             "tap_coordinates",
             "type_text",
+            "submit_search",
+            "verify_media_playback",
             "swipe_screen",
             "inspect_screen",
             "system_navigation"

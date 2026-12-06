@@ -2,6 +2,8 @@ package com.syna.assistant.bridge
 
 import android.webkit.JavascriptInterface
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.pm.ApplicationInfo
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -22,11 +24,12 @@ import com.syna.assistant.notifications.SynaNotificationListener
 import com.syna.assistant.security.ActionApprovalManager
 import com.syna.assistant.security.PrivacyController
 import com.syna.assistant.voice.VoiceEngine
-import android.os.Handler
-import android.os.Looper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -52,12 +55,19 @@ class WebAppBridge(
     private val scope: CoroutineScope,
     private val emitEvent: (String, String) -> Unit
 ) {
-    // Track pending messages to prevent duplicates on retry
-    private val pendingMessages = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val activeRequests = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val pendingContent = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val voiceRequestIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     @JavascriptInterface
     fun getSettings(): String = settings.toJson().toString()
+
+    @JavascriptInterface
+    fun copyDiagnosticText(text: String): String = runCatching {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("SYNA diagnostics", text))
+        JSONObject().put("ok", true).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Clipboard unavailable").toString() }
 
     @JavascriptInterface
     fun saveSettings(jsonStr: String): String {
@@ -111,51 +121,89 @@ class WebAppBridge(
     }
 
     @JavascriptInterface
-    fun sendMessage(text: String) {
+    fun sendMessage(text: String): String = submitMessage(text, java.util.UUID.randomUUID().toString(), false)
+
+    @JavascriptInterface
+    fun sendVoiceMessage(text: String, requestId: String): String =
+        submitMessage(text, requestId.take(80).ifBlank { java.util.UUID.randomUUID().toString() }, true)
+
+    private fun submitMessage(text: String, requestId: String, isVoice: Boolean): String {
         val clean = text.trim()
-        if (clean.isEmpty()) return
-
-        // Use content hash as message ID (no timestamp) to prevent
-        // rapid duplicate messages from being processed multiple times
-        val msgId = clean.hashCode().toString()
-
-        // Prevent duplicate processing of identical messages
-        if (pendingMessages.putIfAbsent(msgId, true) != null) {
-            return
-        }
-
-        scope.launch(Dispatchers.IO) {
+        if (clean.isEmpty()) return ""
+        val contentKey = clean
+        if (pendingContent.putIfAbsent(contentKey, requestId) != null) return ""
+        if (isVoice) voiceRequestIds.add(requestId)
+        val job = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val res = brain.processUserMessage(clean) { status ->
-                    emitEvent("onBrainStatus", JSONObject.quote(status))
+                val result = brain.processUserMessage(clean, onStatus = { status ->
+                    emitEvent("onBrainStatus", JSONObject().put("requestId", requestId).put("status", status).toString())
+                }, requestId = requestId)
+                currentCoroutineContext().ensureActive()
+                result.onSuccess { reply ->
+                    val safeReply = if (reply.isBlank() || reply.equals("null", true))
+                        "SYNA could not generate a response. Please try again." else reply
+                    emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", safeReply).toString())
+                    if (isVoice) voice.speak(safeReply, requestId) else voice.speak(safeReply)
+                }.onFailure { error ->
+                    val friendly = userFacingProviderError(error)
+                    emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
+                    if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
+                    diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage", sessionId = requestId, correlationId = requestId)
                 }
-                res.onSuccess { reply ->
-                    // Validate reply before sending to UI
-                    val safeReply = if (reply.isEmpty() || reply.equals("null", ignoreCase = true)) {
-                        "SYNA could not generate a response. Please try again."
-                    } else {
-                        reply
-                    }
-                    emitEvent("onBrainReply", JSONObject.quote(safeReply))
-                    voice.speak(safeReply)
-                }.onFailure { err ->
-                    val msg = err.message ?: "Brain error"
-                    // User-friendly error mapping
-                    val friendlyMsg = when {
-                        msg.contains("API Key", ignoreCase = true) -> "Invalid or missing API key. Please check Settings."
-                        msg.contains("quota", ignoreCase = true) || msg.contains("rate limit", ignoreCase = true) -> "Rate limit reached. Try again later or switch providers."
-                        msg.contains("model", ignoreCase = true) -> "Model not available. Please select a valid model in Settings."
-                        msg.contains("network", ignoreCase = true) || msg.contains("timeout", ignoreCase = true) -> "Network error. Please check your connection."
-                        else -> "SYNA could not generate a response. Please try again."
-                    }
-                    emitEvent("onBrainError", JSONObject.quote(friendlyMsg))
-                    voice.onCommandPipelineFailure(friendlyMsg)
-                    diagnostics?.recordThrowable("WebAppBridge.sendMessage", err, "sendMessage")
-                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                val friendly = userFacingProviderError(error)
+                emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
+                if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
+                diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage", sessionId = requestId, correlationId = requestId)
             } finally {
-                // Clean up after a delay to allow retries of different messages
-                mainHandler.postDelayed({ pendingMessages.remove(msgId) }, 3000)
+                router.clearCancellation(requestId)
+                activeRequests.remove(requestId)
+                pendingContent.remove(contentKey, requestId)
+                voiceRequestIds.remove(requestId)
+                if (isVoice) voice.onRequestPipelineFinished(requestId)
             }
+        }
+        activeRequests[requestId] = job
+        job.start()
+        return requestId
+    }
+
+    private fun userFacingProviderError(error: Throwable): String {
+        val provider = error as? AIProviderRouter.ProviderException
+        return when (provider?.kind) {
+            AIProviderRouter.ErrorKind.OFFLINE_DEVICE -> "This device is offline. Reconnect to the internet and try again."
+            AIProviderRouter.ErrorKind.DNS_FAILURE -> "SYNA could not resolve the AI provider's network address. Check internet or DNS and retry."
+            AIProviderRouter.ErrorKind.INVALID_API_KEY, AIProviderRouter.ErrorKind.HTTP_401_UNAUTHORIZED,
+            AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN -> "The configured provider rejected access. Check its API key and account permissions in Settings."
+            AIProviderRouter.ErrorKind.INVALID_MODEL -> "The provider does not recognize this model. Choose a supported model in Settings."
+            AIProviderRouter.ErrorKind.RATE_LIMITED, AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED -> "The provider is rate-limiting this request. Wait briefly or choose another configured provider."
+            AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT, AIProviderRouter.ErrorKind.READ_TIMEOUT,
+            AIProviderRouter.ErrorKind.CALL_TIMEOUT, AIProviderRouter.ErrorKind.TIMEOUT -> "The provider did not respond before SYNA's request time limit. Try again."
+            else -> "SYNA could not generate a response. ${provider?.message ?: "Please try again."}"
+        }
+    }
+
+    @JavascriptInterface
+    fun cancelVoiceRequest(requestId: String) {
+        router.cancelRequest(requestId)
+        activeRequests.remove(requestId)?.cancel()
+        voice.cancelRequest(requestId)
+    }
+
+    fun cancelInFlightRequests() {
+        activeRequests.forEach { (id, job) -> router.cancelRequest(id); job.cancel() }
+        activeRequests.clear()
+        pendingContent.clear()
+        voiceRequestIds.clear()
+    }
+
+    fun cancelVoiceRequests() {
+        voiceRequestIds.toList().forEach { id ->
+            router.cancelRequest(id)
+            activeRequests.remove(id)?.cancel()
+            voice.cancelRequest(id)
         }
     }
 
@@ -334,7 +382,7 @@ class WebAppBridge(
                 .put("buildType", if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) "debug" else "release")
                 .put("buildTimestamp", "UNKNOWN").put("installationTime", update.optLong("installationTime"))
                 .put("lastSuccessfulUpdateDetection", update.optLong("lastDetectedUpdate"))
-                .put("previousVersion", update.optString("previousVersion", "not recorded")))
+                .put("previousVersion", if (update.isNull("previousVersion")) "Not recorded" else update.optString("previousVersion", "Not recorded")))
             put("device", JSONObject().put("androidVersion", Build.VERSION.RELEASE ?: "unknown")
                 .put("apiLevel", Build.VERSION.SDK_INT).put("model", Build.MODEL ?: "unknown"))
             put("runtime", JSONObject().put("processAlive", true)

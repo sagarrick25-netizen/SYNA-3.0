@@ -6,6 +6,7 @@ import com.syna.assistant.memory.CentralMemory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
+import java.util.UUID
 
 /**
  * Complexity tiers used to bound the reasoning loop.
@@ -14,15 +15,15 @@ import java.util.concurrent.atomic.AtomicLong
  * greetings over-think while multi-step accessibility automation ran out of
  * steps. Bounds are now task-aware, and always bounded (never unlimited).
  */
-private enum class TaskComplexity(val maxRounds: Int) {
+private enum class TaskComplexity(val maxRounds: Int, val requestBudgetMs: Long) {
     /** Greetings, short factual questions, simple device lookups. */
-    SIMPLE(2),
+    SIMPLE(2, 20_000L),
 
     /** Normal questions requiring context or a single tool call. */
-    NORMAL(4),
+    NORMAL(4, 45_000L),
 
     /** Multi-step cross-app automation or deep multi-tool reasoning. */
-    COMPLEX(8)
+    COMPLEX(8, 90_000L)
 }
 
 /**
@@ -40,8 +41,11 @@ class CognitiveBrain(
 ) {
     fun processUserMessage(
         userText: String,
-        onStatus: (String) -> Unit
+        onStatus: (String) -> Unit,
+        requestId: String = UUID.randomUUID().toString()
     ): Result<String> {
+        val stableRequestId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
+            .ifBlank { UUID.randomUUID().toString() }
         val targets = router.resolveTargets()
         if (targets.isEmpty()) {
             return Result.failure(IllegalStateException("LLM API Key missing. Please add it in Settings."))
@@ -49,14 +53,13 @@ class CognitiveBrain(
 
         // One bounded task authorization per request. Ordinary automation actions
         // inside this request share it; it is revoked when the request ends.
-        val taskId = "task_${System.currentTimeMillis()}_${Thread.currentThread().id}"
+        val taskId = "task_$stableRequestId"
         val targetHint = inferTargetApp(userText)
         val taskSummary = tools.buildTaskSummary(userText, targetHint)
 
         // Adapt the reasoning bound to the request instead of a fixed limit.
         val complexity = classifyComplexity(userText)
         val maxRounds = complexity.maxRounds
-        val metrics = RequestMetrics()
 
         // For automation requests, obtain the single task approval up front,
         // BEFORE any external application is launched. Asking later would bring
@@ -70,6 +73,9 @@ class CognitiveBrain(
             }
         }
 
+        // Approval time is user wait time, not provider latency budget.
+        val metrics = RequestMetrics(complexity.requestBudgetMs)
+
         memory.appendMessage("user", userText)
         val systemPrompt = promptBuilder.buildSystemPrompt(userText)
         val rawHistory = memory.getRecentMessages(18)
@@ -80,12 +86,20 @@ class CognitiveBrain(
         for (target in targets) {
             diagnostics?.recordEvent("EVENT", "INFO", "AIProviderRouter", "ProviderSelected",
                 "Provider selected for request", metadata = JSONObject().put("provider", target.provider).put("model", target.model).toString(),
-                taskId = taskId, outcome = "selected")
+                taskId = taskId, correlationId = stableRequestId, outcome = "selected")
             metrics.lastProvider = target.provider
             metrics.lastModel = target.model
             val validated = router.validateModelForProvider(target.provider, target.model)
             if (validated.isFailure) {
                 lastError = validated.exceptionOrNull()
+                if (target != targets.lastOrNull()) {
+                    metrics.beginFallback()
+                    diagnostics?.recordEvent("EVENT", "WARNING", "AIProviderRouter", "ProviderFallback",
+                        "${target.provider} model configuration was rejected; trying the next configured provider",
+                        metadata = JSONObject().put("fromProvider", target.provider).put("errorType", "INVALID_MODEL").toString(),
+                        taskId = taskId, correlationId = stableRequestId, outcome = "fallback")
+                    onStatus("${target.provider} model is invalid. Trying a configured alternate provider...")
+                }
                 continue
             }
 
@@ -102,7 +116,8 @@ class CognitiveBrain(
                     taskId = taskId,
                     taskSummary = taskSummary,
                     maxRounds = maxRounds,
-                    metrics = metrics
+                    metrics = metrics,
+                    requestId = stableRequestId
                 )
                 else -> runGeminiLoop(
                     target = target,
@@ -113,30 +128,44 @@ class CognitiveBrain(
                     taskId = taskId,
                     taskSummary = taskSummary,
                     maxRounds = maxRounds,
-                    metrics = metrics
+                    metrics = metrics,
+                    requestId = stableRequestId
                 )
             }
 
             if (res.isSuccess) {
                 val reply = res.getOrThrow()
                 memory.appendMessage("assistant", reply)
-                recordMetrics(metrics, complexity, "success", taskId = taskId)
+                recordMetrics(metrics, complexity, "success", taskId = taskId, requestId = stableRequestId)
                 return Result.success(reply)
             }
 
             lastError = res.exceptionOrNull()
             val pEx = lastError as? AIProviderRouter.ProviderException
             val canFallback = pEx != null && pEx.kind in setOf(
+                AIProviderRouter.ErrorKind.INVALID_API_KEY,
+                AIProviderRouter.ErrorKind.HTTP_401_UNAUTHORIZED,
+                AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN,
+                AIProviderRouter.ErrorKind.INVALID_MODEL,
+                AIProviderRouter.ErrorKind.HTTP_400_BAD_REQUEST,
                 AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED,
                 AIProviderRouter.ErrorKind.RATE_LIMITED,
                 AIProviderRouter.ErrorKind.PROVIDER_UNAVAILABLE,
-                AIProviderRouter.ErrorKind.INSUFFICIENT_CREDITS
+                AIProviderRouter.ErrorKind.INSUFFICIENT_CREDITS,
+                AIProviderRouter.ErrorKind.DNS_FAILURE,
+                AIProviderRouter.ErrorKind.CONNECTION_FAILURE,
+                AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT,
+                AIProviderRouter.ErrorKind.READ_TIMEOUT,
+                AIProviderRouter.ErrorKind.CALL_TIMEOUT,
+                AIProviderRouter.ErrorKind.NETWORK_ERROR
             )
-            if (!canFallback) break
+            if (!canFallback || target == targets.lastOrNull()) break
+            metrics.beginFallback()
             diagnostics?.recordEvent("EVENT", "WARNING", "AIProviderRouter", "ProviderFallback",
-                "Provider request failed; moving to configured fallback", metadata = JSONObject().put("provider", target.provider).put("errorType", pEx?.kind?.name ?: "unknown").toString(),
-                taskId = taskId, outcome = "fallback")
-            onStatus("Switching fallback provider...")
+                "${target.provider} failed (${pEx.kind}); trying the next configured provider", metadata = JSONObject()
+                    .put("fromProvider", target.provider).put("errorType", pEx.kind.name).toString(),
+                taskId = taskId, correlationId = stableRequestId, outcome = "fallback")
+            onStatus("${target.provider} failed. Trying a configured alternate provider...")
         }
         } finally {
             // Always revoke the task authorization when the request finishes.
@@ -144,8 +173,9 @@ class CognitiveBrain(
         }
 
         val finalErr = lastError ?: IllegalStateException("AI request failed")
-        diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage")
-        recordMetrics(metrics, complexity, "failure", finalErr.message, taskId)
+        diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage", taskId = taskId,
+            sessionId = stableRequestId, correlationId = stableRequestId)
+        recordMetrics(metrics, complexity, "failure", finalErr.message, taskId, stableRequestId)
         return Result.failure(finalErr)
     }
 
@@ -209,7 +239,8 @@ class CognitiveBrain(
         complexity: TaskComplexity,
         outcome: String,
         failureReason: String? = null,
-        taskId: String = ""
+        taskId: String = "",
+        requestId: String = ""
     ) {
         val providerMs = metrics.providerNanos.get() / 1_000_000
         val toolMs = metrics.toolNanos.get() / 1_000_000
@@ -222,21 +253,37 @@ class CognitiveBrain(
             append("outcome=$outcome")
             if (failureReason != null) append(" failure=${failureReason.take(120)}")
         }
+        val fallbackStarted = metrics.fallbackStartedNanos.get()
+        val fallbackMs = if (fallbackStarted > 0L) (System.nanoTime() - fallbackStarted) / 1_000_000L else 0L
         val metadata = JSONObject().put("complexity", complexity.name).put("rounds", metrics.rounds.get())
             .put("toolCount", metrics.toolCalls.get()).put("providerMs", providerMs).put("toolMs", toolMs)
+            .put("providerAttemptMs", metrics.providerAttemptNanos.get() / 1_000_000L)
+            .put("dnsMs", if (metrics.dnsSamples.get() > 0) metrics.dnsNanos.get() / 1_000_000L else JSONObject.NULL)
+            .put("connectMs", if (metrics.connectSamples.get() > 0) metrics.connectNanos.get() / 1_000_000L else JSONObject.NULL)
+            .put("networkTimingAvailability", if (metrics.dnsSamples.get() + metrics.connectSamples.get() > 0) "MEASURED_WHEN_NETWORK_EVENTS_AVAILABLE" else "NOT_MEASURED")
+            .put("fallbackMs", fallbackMs)
             .put("slowestProviderCallMs", metrics.providerMaxNanos.get() / 1_000_000)
-            .put("providerRequestCount", metrics.rounds.get() + metrics.retryCount.get())
+            .put("providerRequestCount", metrics.providerRequestCount.get())
             .put("totalMs", totalMs).put("timeouts", metrics.timeoutCount.get()).put("retries", metrics.retryCount.get())
             .put("outcome", outcome).put("provider", metrics.lastProvider).put("model", metrics.lastModel)
         diagnostics?.recordError(type = "Perf", message = msg, source = "CognitiveBrain",
-            category = "PERFORMANCE", metadata = metadata.toString(), taskId = taskId, outcome = outcome)
+            category = "PERFORMANCE", metadata = metadata.toString(), taskId = taskId,
+            sessionId = requestId, correlationId = requestId, outcome = outcome)
     }
 
     /** Mutable per-request instrumentation counters. */
-    private class RequestMetrics {
+    private class RequestMetrics(budgetMs: Long) {
         val startNanos: Long = System.nanoTime()
+        val deadlineNanos: Long = startNanos + budgetMs * 1_000_000L
         val providerNanos = AtomicLong(0)
         val providerMaxNanos = AtomicLong(0)
+        val providerAttemptNanos = AtomicLong(0)
+        val providerRequestCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val dnsNanos = AtomicLong(0)
+        val connectNanos = AtomicLong(0)
+        val dnsSamples = java.util.concurrent.atomic.AtomicInteger(0)
+        val connectSamples = java.util.concurrent.atomic.AtomicInteger(0)
+        val fallbackStartedNanos = AtomicLong(0)
         val toolNanos = AtomicLong(0)
         val rounds = java.util.concurrent.atomic.AtomicInteger(0)
         val toolCalls = java.util.concurrent.atomic.AtomicInteger(0)
@@ -244,6 +291,7 @@ class CognitiveBrain(
         val retryCount = java.util.concurrent.atomic.AtomicInteger(0)
         @Volatile var lastProvider: String = ""
         @Volatile var lastModel: String = ""
+        fun beginFallback() { fallbackStartedNanos.compareAndSet(0L, System.nanoTime()) }
         fun recordProviderLatency(nanos: Long) {
             providerNanos.addAndGet(nanos)
             while (true) {
@@ -262,7 +310,8 @@ class CognitiveBrain(
         taskId: String? = null,
         taskSummary: String = "",
         maxRounds: Int = 6,
-        metrics: RequestMetrics? = null
+        metrics: RequestMetrics? = null,
+        requestId: String = UUID.randomUUID().toString()
     ): Result<String> {
         val url = router.endpointFor(target.provider, target.model, target.apiKey)
         val contents = JSONArray()
@@ -289,10 +338,18 @@ class CognitiveBrain(
             }
 
             val t0 = System.nanoTime()
-            val responseResult = router.postJsonWithRetry(target.provider, url, payload, emptyMap(), onAttemptFailure = { kind, retry ->
-                if (kind == AIProviderRouter.ErrorKind.TIMEOUT) metrics?.timeoutCount?.incrementAndGet()
-                if (retry) metrics?.retryCount?.incrementAndGet()
-            })
+            val responseResult = router.postJsonWithRetry(target.provider, url, payload, emptyMap(),
+                onAttemptFailure = { kind, retry ->
+                    if (kind in setOf(AIProviderRouter.ErrorKind.TIMEOUT, AIProviderRouter.ErrorKind.CALL_TIMEOUT,
+                            AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT, AIProviderRouter.ErrorKind.READ_TIMEOUT)) metrics?.timeoutCount?.incrementAndGet()
+                    if (retry) metrics?.retryCount?.incrementAndGet()
+                }, requestId = requestId, requestDeadlineNanos = metrics?.deadlineNanos ?: Long.MAX_VALUE,
+                onAttemptMetrics = { duration, dns, connect, _, _ ->
+                    metrics?.providerRequestCount?.incrementAndGet()
+                    metrics?.providerAttemptNanos?.addAndGet(duration * 1_000_000L)
+                    dns?.let { metrics?.dnsNanos?.addAndGet(it * 1_000_000L); metrics?.dnsSamples?.incrementAndGet() }
+                    connect?.let { metrics?.connectNanos?.addAndGet(it * 1_000_000L); metrics?.connectSamples?.incrementAndGet() }
+                })
             metrics?.recordProviderLatency(System.nanoTime() - t0)
             val responseJson = responseResult.getOrElse { return Result.failure(it) }
 
@@ -371,7 +428,8 @@ class CognitiveBrain(
         taskId: String? = null,
         taskSummary: String = "",
         maxRounds: Int = 6,
-        metrics: RequestMetrics? = null
+        metrics: RequestMetrics? = null,
+        requestId: String = UUID.randomUUID().toString()
     ): Result<String> {
         val url = router.endpointFor(target.provider, target.model, target.apiKey)
         val headers = router.headersFor(target.provider, target.apiKey)
@@ -396,10 +454,18 @@ class CognitiveBrain(
             }
 
             val t0 = System.nanoTime()
-            val responseResult = router.postJsonWithRetry(target.provider, url, payload, headers, onAttemptFailure = { kind, retry ->
-                if (kind == AIProviderRouter.ErrorKind.TIMEOUT) metrics?.timeoutCount?.incrementAndGet()
-                if (retry) metrics?.retryCount?.incrementAndGet()
-            })
+            val responseResult = router.postJsonWithRetry(target.provider, url, payload, headers,
+                onAttemptFailure = { kind, retry ->
+                    if (kind in setOf(AIProviderRouter.ErrorKind.TIMEOUT, AIProviderRouter.ErrorKind.CALL_TIMEOUT,
+                            AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT, AIProviderRouter.ErrorKind.READ_TIMEOUT)) metrics?.timeoutCount?.incrementAndGet()
+                    if (retry) metrics?.retryCount?.incrementAndGet()
+                }, requestId = requestId, requestDeadlineNanos = metrics?.deadlineNanos ?: Long.MAX_VALUE,
+                onAttemptMetrics = { duration, dns, connect, _, _ ->
+                    metrics?.providerRequestCount?.incrementAndGet()
+                    metrics?.providerAttemptNanos?.addAndGet(duration * 1_000_000L)
+                    dns?.let { metrics?.dnsNanos?.addAndGet(it * 1_000_000L); metrics?.dnsSamples?.incrementAndGet() }
+                    connect?.let { metrics?.connectNanos?.addAndGet(it * 1_000_000L); metrics?.connectSamples?.incrementAndGet() }
+                })
             metrics?.recordProviderLatency(System.nanoTime() - t0)
             val responseJson = responseResult.getOrElse { return Result.failure(it) }
 

@@ -108,7 +108,9 @@ class MainActivity : AppCompatActivity() {
         val contextEngine = ContextEngine(settings, deviceIntelligence, routineEngine)
         val recommendationEngine = RecommendationEngine(settings, contextEngine)
         val tokenManager = TokenManager()
-        val router = AIProviderRouter(settings, tokenManager, diagnostics)
+        val router = AIProviderRouter(settings, tokenManager, diagnostics) {
+            networkMonitor.getState().connected
+        }
 
         val approvalManager = ActionApprovalManager(privacy) { payload ->
             emitToJs("onActionApprovalRequest", payload.toString())
@@ -296,11 +298,14 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         // Background, home-screen and app-switch transitions all invalidate the
         // active recognizer session and release audio resources.
+        if (::bridge.isInitialized) bridge.cancelVoiceRequests()
         if (::voiceEngine.isInitialized) voiceEngine.setHostForeground(false)
     }
 
     override fun onDestroy() {
         webPageReady = false
+        if (::bridge.isInitialized) bridge.cancelInFlightRequests()
+        if (::voiceEngine.isInitialized) voiceEngine.setHostForeground(false)
         if (::routineScheduler.isInitialized) routineScheduler.stop()
         // Detach UI delivery. The foreground session was already stopped in onPause.
         (application as? SynaApplication)?.voiceUiCallback = null

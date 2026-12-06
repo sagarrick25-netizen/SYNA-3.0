@@ -1,12 +1,12 @@
 # Diagnostics Architecture
 
-Updated 2026-12-05.
+Updated 2026-12-06.
 
 ## Central record pipeline
 
 `app/src/main/java/com/syna/assistant/diagnostics/DiagnosticsManager.kt` is the bounded local store. `ErrorRecord` preserves legacy fields and adds `category`, `severity`, `component`, `eventType`, metadata JSON, task/session IDs, and outcome. Producers include `VoiceEngine`, `AIProviderRouter`, `CognitiveBrain`, `ToolRegistry`, `WebAppBridge` JavaScript handlers, and the uncaught-exception handler.
 
-Records are sanitized with `PrivacyController.sanitizeForLogs`; `recordEvent` and error persistence are guarded so diagnostics failures do not throw into the application. Records are deduplicated by type/message/source and retention is capped at 250. Audio bytes, transcript content, memory contents, API keys and authorization headers are not recorded.
+Records are sanitized with `PrivacyController.sanitizeForLogs`; `recordEvent` and error persistence are guarded so diagnostics failures do not throw into the application. Records are deduplicated by type/message/source, with request correlation included when supplied, and retention is capped at 250. Audio bytes, transcript content, memory contents, API keys and authorization headers are not recorded. Correlated records remain individually retained and are grouped only for display.
 
 ## Categories and latency bands
 
@@ -16,11 +16,11 @@ Records are sanitized with `PrivacyController.sanitizeForLogs`; `recordEvent` an
 
 End-to-end `totalMs`: **NORMAL ≤ 2,000 ms; SLOW > 2,000–10,000 ms; VERY_SLOW > 10,000–30,000 ms; CRITICAL > 30,000 ms**. Unknown total duration yields `UNKNOWN`. A successful 132-second task is therefore `CRITICAL`, not healthy. The bands are explicit defaults in `DiagnosticsManager`; currently there is no settings UI for changing them.
 
-Performance metadata includes reasoning rounds, tool count, provider/tool/total duration, provider request count proxy (rounds), slowest observed provider operation, actual retry and timeout counts, selected provider/model and outcome. Token usage remains provider-reported only; unavailable values are not guessed.
+Performance metadata includes reasoning rounds, tool count, provider/tool/total duration, actual provider-attempt count, slowest provider operation, provider attempt durations, measured DNS/connect durations when OkHttp events expose them, fallback duration, retry and timeout counts, selected provider/model and outcome. DNS/connect durations are null when not measured. Token usage remains provider-reported only; unavailable values are not guessed.
 
 ## Dashboard
 
-`app/src/main/assets/ui/modules/diagnostics.js` presents summary counts, health sections (app/runtime, voice, accessibility, providers, memory/database, WebView/bridge, network and update history), category tabs, search, severity filter, copy individual/all, export JSON, selected-record clearing and confirmed clear-all. Long metadata and stack traces wrap and scroll. Health probes are called separately and do not label missing metrics as healthy.
+`app/src/main/assets/ui/modules/diagnostics.js` presents summary counts, health sections (app/runtime, voice, accessibility, providers, memory/database, WebView/bridge, network and update history), category tabs, search, severity/component/category/date filters, compact incident cards, a dedicated detail panel, separate message/stack/full-report copy actions, export JSON, selected-record clearing and confirmed clear-all. Long metadata and stack traces wrap and scroll. Related errors group only on the shared correlation ID; original evidence is retained. Health probes are called separately and do not label missing metrics as healthy.
 
 ## Current measurements
 

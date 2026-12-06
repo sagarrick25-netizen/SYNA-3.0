@@ -1,19 +1,20 @@
 # Voice Lifecycle and Known Limits
 
-Updated 2026-12-05.
+Updated 2026-12-06.
 
 ## Ownership
 
 - `app/src/main/java/com/syna/assistant/SynaApplication.kt` constructs one shared `VoiceEngine` for the native bridge.
 - `app/src/main/java/com/syna/assistant/MainActivity.kt` is the sole lifecycle authority and calls `setHostForeground(true/false)` from resume/pause.
 - `app/src/main/java/com/syna/assistant/voice/VoiceSessionGate.kt` tracks a monotonically increasing generation. Backgrounding, stop, and new sessions invalidate old callbacks.
-- `app/src/main/java/com/syna/assistant/voice/VoiceEngine.kt` owns `SpeechRecognizer` and `TextToSpeech`; no `AudioRecord` loop exists.
+- `app/src/main/java/com/syna/assistant/voice/VoiceEngine.kt` owns `SpeechRecognizer`, `TextToSpeech`, audio focus, and the `VoiceRequestGate`; no `AudioRecord` loop exists.
+- `app/src/main/java/com/syna/assistant/voice/SpeechTextNormalizer.kt` creates a separate speech copy by stripping decorative emoji, URLs, and code blocks while retaining the displayed Markdown response.
 
 ## Explicit command pipeline
 
 Microphone button → foreground check → `RECORD_AUDIO` check → recognition-service availability check → Android `SpeechRecognizer` → matching session callback → non-empty transcript → `onVoiceTranscript` → `WebAppBridge.sendMessage` → provider pipeline. No-speech timeout, no-match, missing permission, recognition-service failure, and empty transcript have distinct error paths; blank text is never submitted.
 
-Provider reply is first emitted as the original Markdown to chat, then a separate speech-normalized copy is sent to TTS. Utterance IDs are monotonic; late completion/error callbacks are ignored. TTS completion or failure clears command state.
+Transcript receives a UUID and travels through `SynaApplication`, `WebAppBridge`, `CognitiveBrain`, and `AIProviderRouter`. WebView callbacks are request-scoped. The gate stays held through TTS completion; failure, cancellation, app pause, audio-focus loss, and a TTS watchdog release it. Provider calls have a request deadline and can be cancelled by ID. Provider reply is first emitted as the original Markdown to chat, then a separate speech-normalized copy is sent to the existing TTS engine. Utterance IDs are monotonic; late completion/error callbacks are ignored. TTS acquires transient accessibility speech focus and abandons it on all terminal paths.
 
 ## Wake state machine
 
@@ -31,7 +32,7 @@ The only current valid operational path is explicit foreground command STT → p
 
 ## Diagnostics
 
-The voice snapshot reports permission, recognizer availability, current owner/session, model unavailable state, STT counts/latency, last error and transition timestamp. Transcript text and audio samples are not included.
+The voice snapshot reports permission, recognizer availability, current owner/session, model unavailable state, STT/TTS counts and latency, last error and transition timestamp. Transcript text and audio samples are not included.
 
 ## Real-device acceptance still required
 

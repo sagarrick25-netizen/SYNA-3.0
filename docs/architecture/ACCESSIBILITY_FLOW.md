@@ -1,6 +1,6 @@
 # Accessibility Automation Flow
 
-Updated 2026-12-05.
+Updated 2026-12-06.
 
 ## Task-level permission
 
@@ -10,9 +10,9 @@ Updated 2026-12-05.
 
 ## Current window and action execution
 
-`SynaAccessibilityService` stores expected target package only for the active task. Every inspect/action is synchronized and calls `acquireFreshRoot()`; the root is never reused across tool calls. A missing root is retried for up to 1.2 seconds. A temporary SYNA window is allowed only during that bounded transition; a different external package is rejected immediately. The service never acts on SYNA's own view when a task expects another app.
+`SynaAccessibilityService` stores expected target package only for the active task. Every inspect/action is synchronized and calls `acquireFreshRoot()`; the root is never reused across tool calls. A missing root is retried for up to four seconds. A temporary SYNA window is allowed only during that bounded transition; a different external package is rejected immediately. The service never acts on SYNA's own view when a task expects another app.
 
-`dumpScreenElements` returns only current visible node descriptions/bounds for the current call. Click and text actions use fresh nodes. Coordinate gestures wait for platform completion, then compare the resulting UI tree. Results include `accepted`, `verified`, `state`, package and latency. An accepted Android API call without evidence of resulting UI change is `unverified` and not `ok`.
+`dumpScreenElements` returns only current visible node descriptions/bounds for the current call. Click and text actions use fresh nodes. `typeText` captures the original tree before text mutation. `submit_search` prefers the focused editor's Android IME-enter action and falls back only to a fresh accessible Search/Submit/Go node; it waits boundedly and verifies a changed target window with the query visible. Coordinate gestures wait for platform completion, then compare the resulting UI tree. Results include `accepted`, `verified`, `state`, package and latency. An accepted Android API call without evidence of resulting UI change is `unverified` and not `ok`.
 
 ## Task identity and cleanup
 
@@ -20,4 +20,4 @@ Task ID is created by `CognitiveBrain`, passed to `ToolRegistry`, and attached t
 
 ## Known limitations
 
-UI-tree change is a generic best-effort verification, not proof of semantic success in every app. Search-specific text-entry flows, app loading timing, gesture behavior and the “YouTube open → Search → enter text” acceptance scenario require physical-device testing. No success claim should be made for `state=unverified`, `wrong_target`, or `window_unavailable`.
+UI-tree change is a generic best-effort verification, not proof of semantic success in every app. The prompt instructs the agent to inspect results before choosing an actual result; playback is reported only if YouTube exposes accessible play/pause controls. App loading timing, gesture behavior and the full “YouTube open → Search → enter text → result → playback” acceptance scenario require physical-device testing. No success claim should be made for unverified/not-observable states.

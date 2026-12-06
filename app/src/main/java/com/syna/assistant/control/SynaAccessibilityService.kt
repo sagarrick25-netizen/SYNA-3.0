@@ -228,11 +228,101 @@ class SynaAccessibilityService : AccessibilityService() {
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findFirstEditable(root)
             ?: return JSONObject().put("ok", false).put("error", "No editable field found")
+        val before = windowSignature(root)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val success = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        return verificationResult(success, windowSignature(root), text).put("action", "ACTION_SET_TEXT")
+        return verificationResult(success, before, text).put("action", "ACTION_SET_TEXT")
+    }
+
+    fun verifyMediaPlayback(): JSONObject = synchronized(actionLock) {
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("verified", false).put("state", "window_unavailable")
+        val pkg = root.packageName.toString()
+        if (!pkg.contains("youtube", ignoreCase = true)) return JSONObject().put("ok", false).put("verified", false)
+            .put("state", "wrong_target").put("activePackage", pkg).put("error", "Playback verification is supported only for a YouTube window.")
+        val pause = findNodeByText(root, "pause") ?: findNodeByText(root, "pause video")
+        val play = findNodeByText(root, "play") ?: findNodeByText(root, "play video")
+        when {
+            pause != null -> JSONObject().put("ok", true).put("verified", true).put("state", "playback_active")
+                .put("evidence", pause.contentDescription ?: pause.text ?: "Accessible Pause control")
+            play != null -> JSONObject().put("ok", false).put("verified", true).put("state", "playback_paused")
+                .put("evidence", play.contentDescription ?: play.text ?: "Accessible Play control")
+                .put("error", "The video player is present but reports a Play control; playback is not confirmed active.")
+            else -> JSONObject().put("ok", false).put("verified", false).put("state", "not_observable")
+                .put("error", "YouTube does not expose accessible play/pause controls in the current window.")
+        }
+    }
+
+    /** Submits the focused editor through its IME action, then verifies a new result state. */
+    fun submitSearch(query: String): JSONObject = synchronized(actionLock) {
+        val clean = query.trim()
+        if (clean.isBlank()) return JSONObject().put("ok", false).put("state", "empty_query").put("error", "Search text is empty.")
+        val first = acquireFreshRoot()
+        if (first.error != null) return first.error
+        val root = first.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable")
+        val packageBefore = root.packageName.toString()
+        val before = windowSignature(root)
+        val editor = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+            ?: return JSONObject().put("ok", false).put("state", "editor_missing").put("error", "No focused search field is available.")
+        val hasImeAction = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
+            editor.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id }
+        val accepted = if (hasImeAction) {
+            editor.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        } else false
+        var action = if (hasImeAction) "ACTION_IME_ENTER" else "IME_ACTION_UNAVAILABLE"
+        var actionAccepted = accepted
+        if (!accepted) {
+            val fresh = acquireFreshRoot()
+            if (fresh.error != null) return fresh.error
+            val currentRoot = fresh.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable")
+            val button = findClickableByLabels(currentRoot, listOf("search", "submit", "go"))
+            if (button != null) {
+                action = "ACCESSIBLE_SEARCH_BUTTON"
+                actionAccepted = button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+        }
+        if (!actionAccepted) return JSONObject().put("ok", false).put("accepted", false).put("verified", false)
+            .put("state", "submit_action_unavailable").put("error", "Neither the editor IME action nor an accessible submit button was available.")
+
+        val deadline = SystemClock.uptimeMillis() + 5_000L
+        var active: AccessibilityNodeInfo? = null
+        var resultVerified = false
+        while (SystemClock.uptimeMillis() < deadline) {
+            val result = acquireFreshRoot()
+            if (result.error == null && result.root != null) {
+                active = result.root
+                val pkg = active.packageName.toString()
+                if (expectedPackage != null && pkg != expectedPackage) {
+                    return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
+                        .put("state", "wrong_target").put("expectedPackage", expectedPackage).put("activePackage", pkg)
+                        .put("error", "Target application changed while submitting search.")
+                }
+                val hasQuery = findNodeByText(active, clean.lowercase()) != null
+                val editorStillFocused = active.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isFocused == true
+                resultVerified = pkg == packageBefore && hasQuery && !editorStillFocused && windowSignature(active) != before
+                if (resultVerified) break
+            }
+            try { Thread.sleep(180L) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
+        }
+        JSONObject().put("ok", resultVerified).put("accepted", true).put("verified", resultVerified)
+            .put("action", action).put("activePackage", active?.packageName ?: JSONObject.NULL)
+            .put("state", if (resultVerified) "search_submitted" else "submission_unverified")
+            .put("error", if (resultVerified) JSONObject.NULL else "Submit action was accepted, but the search results state could not be verified.")
+    }
+
+    private fun findClickableByLabels(root: AccessibilityNodeInfo, labels: List<String>): AccessibilityNodeInfo? {
+        for (label in labels) {
+            val node = findNodeByText(root, label) ?: continue
+            var current: AccessibilityNodeInfo? = node
+            while (current != null) {
+                if (current.isClickable) return current
+                current = current.parent
+            }
+        }
+        return null
     }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {

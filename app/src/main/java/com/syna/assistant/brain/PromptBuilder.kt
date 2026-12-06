@@ -38,6 +38,8 @@ class PromptBuilder(
             appendLine("- Never claim an action succeeded unless the tool returned ok=true. If a tool was denied or failed, state it honestly.")
             appendLine("- When the user shares preferences, routines, or important facts, save them with save_memory.")
             appendLine("- For on-screen UI automation, call inspect_screen first before tapping or typing.")
+            appendLine("- For a search task, type the requested query, call submit_search, and continue only when it reports verified=true. Inspect the result screen before selecting an actual result; for YouTube playback, call verify_media_playback and report only its observed state.")
+            appendLine("- SYNA has ordinary text-to-speech only. Never claim to sing, generate, or play music unless an actual music-capable tool confirms it.")
             appendLine()
             appendLine("Live Device Context:")
             appendLine("- User: $userName")

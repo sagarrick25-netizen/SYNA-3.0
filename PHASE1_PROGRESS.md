@@ -1,12 +1,12 @@
 # SYNA Phase 1 Stabilization — Progress
 
-Updated: 2026-12-05. Repository: `projects/SYNA-3.0`. Phase 1 only.
+Updated: 2026-12-06. Repository: `projects/SYNA-3.0`. Phase 1 only.
 
 ## Baseline and preservation
 
-- Branch: `main`; baseline commit: `3d1fc349...` (tracking `origin/main`). No tracked edits existed before this task.
+- Branch: `main`; baseline commit: `2642d76...` (tracking `origin/main`). No tracked edits existed before this task.
 - User data/untracked inputs preserved unchanged: `.gemini/` (four attachments) and `PHASE1_FIX_PLAN.md`.
-- Initial app identity: `com.syna.assistant`, version `3.1.1`, code `3`; next source release now `3.1.2`, code `4`.
+- At this task's start, app identity was `com.syna.assistant`, version `3.1.2`, code `4`; source now targets `3.1.3`, code `5`.
 - No signing credentials, keys, API tokens, or private memory were changed or added to docs.
 - No commits or pushes have been made.
 
@@ -56,13 +56,13 @@ Updated: 2026-12-05. Repository: `projects/SYNA-3.0`. Phase 1 only.
 
 | Check | Result |
 |---|---|
-| `./gradlew :app:compileDebugKotlin --no-daemon -x :app:processDebugResources --rerun-tasks` | PASS after fixing a Kotlin modifier error in `SynaQuickLaunchNotification.kt`. Kotlin sources compile; this does not verify Android resources or package an APK. |
-| `./gradlew testDebugUnitTest --no-daemon` | BLOCKED before tests: cached AAPT2 is incompatible with this ARM64 host (`Syntax error: "(" unexpected`) during `:app:processDebugResources`. |
-| `./gradlew :app:compileDebugUnitTestKotlin --no-daemon -x :app:processDebugResources` | BLOCKED because the missing `R.jar` is produced by the skipped/failed resource step. Test sources were not compiled or run. |
-| Node syntax checks for `app.js` and all UI module JS | PASS. |
+| `./gradlew :app:compileDebugKotlin --no-daemon -Pandroid.aapt2FromMavenOverride=$PREFIX/bin/aapt2` | PASS. |
+| `./gradlew testDebugUnitTest --no-daemon -Pandroid.aapt2FromMavenOverride=$PREFIX/bin/aapt2` | PASS; final report below gives test count. |
+| Node syntax checks for updated `app.js` and `diagnostics.js` | PASS. |
 | XML parse for main manifest/accessibility config | PASS. |
 | `git diff --check` | PASS. |
-| Full APK (`assembleDebug`/`assembleRelease`) | NOT BUILT; resource processing blocked by host AAPT2 architecture. |
+| `./gradlew :app:assembleDebug --no-daemon -Pandroid.aapt2FromMavenOverride=$PREFIX/bin/aapt2` | PASS; debug APK generated and verified. |
+| `./gradlew :app:assembleRelease --no-daemon -Pandroid.aapt2FromMavenOverride=$PREFIX/bin/aapt2` | BLOCKED at release signing because no release keystore path is configured. |
 | Real-device acceptance | NOT TESTED — REAL DEVICE REQUIRED. |
 
 ## Feature status
@@ -81,4 +81,26 @@ Updated: 2026-12-05. Repository: `projects/SYNA-3.0`. Phase 1 only.
 1. Choose/provide a genuine wake detector model with clear license and required artifact/credentials.
 2. Run JVM tests on an x86_64 Android build host (AAPT2-compatible); run a full debug/release build.
 3. On a physical Android device validate manual STT/TTS, wake when model is integrated, no mic after backgrounding, no app-generated restart tones, YouTube approval/search/type/result verification, diagnostics, and in-place update without data loss.
-4. Verify release package/version/signature continuity using the existing signing certificate. No APK is currently produced by this environment.
+4. Verify release package/version/signature continuity using the existing signing certificate. A debug APK is generated, but no release-signed APK can be built without the configured keystore.
+
+## 2026-12-06 update: 3.1.3 stabilization work
+
+- Reconfirmed the prior `aapt2` failure on ARM64; it came from the cached x86-64 binary. Installed the Termux aapt2 package (`2.20-android-16.0.0_r4`, AArch64) after mirror selection. AGP's documented experimental `android.aapt2FromMavenOverride` successfully ran resource processing; this is a build-time override only and does not change project configuration.
+- Gemini requests now use bounded connect/read/write/call limits, one bounded retry with jitter, a total complexity-tier deadline, DNS/connect event timing, and distinct offline/DNS/auth/model/HTTP/timeout categories. Fallback remains restricted to configured, keyed providers. No DNS timing is fabricated when no event is available.
+- Voice request IDs now pass from STT through bridge and provider call. The bridge releases duplicate-content guards in `finally`, cancels active provider calls on voice interruption/lifecycle end, and ignores stale JS callbacks. Existing single-session protection remains. TTS adds focus acquisition/release, utterance identity checks, a missing-callback watchdog, and a separate speech-only normalizer that omits emoji, raw URLs, and code blocks while retaining the visible reply.
+- Accessibility `typeText` now compares against a pre-edit screen signature. Added an editor IME submit action with accessible Search-button fallback, bounded result verification, and playback verification only when a YouTube accessibility control exposes playback state. This remains unverified on a physical device.
+- Diagnostics now separates compact incident cards from a scrollable detail panel, groups records by request correlation ID without deleting source records, and adds component/category/date filters plus message/trace/report clipboard actions. Performance remains in a separate view and uses the documented latency bands.
+- Header branding is `SYNA`; package and signing configuration are unchanged. Version advanced from code 4 / `3.1.2` to code 5 / `3.1.3`.
+- Full acceptance is not complete. The build using AAPT2 override reached Kotlin compilation and reported deprecated `HttpUrl.get` errors; switched to OkHttp's `toHttpUrl()` extension and rerunning compilation/build now. APK, test, signing continuity, and physical-device results are pending.
+
+### Final verification update (2026-12-06)
+
+- `node --check app/src/main/assets/ui/app.js`: PASS.
+- `node --check app/src/main/assets/ui/modules/diagnostics.js`: PASS.
+- Android manifest and accessibility XML parsed with Python `xml.etree.ElementTree`: PASS.
+- `git diff --check`: PASS.
+- `./gradlew testDebugUnitTest --no-daemon -Pandroid.aapt2FromMavenOverride=$PREFIX/bin/aapt2`: PASS; 25 tests, 8 suites, 0 failures/errors/skips.
+- `./gradlew :app:assembleDebug --no-daemon -Pandroid.aapt2FromMavenOverride=$PREFIX/bin/aapt2`: PASS after final source changes. APK: `app/build/outputs/apk/debug/app-debug.apk`.
+- `aapt2 dump badging` confirms package `com.syna.assistant`, version `3.1.3`, code `5`, min SDK 26, target SDK 35. `apksigner verify --print-certs` passes; this is Android's debug signing certificate, not the release key.
+- `./gradlew :app:assembleRelease --no-daemon -Pandroid.aapt2FromMavenOverride=$PREFIX/bin/aapt2`: BLOCKED at `:app:packageReleaseResources`; no `SYNA_RELEASE_STORE_FILE`/release keystore is configured. No signing credentials were changed. Release certificate continuity cannot be verified.
+- Physical-device scenarios, UI overlap inspection, YouTube search/playback, provider/network recovery, update-on-existing-install, and stored-data continuity remain **NOT TESTED — REAL DEVICE REQUIRED**.

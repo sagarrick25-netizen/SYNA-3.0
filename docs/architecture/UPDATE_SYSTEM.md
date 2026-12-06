@@ -1,11 +1,11 @@
 # App Version and Update History
 
-Updated 2026-12-05.
+Updated 2026-12-06.
 
 ## Identity and release version
 
 - Package: `com.syna.assistant`.
-- New project build version: `3.1.2`, version code `4` (incremented from audited `3.1.1`, code `3`).
+- At the start of this release task: `3.1.2`, version code `4`. Target source version: `3.1.3`, version code `5`.
 - Signing configuration remains the existing release config; no credentials or key material were changed.
 - In-place upgrade compatibility requires the same package and signing certificate plus higher version code. Local environment does not have permission to claim a release-signed APK was built/verified; CI signing identity must be checked when the actual APK is produced.
 

@@ -7,6 +7,14 @@ const $ = (id) => document.getElementById(id);
 
 let currentSettings = {};
 let isListening = false;
+let activeVoiceRequestId = "";
+let latestRequestId = "";
+const cancelledVoiceRequestIds = new Set();
+function markVoiceRequestCancelled(id) {
+  if (!id) return;
+  cancelledVoiceRequestIds.add(id);
+  if (cancelledVoiceRequestIds.size > 100) cancelledVoiceRequestIds.delete(cancelledVoiceRequestIds.values().next().value);
+}
 let wakeWordActive = false;
 let chatCtrl = null;
 let settingsCtrl = null;
@@ -99,7 +107,7 @@ function sendCurrentInput() {
   input.value = "";
   chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
-  SynaBridge.sendMessage(text);
+  latestRequestId = SynaBridge.sendMessage(text) || latestRequestId;
 }
 
 function openMemoryModal(filter = "") {
@@ -139,7 +147,12 @@ function bindEvents() {
   }
 
   $("mic-btn").onclick = () => {
-    if (isListening) SynaBridge.stopVoice();
+    if (activeVoiceRequestId && !isListening) {
+      markVoiceRequestCancelled(activeVoiceRequestId);
+      SynaBridge.cancelVoiceRequest(activeVoiceRequestId);
+      activeVoiceRequestId = "";
+    }
+    else if (isListening) SynaBridge.stopVoice();
     else SynaBridge.startVoice();
   };
 
@@ -185,12 +198,25 @@ function bindEvents() {
 }
 
 // Native -> JS Callbacks
-window.onBrainStatus = (status) => setStatus(status, "busy");
-window.onBrainReply = (reply) => {
+window.onBrainStatus = (payload) => {
+  if (payload && typeof payload === "object") {
+    if (cancelledVoiceRequestIds.has(payload.requestId)) return;
+    if (latestRequestId && payload.requestId !== latestRequestId) return;
+    setStatus(payload.status, "busy");
+  } else setStatus(payload, "busy");
+};
+window.onBrainReply = (payload) => {
+  const reply = payload && typeof payload === "object" ? payload.reply : payload;
+  const requestId = payload && typeof payload === "object" ? payload.requestId : "";
+  if (requestId && (cancelledVoiceRequestIds.has(requestId) || (latestRequestId && requestId !== latestRequestId))) return;
   setStatus("Ready", "idle");
   chatCtrl.appendMessage("assistant", reply, Date.now());
 };
-window.onBrainError = (err) => {
+window.onBrainError = (payload) => {
+  const err = payload && typeof payload === "object" ? payload.message : payload;
+  const requestId = payload && typeof payload === "object" ? payload.requestId : "";
+  if (requestId && (cancelledVoiceRequestIds.has(requestId) || (latestRequestId && requestId !== latestRequestId))) return;
+  if (requestId === activeVoiceRequestId) activeVoiceRequestId = "";
   setStatus("Ready", "idle");
   chatCtrl.appendMessage("error", err);
 };
@@ -211,6 +237,8 @@ window.onVoiceState = (state) => {
     // Recoverable voice error — surface it, then return to a safe idle state
     isListening = false;
     wakeWordActive = false;
+    markVoiceRequestCancelled(activeVoiceRequestId);
+    activeVoiceRequestId = "";
     micBtn.classList.remove("active");
     setStatus("Ready", "idle");
     chatCtrl.appendMessage("error", state.slice(6));
@@ -219,6 +247,7 @@ window.onVoiceState = (state) => {
 
   switch (state) {
     case "idle":
+      activeVoiceRequestId = "";
       isListening = false;
       wakeWordActive = false;
       micBtn.classList.remove("active");
@@ -272,21 +301,27 @@ window.onVoiceState = (state) => {
     default:
       isListening = false;
       wakeWordActive = false;
+      markVoiceRequestCancelled(activeVoiceRequestId);
+      activeVoiceRequestId = "";
       micBtn.classList.remove("active");
       setStatus("Ready", "idle");
       break;
   }
 };
-window.onVoiceTranscript = (text) => {
+window.onVoiceTranscript = (payload) => {
+  const text = payload && typeof payload === "object" ? payload.text : payload;
+  const requestId = payload && typeof payload === "object" ? payload.requestId : "";
   if (typeof text !== "string" || !text.trim()) return;
+  activeVoiceRequestId = requestId || "";
   chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
-  SynaBridge.sendMessage(text);
+  if (activeVoiceRequestId) latestRequestId = SynaBridge.sendVoiceMessage(text, activeVoiceRequestId) || latestRequestId;
+  else latestRequestId = SynaBridge.sendMessage(text) || latestRequestId;
 };
 window.onUpdateDetected = (update) => {
   if (!update || !update.version) return;
   const detected = update.detectedAt ? new Date(update.detectedAt).toLocaleString() : "time unavailable";
-  chatCtrl.appendMessage("assistant", `SYNA has been updated successfully.\n\nVersion: ${update.version}\nPrevious version: ${update.previousVersion || "not recorded"}\nUpdate detected: ${detected}\n\nPhase 1`);
+  chatCtrl.appendMessage("assistant", `SYNA has been updated successfully.\n\nVersion: ${update.version}\nPrevious version: ${update.previousVersion || "Not recorded"}\nUpdate detected: ${detected}\n\nPhase 1`);
 };
 window.onMemorySync = (res) => {
   if (res.ok) chatCtrl.appendMessage("assistant", `Memory Sync: ${res.message}`);

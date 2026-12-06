@@ -25,6 +25,7 @@ data class ErrorRecord(
     val metadata: String = "{}",
     val taskId: String = "",
     val sessionId: String = "",
+    val correlationId: String = "",
     val outcome: String = "",
     val recoveryAction: String = "",
     val recoverySucceeded: Boolean? = null
@@ -49,6 +50,7 @@ data class ErrorRecord(
         put("metadata", metadata)
         put("taskId", taskId)
         put("sessionId", sessionId)
+        put("correlationId", correlationId)
         put("outcome", outcome)
         put("recoveryAction", recoveryAction)
         put("recoverySucceeded", recoverySucceeded ?: JSONObject.NULL)
@@ -78,6 +80,7 @@ data class ErrorRecord(
             metadata = obj.optString("metadata", "{}"),
             taskId = obj.optString("taskId", ""),
             sessionId = obj.optString("sessionId", ""),
+            correlationId = obj.optString("correlationId", ""),
             outcome = obj.optString("outcome", ""),
             recoveryAction = obj.optString("recoveryAction", ""),
             recoverySucceeded = if (obj.has("recoverySucceeded") && !obj.isNull("recoverySucceeded")) obj.optBoolean("recoverySucceeded") else null

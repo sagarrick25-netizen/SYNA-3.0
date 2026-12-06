@@ -38,6 +38,8 @@ class ToolRegistry(
         put(decl("tap_ui_text", "Tap an on-screen button or text element (requires Accessibility & approval).", mapOf("text" to ("string" to "Visible text or description to tap")), listOf("text")))
         put(decl("tap_coordinates", "Tap X,Y coordinates from the most recent inspect_screen result; include its snapshotId (requires Accessibility & task approval).", mapOf("x" to ("number" to "X pixel"), "y" to ("number" to "Y pixel"), "snapshot_id" to ("string" to "snapshotId returned by inspect_screen")), listOf("x", "y", "snapshot_id")))
         put(decl("type_text", "Type text into the currently focused input box (requires Accessibility & approval).", mapOf("text" to ("string" to "Text to type")), listOf("text")))
+        put(decl("submit_search", "Submit the focused search field with its accessibility IME action or an actual accessible Search button; verify that the target app shows results.", mapOf("query" to ("string" to "Search query currently typed")), listOf("query")))
+        put(decl("verify_media_playback", "On YouTube, inspect the current player and report playback only when accessible player controls show it.", emptyMap(), emptyList()))
         put(decl("swipe_screen", "Swipe the screen up, down, left, or right (requires Accessibility).", mapOf("direction" to ("string" to "up, down, left, or right")), listOf("direction")))
         put(decl("system_navigation", "Perform global Android navigation: back, home, recents, notifications, quick_settings.", mapOf("action" to ("string" to "Navigation action")), listOf("action")))
         put(decl("save_memory", "Save an important fact, preference, or note to Central Memory.", mapOf("category" to ("string" to "Category e.g. preference, contact, task"), "key" to ("string" to "Short unique key"), "value" to ("string" to "Fact details"), "importance" to ("integer" to "1 to 10")), listOf("category", "key", "value")))
@@ -143,6 +145,8 @@ class ToolRegistry(
                 "tap_ui_text" -> withAccessibility(name, taskId) { it.clickByText(args.optString("text")) }
                 "tap_coordinates" -> withAccessibility(name, taskId) { it.tapCoordinates(args.optDouble("x").toFloat(), args.optDouble("y").toFloat(), args.optString("snapshot_id")) }
                 "type_text" -> withAccessibility(name, taskId) { it.typeText(args.optString("text")) }
+                "submit_search" -> withAccessibility(name, taskId) { it.submitSearch(args.optString("query")) }
+                "verify_media_playback" -> withAccessibility(name, taskId) { it.verifyMediaPlayback() }
                 "swipe_screen" -> withAccessibility(name, taskId) { it.swipe(args.optString("direction", "up")) }
                 "system_navigation" -> withAccessibility(name, taskId) { it.performSystemAction(args.optString("action", "home")) }
                 "save_memory" -> {
@@ -172,7 +176,7 @@ class ToolRegistry(
                 else -> JSONObject().put("ok", false).put("error", "Unknown tool: $name")
             }
             val ok = result.optBoolean("ok", false)
-            if (ok) result.put("state", "executed")
+            if (ok && !result.has("state")) result.put("state", "executed")
             else if (!result.has("state")) result.put("state", "failed")
             result
         } catch (e: Exception) {

@@ -43,8 +43,9 @@ class DiagnosticsManager(context: Context) {
         }
     }
 
-    private fun computeFingerprint(type: String, message: String, source: String): String {
-        val input = "${type.lowercase(Locale.ROOT)}|${message.lowercase(Locale.ROOT)}|${source.lowercase(Locale.ROOT)}"
+    private fun computeFingerprint(type: String, message: String, source: String, correlationId: String): String {
+        val base = "${type.lowercase(Locale.ROOT)}|${message.lowercase(Locale.ROOT)}|${source.lowercase(Locale.ROOT)}"
+        val input = if (correlationId.isBlank()) base else "$base|${correlationId.lowercase(Locale.ROOT)}"
         return MessageDigest.getInstance("MD5").digest(input.toByteArray())
             .joinToString("") { "%02x".format(it) }
     }
@@ -74,6 +75,7 @@ class DiagnosticsManager(context: Context) {
         metadata: String = "{}",
         taskId: String = "",
         sessionId: String = "",
+        correlationId: String = "",
         outcome: String = "",
         recoveryAction: String = "",
         recoverySucceeded: Boolean? = null
@@ -84,7 +86,7 @@ class DiagnosticsManager(context: Context) {
         val safeTrace = PrivacyController.sanitizeForLogs(stackTrace)
         val safeMetadata = PrivacyController.sanitizeForLogs(metadata).take(2000)
         val resolvedSeverity = severity ?: if (category == "PERFORMANCE") latencySeverity(safeMsg) else "ERROR"
-        val fingerprint = computeFingerprint(type, safeMsg, source)
+        val fingerprint = computeFingerprint(type, safeMsg, source, correlationId)
         val now = System.currentTimeMillis()
 
         synchronized(lock) {
@@ -101,6 +103,7 @@ class DiagnosticsManager(context: Context) {
                     metadata = safeMetadata,
                     taskId = taskId,
                     sessionId = sessionId,
+                    correlationId = correlationId,
                     outcome = outcome,
                     recoveryAction = recoveryAction,
                     recoverySucceeded = recoverySucceeded
@@ -129,6 +132,7 @@ class DiagnosticsManager(context: Context) {
                     metadata = safeMetadata,
                     taskId = taskId,
                     sessionId = sessionId,
+                    correlationId = correlationId,
                     outcome = outcome,
                     recoveryAction = recoveryAction,
                     recoverySucceeded = recoverySucceeded
@@ -165,6 +169,7 @@ class DiagnosticsManager(context: Context) {
         metadata: String = "{}",
         taskId: String = "",
         sessionId: String = "",
+        correlationId: String = "",
         outcome: String = ""
     ) = recordError(
         type = eventType,
@@ -175,6 +180,7 @@ class DiagnosticsManager(context: Context) {
         metadata = metadata,
         taskId = taskId,
         sessionId = sessionId,
+        correlationId = correlationId,
         outcome = outcome
     )
 
@@ -182,7 +188,10 @@ class DiagnosticsManager(context: Context) {
         type: String,
         throwable: Throwable,
         source: String = "",
-        details: String = ""
+        details: String = "",
+        taskId: String = "",
+        sessionId: String = "",
+        correlationId: String = ""
     ) {
         val sw = StringWriter()
         throwable.printStackTrace(PrintWriter(sw))
@@ -194,7 +203,10 @@ class DiagnosticsManager(context: Context) {
             message = throwable.message ?: throwable.javaClass.simpleName,
             source = topFrame,
             details = details,
-            stackTrace = sw.toString().take(2500)
+            stackTrace = sw.toString().take(2500),
+            taskId = taskId,
+            sessionId = sessionId,
+            correlationId = correlationId
         )
     }
 

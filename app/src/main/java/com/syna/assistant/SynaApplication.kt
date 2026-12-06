@@ -33,8 +33,8 @@ class SynaApplication : Application() {
         voiceEngine = VoiceEngine(
             context = this,
             settings = settings,
-            onTranscript = { text ->
-                voiceUiCallback?.invoke("onVoiceTranscript", JSONObject.quote(text))
+            onTranscript = { text, requestId ->
+                voiceUiCallback?.invoke("onVoiceTranscript", JSONObject().put("text", text).put("requestId", requestId).toString())
             },
             onVoiceState = { state ->
                 voiceUiCallback?.invoke("onVoiceState", JSONObject.quote(state))

@@ -24,7 +24,7 @@ class UpdateHistoryManager(context: Context) {
         val osInstallIndicatesUpdate = info.lastUpdateTime > info.firstInstallTime
         if ((previousCode >= 0L && previousCode != newCode) || (previousCode < 0L && osInstallIndicatesUpdate)) {
             val detectedAt = System.currentTimeMillis()
-            val previous = previousName ?: "not recorded"
+            val previous = previousName ?: "Not recorded"
             update = DetectedUpdate(previous, newName, newCode, detectedAt)
             val history = readHistory()
             val verification = if (previousCode >= 0L) "VERSION_CODE_CHANGED" else "OS_INSTALL_TIMESTAMP_INDICATES_UPDATE"
@@ -53,7 +53,7 @@ class UpdateHistoryManager(context: Context) {
             put("version", info.versionName ?: "unknown")
             put("versionCode", versionCode(info))
             val previous = prefs.getString("previous_version_name", null)
-            put("previousVersion", if (previous == null) JSONObject.NULL as Any else previous)
+            put("previousVersion", previous ?: "Not recorded")
             put("lastDetectedUpdate", history.optJSONObject(history.length() - 1)?.optLong("detectedAt", 0L) ?: 0L)
             put("installationTime", firstInstall)
             put("history", history)
