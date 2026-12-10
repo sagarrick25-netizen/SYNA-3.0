@@ -5,6 +5,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TaskScopePolicyTest {
+    @Test fun localTorchActionRequiresTaskApprovalLikeOtherDeviceActions() {
+        assertTrue(ActionApprovalManager.TASK_ORDINARY.contains("toggle_flashlight"))
+    }
+
     @Test fun appLaunchMustMatchApprovedTarget() {
         assertTrue(TaskScopePolicy.allowsApp("YouTube", "Allow YouTube task", "youtube"))
         assertFalse(TaskScopePolicy.allowsApp("YouTube", "Allow YouTube task", "WhatsApp"))

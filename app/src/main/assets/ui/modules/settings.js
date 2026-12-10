@@ -5,29 +5,20 @@ import { escapeHtml } from "./chat.js";
 
 const SECTIONS = [
   { id: "general", title: "1. General" },
-  { id: "providers", title: "2. AI Providers" },
-  { id: "models", title: "3. Model Selection" },
-  { id: "apikeys", title: "4. API Key Management" },
-  { id: "voice", title: "5. Voice & Speech" },
-  { id: "language", title: "6. Language" },
-  { id: "sound", title: "7. Sound & Vibration" },
-  { id: "notifications", title: "8. Notifications" },
-  { id: "device", title: "9. Device Intelligence" },
-  { id: "routines", title: "10. Personal Routines" },
-  { id: "memory", title: "11. Memory Management" },
-  { id: "safety", title: "12. Data Safety" },
-  { id: "privacy", title: "13. Privacy Controls" },
-  { id: "diagnostics", title: "14. Diagnostics" },
-  { id: "about", title: "15. About SYNA" },
-  { id: "reset", title: "16. Reset Application" }
+  { id: "provider-config", title: "2. Provider Configuration" },
+  { id: "voice", title: "3. Voice & Speech" },
+  { id: "language", title: "4. Language" },
+  { id: "sound", title: "5. Sound & Vibration" },
+  { id: "notifications", title: "6. Notifications" },
+  { id: "device", title: "7. Device Intelligence" },
+  { id: "routines", title: "8. Personal Routines" },
+  { id: "memory", title: "9. Memory Management" },
+  { id: "safety", title: "10. Data Safety" },
+  { id: "privacy", title: "11. Privacy Controls" },
+  { id: "diagnostics", title: "12. Diagnostics" },
+  { id: "about", title: "13. About SYNA" },
+  { id: "reset", title: "14. Reset Application" }
 ];
-
-const PROVIDER_DEFAULT_MODELS = {
-  gemini: "gemini-2.0-flash",
-  openai: "gpt-4o-mini",
-  groq: "llama-3.3-70b-versatile",
-  openrouter: "google/gemini-2.0-flash-001"
-};
 
 export class SettingsController {
   constructor(bridge, onSettingsSaved, onResetApp) {
@@ -119,82 +110,28 @@ export class SettingsController {
         });
         break;
 
-      case "providers":
+      case "provider-config":
         this.detailEl.innerHTML = `
-          <label>Primary AI Provider</label>
-          <select id="s-provider">
-            <option value="gemini" ${s.llmProvider === "gemini" ? "selected" : ""}>Google Gemini</option>
-            <option value="openai" ${s.llmProvider === "openai" ? "selected" : ""}>OpenAI</option>
-            <option value="groq" ${s.llmProvider === "groq" ? "selected" : ""}>Groq</option>
-            <option value="openrouter" ${s.llmProvider === "openrouter" ? "selected" : ""}>OpenRouter</option>
-          </select>
-          <label class="checkbox-row">
-            <input id="s-fallback" type="checkbox" ${s.fallbackProvidersEnabled ? "checked" : ""} />
-            <span>Enable automatic provider fallback on quota/rate limit</span>
-          </label>
-          <button id="s-save-btn" class="primary-btn">Save Provider</button>
-        `;
-        this.detailEl.querySelector("#s-save-btn").onclick = () => this.savePatch({
-          llmProvider: this.detailEl.querySelector("#s-provider").value,
-          fallbackProvidersEnabled: this.detailEl.querySelector("#s-fallback").checked
-        });
-        break;
-
-      case "models":
-        this.detailEl.innerHTML = `
-          <label>Active Provider: <strong>${escapeHtml(s.llmProvider)}</strong></label>
-          <label>Model ID (Leave blank for safe default: ${escapeHtml(PROVIDER_DEFAULT_MODELS[s.llmProvider] || "gemini-2.0-flash")})</label>
-          <div class="model-input-row">
-            <input id="s-model" type="text" value="${escapeHtml(s.llmModel || "")}" placeholder="${escapeHtml(PROVIDER_DEFAULT_MODELS[s.llmProvider] || "")}" list="model-suggestions" />
-            <datalist id="model-suggestions"></datalist>
+          <div class="control-box">
+            <div>
+              <div class="control-title">Import provider credentials</div>
+              <div class="control-sub">Choose your local .env file. SYNA imports only configured provider key slots into encrypted device storage. Credential values are never shown in this screen or sent to the WebView.</div>
+            </div>
           </div>
-          <div class="control-sub" id="s-model-hint"></div>
-          <label>Max Output Tokens (256 - 8192)</label>
-          <input id="s-tokens" type="number" min="256" max="8192" value="${s.maxOutputTokens || 1024}" />
-          <button id="s-save-btn" class="primary-btn">Save Model Config</button>
+          <button id="s-import-provider-config" class="primary-btn">Choose .env file</button>
+          <button id="s-refresh-provider-catalog" class="mini-btn">Refresh available model catalog</button>
+          <div class="control-sub">Catalog refresh runs in the background for providers with a configured key. Discovery never enables models or changes their role configuration.</div>
+          <div class="control-sub">The application package does not contain .env credentials. Provider and model choices remain in models.json.</div>
         `;
-        // Load model suggestions
-        try {
-          const suggestions = JSON.parse(this.bridge.getModelSuggestions(s.llmProvider));
-          const datalist = this.detailEl.querySelector("#model-suggestions");
-          suggestions.forEach(m => {
-            const opt = document.createElement("option");
-            opt.value = m;
-            datalist.appendChild(opt);
-          });
-          this.detailEl.querySelector("#s-model-hint").textContent = suggestions.length 
-            ? `Suggested: ${suggestions.join(", ")}` 
-            : "Enter any valid model ID for this provider";
-        } catch (e) {
-          this.detailEl.querySelector("#s-model-hint").textContent = "Enter a valid model ID";
-        }
-        this.detailEl.querySelector("#s-save-btn").onclick = () => this.savePatch({
-          llmModel: this.detailEl.querySelector("#s-model").value.trim(),
-          maxOutputTokens: Number(this.detailEl.querySelector("#s-tokens").value) || 1024
-        });
-        break;
-
-      case "apikeys":
-        this.detailEl.innerHTML = `
-          <div class="control-sub" style="margin-bottom:10px">Keys are encrypted in Android Keystore and never exposed in plaintext.</div>
-          <label>LLM API Key (${s.hasLlmApiKey ? `Saved: ${escapeHtml(s.llmApiKeyMasked)}` : "Not set"})</label>
-          <input id="s-llm-key" type="password" placeholder="Enter new LLM API key to update" />
-          <label>Cloud Memory Token (${s.hasMemoryApiKey ? `Saved: ${escapeHtml(s.memoryApiKeyMasked)}` : "Not set"})</label>
-          <input id="s-mem-key" type="password" placeholder="Enter new Cloud Memory key/token" />
-          <div class="mem-actions">
-            <button id="s-save-btn" class="primary-btn">Update Keys</button>
-            <button id="s-clear-key" class="mini-btn danger">Clear LLM Key</button>
-          </div>
-        `;
-        this.detailEl.querySelector("#s-save-btn").onclick = () => {
-          const patch = {};
-          const k1 = this.detailEl.querySelector("#s-llm-key").value.trim();
-          const k2 = this.detailEl.querySelector("#s-mem-key").value.trim();
-          if (k1) patch.llmApiKey = k1;
-          if (k2) patch.memoryApiKey = k2;
-          this.savePatch(patch);
+        this.detailEl.querySelector("#s-import-provider-config").onclick = () => {
+          const result = JSON.parse(this.bridge.requestProviderConfigImport());
+          if (!result.ok) this.showToast(result.error || "Could not open the file picker");
+          else this.showToast("Select the .env file from device storage");
         };
-        this.detailEl.querySelector("#s-clear-key").onclick = () => this.savePatch({ clearLlmApiKey: true });
+        this.detailEl.querySelector("#s-refresh-provider-catalog").onclick = () => {
+          const result = JSON.parse(this.bridge.refreshProviderCatalog());
+          this.showToast(result.ok ? "Model catalog refresh started" : (result.error || "Catalog refresh could not start"));
+        };
         break;
 
       case "voice":
@@ -325,8 +262,18 @@ export class SettingsController {
         break;
       }
 
-      case "memory":
+      case "memory": {
+        const memoryStorage = JSON.parse(this.bridge.getMemoryStorageStatus());
+        const usedMb = (Number(memoryStorage.storageBytes || 0) / (1024 * 1024)).toFixed(2);
+        const budgetMb = Math.round(Number(memoryStorage.storageBudgetBytes || 104857600) / (1024 * 1024));
         this.detailEl.innerHTML = `
+          <div class="mem-item">
+            <strong>Local SQLite Memory</strong>
+            <div class="mem-val">${usedMb} MB used of ${budgetMb} MB. Includes the database and SQLite sidecar files. Existing records are preserved when the limit is reached.</div>
+            <label>Storage budget (10–512 MB)</label>
+            <input id="s-memory-budget" type="number" min="10" max="512" value="${budgetMb}" />
+            <button id="s-memory-budget-save" class="mini-btn">Save Storage Budget</button>
+          </div>
           <label>Cloud Memory Provider</label>
           <select id="s-mem-prov">
             <option value="local" ${s.memoryProvider === "local" ? "selected" : ""}>Local SQLite Only</option>
@@ -341,14 +288,20 @@ export class SettingsController {
           memoryProvider: this.detailEl.querySelector("#s-mem-prov").value,
           memoryEndpoint: this.detailEl.querySelector("#s-mem-ep").value.trim()
         });
+        this.detailEl.querySelector("#s-memory-budget-save").onclick = () => {
+          const requestedMb = Number(this.detailEl.querySelector("#s-memory-budget").value);
+          const result = JSON.parse(this.bridge.setMemoryStorageBudgetMb(requestedMb));
+          this.showToast(`Memory budget: ${(Number(result.storageBudgetBytes) / (1024 * 1024)).toFixed(0)} MB`);
+        };
         break;
+      }
 
       case "safety":
         this.detailEl.innerHTML = `
           <div class="mem-item">
             <strong>Data Safety Guarantees</strong>
             <div class="mem-val">
-              • API keys are encrypted via Android Keystore (AES-256-GCM).<br/>
+              • Legacy keys saved inside the app use Android Keystore (AES-256-GCM). Importing a project .env file stores configured provider keys in encrypted app-private storage; the APK contains only models.json.<br/>
               • Cleartext HTTP is disabled by default.<br/>
               • Notification content stays on-device unless explicitly enabled.<br/>
               • Sensitive actions (Calls, SMS, UI taps) require confirmation.

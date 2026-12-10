@@ -86,6 +86,7 @@ export function renderSafeMarkdown(rawText) {
 export class ChatController {
   constructor(listEl) {
     this.listEl = listEl;
+    this.streams = new Map();
   }
 
   clear() {
@@ -149,6 +150,57 @@ export class ChatController {
 
     this.listEl.appendChild(wrap);
     this.scrollToBottom();
+  }
+
+  appendStreamDelta(requestId, text) {
+    if (!requestId || !text) return;
+    let stream = this.streams.get(requestId);
+    if (!stream) {
+      const wrap = document.createElement("div");
+      wrap.className = "msg-wrap assistant";
+      const bubble = document.createElement("div");
+      bubble.className = "msg assistant";
+      wrap.appendChild(bubble);
+      this.listEl.appendChild(wrap);
+      stream = { wrap, bubble, raw: "" };
+      this.streams.set(requestId, stream);
+    }
+    stream.raw += String(text);
+    stream.bubble.innerHTML = renderSafeMarkdown(stream.raw);
+    this.scrollToBottom();
+  }
+
+  resetStream(requestId) {
+    const stream = this.streams.get(requestId);
+    if (!stream) return;
+    stream.wrap.remove();
+    this.streams.delete(requestId);
+  }
+
+  finishStream(requestId, finalText = null) {
+    const stream = this.streams.get(requestId);
+    if (!stream) return false;
+    if (finalText != null) {
+      stream.raw = String(finalText);
+      stream.bubble.innerHTML = renderSafeMarkdown(stream.raw);
+    }
+    const ts = this.formatTimestamp(Date.now());
+    if (ts) {
+      const timeEl = document.createElement("span");
+      timeEl.className = "msg-time";
+      timeEl.textContent = ts;
+      stream.bubble.appendChild(timeEl);
+    }
+    const actions = document.createElement("div");
+    actions.className = "msg-actions";
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "copy-btn";
+    copyBtn.textContent = "Copy";
+    copyBtn.onclick = () => navigator.clipboard?.writeText(stream.raw).catch(() => {});
+    actions.appendChild(copyBtn);
+    stream.wrap.appendChild(actions);
+    this.streams.delete(requestId);
+    return true;
   }
 
   appendProactiveCard(rec, onAsk) {

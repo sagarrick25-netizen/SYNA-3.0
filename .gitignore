@@ -9,3 +9,6 @@ local.properties
 *.jks
 .kotlin/
 *.p12
+# Real API keys - never commit. Keep .env.example tracked.
+.env
+.env.local

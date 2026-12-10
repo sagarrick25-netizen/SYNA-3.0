@@ -26,6 +26,9 @@ private enum class TaskComplexity(val maxRounds: Int, val requestBudgetMs: Long)
     COMPLEX(8, 90_000L)
 }
 
+private class TierEscalationRequired(val nextTier: TaskTier, val plannedActions: Int) :
+    IllegalStateException("Task plan requires the ${nextTier.id} tier")
+
 /**
  * Multi-step agentic cognitive engine using AIProviderRouter, TokenManager,
  * duplicate-action guards, and structured tool verification.
@@ -42,36 +45,67 @@ class CognitiveBrain(
     fun processUserMessage(
         userText: String,
         onStatus: (String) -> Unit,
-        requestId: String = UUID.randomUUID().toString()
+        requestId: String = UUID.randomUUID().toString(),
+        onTextDelta: (String) -> Unit = {},
+        onStreamReset: () -> Unit = {},
+        onRequestPolicy: (continueWhileBackgrounded: Boolean) -> Unit = {}
     ): Result<String> {
         val stableRequestId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
             .ifBlank { UUID.randomUUID().toString() }
-        val targets = router.resolveTargets()
-        if (targets.isEmpty()) {
-            return Result.failure(IllegalStateException("LLM API Key missing. Please add it in Settings."))
+
+        // Exact, locally supported commands go through the existing ToolRegistry
+        // before task classification or provider selection.
+        LocalIntentMatcher.match(userText)?.let { intent ->
+            return executeLocalIntent(intent, userText, stableRequestId, onStatus, onRequestPolicy)
         }
+
+        // Classify first: task type drives both the reasoning bound and the
+        // models the router is allowed to consider.
+        val classificationStartedNanos = System.nanoTime()
+        val complexity = classifyComplexity(userText)
+        var taskSpec = TaskClassifier.classify(userText)
+        diagnostics?.recordEvent("EVENT", "INFO", "TaskClassifier", "TaskClassified",
+            "Request routed by local task classification",
+            metadata = JSONObject().put("role", taskSpec.primaryRole.name)
+                .put("additionalRoles", taskSpec.additionalRoles.map { it.name })
+                .put("taskTier", taskSpec.taskTier.id)
+                .put("tierReason", taskSpec.tierReason)
+                .put("requiredCapabilities", taskSpec.requiredCapabilities.sorted())
+                .put("estimatedContextTokens", taskSpec.estimatedContextTokens)
+                .put("confidence", taskSpec.confidence)
+                .put("classificationMs", (System.nanoTime() - classificationStartedNanos) / 1_000_000L).toString(),
+            sessionId = stableRequestId, correlationId = stableRequestId, outcome = "classified")
+        if ("vision" in taskSpec.requiredCapabilities && !taskSpec.hasImagePayload) {
+            val error = IllegalArgumentException("This request needs an image or screenshot, but no image was attached. SYNA can inspect the active app screen through its authorized accessibility tools when you ask it to read the current screen.")
+            diagnostics?.recordEvent("EVENT", "WARNING", "TaskClassifier", "VisionInputMissing",
+                "Vision route was not selected because this request has no image payload",
+                metadata = JSONObject().put("role", taskSpec.primaryRole.name).toString(),
+                sessionId = stableRequestId, correlationId = stableRequestId, outcome = "input_required")
+            return Result.failure(error)
+        }
+        val targetHint = inferTargetApp(userText)
+        val automationIntent = "tool_calling" in taskSpec.requiredCapabilities &&
+            !userText.trim().lowercase().startsWith("how to ")
+        var backgroundAutomationAllowed = false
 
         // One bounded task authorization per request. Ordinary automation actions
         // inside this request share it; it is revoked when the request ends.
         val taskId = "task_$stableRequestId"
-        val targetHint = inferTargetApp(userText)
         val taskSummary = tools.buildTaskSummary(userText, targetHint)
-
-        // Adapt the reasoning bound to the request instead of a fixed limit.
-        val complexity = classifyComplexity(userText)
-        val maxRounds = complexity.maxRounds
 
         // For automation requests, obtain the single task approval up front,
         // BEFORE any external application is launched. Asking later would bring
         // SYNA to the foreground and invalidate screen coordinates.
-        if (complexity == TaskComplexity.COMPLEX) {
+        if (automationIntent) {
             onStatus("Checking task permission...")
             val preAuthorized = tools.requestTaskAuthorization(taskId, taskSummary, targetHint)
+            backgroundAutomationAllowed = automationIntent && preAuthorized
             if (!preAuthorized) {
                 // User declined the task. Continue, but automation actions will be denied.
                 onStatus("Task not authorized. Automation actions will be blocked.")
             }
         }
+        onRequestPolicy(backgroundAutomationAllowed)
 
         // Approval time is user wait time, not provider latency budget.
         val metrics = RequestMetrics(complexity.requestBudgetMs)
@@ -81,17 +115,54 @@ class CognitiveBrain(
         val rawHistory = memory.getRecentMessages(18)
 
         var lastError: Throwable? = null
+        var streamedOutputDelivered = false
+        var toolExecutionStarted = false
+        var escalationCount = 0
 
         try {
+        routeTierLoop@ while (true) {
+        val maxRounds = if (taskSpec.primaryRole == com.syna.assistant.config.ModelRole.TASK) {
+            taskSpec.taskTier.maxRounds
+        } else complexity.maxRounds
+        val normalTargets = router.resolveTargets(taskSpec).filter(router::isTargetEligible)
+        val emergencyTargets = if (taskSpec.primaryRole in setOf(
+                com.syna.assistant.config.ModelRole.HEAVY,
+                com.syna.assistant.config.ModelRole.TASK,
+                com.syna.assistant.config.ModelRole.LONG
+            )) router.resolveEmergencyTargets(taskSpec) else emptyList()
+        val targets = normalTargets + emergencyTargets
+        if (targets.isEmpty()) {
+            lastError = IllegalStateException("No eligible configured model/credential remains for the ${taskSpec.taskTier.id} task tier. Check that models.json has enabled candidates with the required verified capabilities and matching provider credentials.")
+            diagnostics?.recordThrowable("ProviderRouteUnavailable", lastError!!, "CognitiveBrain.resolveTargets", sessionId = stableRequestId)
+            break@routeTierLoop
+        }
+        var nextTaskTier: TaskTier? = null
+        var escalationSignal: TierEscalationRequired? = null
         for (target in targets) {
+            if (target.emergencyCredential && !mayUseEmergencyCredential(taskSpec, lastError)) break
+            if (System.nanoTime() >= metrics.deadlineNanos) {
+                lastError = AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.CALL_TIMEOUT,
+                    "SYNA's request time budget expired before another configured route could be attempted.",
+                    target.provider,
+                    requestId = stableRequestId
+                )
+                break
+            }
+            if (!router.isTargetEligible(target)) continue
             diagnostics?.recordEvent("EVENT", "INFO", "AIProviderRouter", "ProviderSelected",
-                "Provider selected for request", metadata = JSONObject().put("provider", target.provider).put("model", target.model).toString(),
+                "Provider selected for request", metadata = JSONObject().put("provider", target.provider).put("model", target.model)
+                .put("credentialClass", if (target.emergencyCredential) "emergency" else "primary")
+                    .put("role", taskSpec.primaryRole.name).put("taskTier", taskSpec.taskTier.id)
+                    .put("requiredCapabilities", taskSpec.requiredCapabilities.sorted()).toString(),
                 taskId = taskId, correlationId = stableRequestId, outcome = "selected")
             metrics.lastProvider = target.provider
             metrics.lastModel = target.model
             val validated = router.validateModelForProvider(target.provider, target.model)
             if (validated.isFailure) {
                 lastError = validated.exceptionOrNull()
+                val invalid = lastError as? AIProviderRouter.ProviderException
+                router.onTargetResult(target, invalid?.kind ?: AIProviderRouter.ErrorKind.INVALID_MODEL)
                 if (target != targets.lastOrNull()) {
                     metrics.beginFallback()
                     diagnostics?.recordEvent("EVENT", "WARNING", "AIProviderRouter", "ProviderFallback",
@@ -107,7 +178,7 @@ class CognitiveBrain(
             val trimmedHistory = tokenManager.trimHistory(rawHistory, systemPrompt, target.provider, outputBudget)
 
             val res = when (target.provider) {
-                "openai", "groq", "openrouter" -> runOpenAiLoop(
+                "gemini" -> runGeminiLoop(
                     target = target,
                     systemPrompt = systemPrompt,
                     history = trimmedHistory,
@@ -117,9 +188,15 @@ class CognitiveBrain(
                     taskSummary = taskSummary,
                     maxRounds = maxRounds,
                     metrics = metrics,
-                    requestId = stableRequestId
+                    requestId = stableRequestId,
+                    onTextDelta = { delta -> streamedOutputDelivered = true; onTextDelta(delta) },
+                    onStreamReset = onStreamReset,
+                    onToolExecution = { toolExecutionStarted = true },
+                    taskTier = taskSpec.taskTier,
+                    mayEscalateTier = { taskSpec.primaryRole == com.syna.assistant.config.ModelRole.TASK && !toolExecutionStarted },
+                    sourceUserText = userText
                 )
-                else -> runGeminiLoop(
+                else -> runOpenAiLoop(
                     target = target,
                     systemPrompt = systemPrompt,
                     history = trimmedHistory,
@@ -129,36 +206,42 @@ class CognitiveBrain(
                     taskSummary = taskSummary,
                     maxRounds = maxRounds,
                     metrics = metrics,
-                    requestId = stableRequestId
+                    requestId = stableRequestId,
+                    onTextDelta = { delta -> streamedOutputDelivered = true; onTextDelta(delta) },
+                    onStreamReset = onStreamReset,
+                    onToolExecution = { toolExecutionStarted = true },
+                    taskTier = taskSpec.taskTier,
+                    mayEscalateTier = { taskSpec.primaryRole == com.syna.assistant.config.ModelRole.TASK && !toolExecutionStarted },
+                    sourceUserText = userText
                 )
             }
 
             if (res.isSuccess) {
                 val reply = res.getOrThrow()
+                router.onTargetResult(target, null)
                 memory.appendMessage("assistant", reply)
-                recordMetrics(metrics, complexity, "success", taskId = taskId, requestId = stableRequestId)
+                recordMetrics(metrics, complexity, "success", taskId = taskId, requestId = stableRequestId,
+                    taskTier = taskSpec.taskTier)
                 return Result.success(reply)
+            }
+
+            val escalation = res.exceptionOrNull() as? TierEscalationRequired
+            if (escalation != null && !toolExecutionStarted && escalationCount < 2) {
+                // The model returned a concrete multi-action tool plan. No action
+                // has run, so changing tier cannot duplicate side effects.
+                router.onTargetResult(target, null)
+                nextTaskTier = escalation.nextTier
+                escalationSignal = escalation
+                break
             }
 
             lastError = res.exceptionOrNull()
             val pEx = lastError as? AIProviderRouter.ProviderException
-            val canFallback = pEx != null && pEx.kind in setOf(
-                AIProviderRouter.ErrorKind.INVALID_API_KEY,
-                AIProviderRouter.ErrorKind.HTTP_401_UNAUTHORIZED,
-                AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN,
-                AIProviderRouter.ErrorKind.INVALID_MODEL,
-                AIProviderRouter.ErrorKind.HTTP_400_BAD_REQUEST,
-                AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED,
-                AIProviderRouter.ErrorKind.RATE_LIMITED,
-                AIProviderRouter.ErrorKind.PROVIDER_UNAVAILABLE,
-                AIProviderRouter.ErrorKind.INSUFFICIENT_CREDITS,
-                AIProviderRouter.ErrorKind.DNS_FAILURE,
-                AIProviderRouter.ErrorKind.CONNECTION_FAILURE,
-                AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT,
-                AIProviderRouter.ErrorKind.READ_TIMEOUT,
-                AIProviderRouter.ErrorKind.CALL_TIMEOUT,
-                AIProviderRouter.ErrorKind.NETWORK_ERROR
-            )
+            // Report the outcome so the router rotates credentials/models next time.
+            router.onTargetResult(target, pEx?.kind, pEx?.retryAfterSeconds ?: 0L)
+            // Fallback policy is owned by the router (single source of truth).
+            // Once any answer bytes are visible, do not append a different model's answer.
+            val canFallback = !streamedOutputDelivered && !toolExecutionStarted && pEx != null && AIProviderRouter.isFallbackEligible(pEx.kind)
             if (!canFallback || target == targets.lastOrNull()) break
             metrics.beginFallback()
             diagnostics?.recordEvent("EVENT", "WARNING", "AIProviderRouter", "ProviderFallback",
@@ -167,16 +250,97 @@ class CognitiveBrain(
                 taskId = taskId, correlationId = stableRequestId, outcome = "fallback")
             onStatus("${target.provider} failed. Trying a configured alternate provider...")
         }
+        val escalationTier = nextTaskTier ?: break@routeTierLoop
+        val escalation = escalationSignal ?: break@routeTierLoop
+        val previousTier = taskSpec.taskTier
+        if (streamedOutputDelivered) {
+            // The WebView receives an explicit replacement event before a new
+            // tier/model is asked; partial output is never concatenated.
+            onStreamReset()
+            streamedOutputDelivered = false
+        }
+        taskSpec = taskSpec.copy(taskTier = escalationTier, tierReason = "unexecuted tool plan exceeded ${previousTier.id} tier")
+        escalationCount += 1
+        lastError = null
+        diagnostics?.recordEvent("EVENT", "INFO", "TaskClassifier", "TaskTierEscalated",
+            "A model-proposed, not-yet-executed plan requires a higher task tier", metadata = JSONObject()
+                .put("fromTier", previousTier.id).put("toTier", escalationTier.id)
+                .put("plannedActions", escalation.plannedActions).put("escalationCount", escalationCount).toString(),
+            taskId = taskId, sessionId = stableRequestId, correlationId = stableRequestId, outcome = "escalated")
+        onStatus("The action plan is more involved than expected. Re-selecting a model for the ${escalationTier.id} tier...")
+        }
         } finally {
             // Always revoke the task authorization when the request finishes.
             tools.releaseTask(taskId)
         }
 
-        val finalErr = lastError ?: IllegalStateException("AI request failed")
+        val finalErr = lastError ?: IllegalStateException(
+            "No remaining configured provider/model/credential route is currently eligible. Check models.json, .env, and recent provider cooldowns."
+        )
         diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage", taskId = taskId,
             sessionId = stableRequestId, correlationId = stableRequestId)
-        recordMetrics(metrics, complexity, "failure", finalErr.message, taskId, stableRequestId)
+        recordMetrics(metrics, complexity, "failure", finalErr.message, taskId, stableRequestId,
+            taskTier = taskSpec.taskTier)
         return Result.failure(finalErr)
+    }
+
+    private fun executeLocalIntent(
+        intent: LocalIntent,
+        userText: String,
+        requestId: String,
+        onStatus: (String) -> Unit,
+        onRequestPolicy: (Boolean) -> Unit
+    ): Result<String> {
+        val taskId = "task_$requestId"
+        val (toolName, arguments, appScope) = when (intent) {
+            is LocalIntent.ToggleTorch -> Triple("toggle_flashlight", JSONObject().put("enable", intent.enable), "")
+            is LocalIntent.OpenApp -> Triple("open_app", JSONObject().put("app_name", intent.appName), intent.appName)
+        }
+        val taskSummary = tools.buildTaskSummary(userText, appScope)
+        memory.appendMessage("user", userText)
+        onStatus("Running the supported phone action...")
+        if (tools.isTaskOrdinaryAction(toolName)) {
+            onStatus("Checking task permission...")
+            if (!tools.requestTaskAuthorization(taskId, taskSummary, appScope)) {
+                onRequestPolicy(false)
+                tools.releaseTask(taskId)
+                val denied = SecurityException("The local phone action was not run because task permission was not granted.")
+                diagnostics?.recordThrowable("LocalIntentDenied", denied, "CognitiveBrain.executeLocalIntent", taskId = taskId, sessionId = requestId)
+                return Result.failure(denied)
+            }
+        }
+        onRequestPolicy(true)
+        return try {
+            val result = tools.execute(toolName, arguments, taskId, taskSummary, userText)
+            if (!result.optBoolean("ok", false)) {
+                val message = result.optString("error", "The phone action failed or could not be verified.")
+                diagnostics?.recordEvent("EVENT", "WARNING", "LocalIntent", "LocalActionFailed", "Supported local action did not succeed", metadata = JSONObject()
+                    .put("tool", toolName).put("state", result.optString("state", "failed")).toString(), taskId = taskId,
+                    sessionId = requestId, correlationId = requestId, outcome = "failure")
+                Result.failure(IllegalStateException(message))
+            } else {
+                val reply = when (intent) {
+                    is LocalIntent.ToggleTorch -> "Android accepted the request to turn the flashlight ${if (intent.enable) "on" else "off"}."
+                    is LocalIntent.OpenApp -> {
+                        val active = result.optBoolean("verified", false)
+                        if (active) "Opened ${result.optString("opened", intent.appName)} and verified that it is active."
+                        else "The request to open ${intent.appName} was accepted, but the active app could not be verified."
+                    }
+                }
+                memory.appendMessage("assistant", reply)
+                diagnostics?.recordEvent("EVENT", "INFO", "LocalIntent", "LocalActionCompleted", "A supported local action completed through ToolRegistry", metadata = JSONObject()
+                    .put("tool", toolName).put("verified", result.optBoolean("verified", false))
+                    .put("state", result.optString("state", "accepted")).toString(), taskId = taskId,
+                    sessionId = requestId, correlationId = requestId, outcome = "success")
+                onStatus("Action complete.")
+                Result.success(reply)
+            }
+        } catch (error: Exception) {
+            diagnostics?.recordThrowable("LocalIntent", error, "CognitiveBrain.executeLocalIntent", taskId = taskId, sessionId = requestId, correlationId = requestId)
+            Result.failure(error)
+        } finally {
+            tools.releaseTask(taskId)
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -226,6 +390,30 @@ class CognitiveBrain(
         }
     }
 
+    private fun mayUseEmergencyCredential(task: TaskSpec, failure: Throwable?): Boolean {
+        if (task.primaryRole !in setOf(
+                com.syna.assistant.config.ModelRole.HEAVY,
+                com.syna.assistant.config.ModelRole.TASK,
+                com.syna.assistant.config.ModelRole.LONG
+            )) return false
+        val kind = (failure as? AIProviderRouter.ProviderException)?.kind ?: return false
+        return kind in setOf(
+            AIProviderRouter.ErrorKind.INVALID_API_KEY,
+            AIProviderRouter.ErrorKind.HTTP_401_UNAUTHORIZED,
+            AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN,
+            AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED,
+            AIProviderRouter.ErrorKind.RATE_LIMITED,
+            AIProviderRouter.ErrorKind.PROVIDER_UNAVAILABLE,
+            AIProviderRouter.ErrorKind.SERVER_ERROR,
+            AIProviderRouter.ErrorKind.DNS_FAILURE,
+            AIProviderRouter.ErrorKind.CONNECTION_FAILURE,
+            AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT,
+            AIProviderRouter.ErrorKind.READ_TIMEOUT,
+            AIProviderRouter.ErrorKind.CALL_TIMEOUT,
+            AIProviderRouter.ErrorKind.NETWORK_ERROR
+        )
+    }
+
     private fun inferTargetApp(userText: String): String {
         val text = userText.lowercase()
         return listOf("YouTube", "WhatsApp", "Instagram", "Chrome", "Settings", "Maps")
@@ -240,7 +428,8 @@ class CognitiveBrain(
         outcome: String,
         failureReason: String? = null,
         taskId: String = "",
-        requestId: String = ""
+        requestId: String = "",
+        taskTier: TaskTier = TaskTier.NORMAL
     ) {
         val providerMs = metrics.providerNanos.get() / 1_000_000
         val toolMs = metrics.toolNanos.get() / 1_000_000
@@ -255,7 +444,8 @@ class CognitiveBrain(
         }
         val fallbackStarted = metrics.fallbackStartedNanos.get()
         val fallbackMs = if (fallbackStarted > 0L) (System.nanoTime() - fallbackStarted) / 1_000_000L else 0L
-        val metadata = JSONObject().put("complexity", complexity.name).put("rounds", metrics.rounds.get())
+        val metadata = JSONObject().put("complexity", complexity.name).put("taskTier", taskTier.id)
+            .put("rounds", metrics.rounds.get())
             .put("toolCount", metrics.toolCalls.get()).put("providerMs", providerMs).put("toolMs", toolMs)
             .put("providerAttemptMs", metrics.providerAttemptNanos.get() / 1_000_000L)
             .put("dnsMs", if (metrics.dnsSamples.get() > 0) metrics.dnsNanos.get() / 1_000_000L else JSONObject.NULL)
@@ -311,9 +501,17 @@ class CognitiveBrain(
         taskSummary: String = "",
         maxRounds: Int = 6,
         metrics: RequestMetrics? = null,
-        requestId: String = UUID.randomUUID().toString()
+        requestId: String = UUID.randomUUID().toString(),
+        onTextDelta: (String) -> Unit = {},
+        onStreamReset: () -> Unit = {},
+        onToolExecution: () -> Unit = {},
+        taskTier: TaskTier = TaskTier.NORMAL,
+        mayEscalateTier: () -> Boolean = { false },
+        sourceUserText: String = ""
     ): Result<String> {
         val url = router.endpointFor(target.provider, target.model, target.apiKey)
+        val modelHasTools = settings.rootConfig.catalog.enabledModels(target.provider)
+            .firstOrNull { it.id == target.model }?.capabilities?.tools == true
         val contents = JSONArray()
         for ((role, text) in history) {
             contents.put(JSONObject().apply {
@@ -322,9 +520,9 @@ class CognitiveBrain(
             })
         }
 
-        val toolDecls = JSONArray().put(
+        val toolDecls = if (modelHasTools) JSONArray().put(
             JSONObject().put("functionDeclarations", tools.getGeminiFunctionDeclarations())
-        )
+        ) else JSONArray()
         val executedSignatures = HashSet<String>()
 
         repeat(maxRounds) { round ->
@@ -333,12 +531,12 @@ class CognitiveBrain(
             val payload = JSONObject().apply {
                 put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
                 put("contents", contents)
-                put("tools", toolDecls)
+                if (modelHasTools) put("tools", toolDecls)
                 put("generationConfig", JSONObject().put("maxOutputTokens", maxOutputTokens))
             }
 
             val t0 = System.nanoTime()
-            val responseResult = router.postJsonWithRetry(target.provider, url, payload, emptyMap(),
+            val responseResult = router.postJsonWithRetry(target.provider, url, payload, router.headersFor(target.provider, target.apiKey),
                 onAttemptFailure = { kind, retry ->
                     if (kind in setOf(AIProviderRouter.ErrorKind.TIMEOUT, AIProviderRouter.ErrorKind.CALL_TIMEOUT,
                             AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT, AIProviderRouter.ErrorKind.READ_TIMEOUT)) metrics?.timeoutCount?.incrementAndGet()
@@ -349,7 +547,7 @@ class CognitiveBrain(
                     metrics?.providerAttemptNanos?.addAndGet(duration * 1_000_000L)
                     dns?.let { metrics?.dnsNanos?.addAndGet(it * 1_000_000L); metrics?.dnsSamples?.incrementAndGet() }
                     connect?.let { metrics?.connectNanos?.addAndGet(it * 1_000_000L); metrics?.connectSamples?.incrementAndGet() }
-                })
+                }, onTextDelta = onTextDelta, onStreamReset = onStreamReset, credentialId = target.credentialId)
             metrics?.recordProviderLatency(System.nanoTime() - t0)
             val responseJson = responseResult.getOrElse { return Result.failure(it) }
 
@@ -376,6 +574,10 @@ class CognitiveBrain(
                 }
             }
 
+            taskTier.nextForPlannedActions(functionCalls.size)?.let { nextTier ->
+                if (mayEscalateTier()) return Result.failure(TierEscalationRequired(nextTier, functionCalls.size))
+            }
+
             if (functionCalls.isEmpty()) {
                 val finalText = textParts.toString().trim()
                 // Handle explicit null/"null" from API
@@ -396,7 +598,8 @@ class CognitiveBrain(
                     onStatus("Running $fnName...")
                     metrics?.toolCalls?.incrementAndGet()
                     val tt0 = System.nanoTime()
-                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary)
+                    onToolExecution()
+                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary, sourceUserText)
                     metrics?.toolNanos?.addAndGet(System.nanoTime() - tt0)
                     out
                 }
@@ -429,10 +632,18 @@ class CognitiveBrain(
         taskSummary: String = "",
         maxRounds: Int = 6,
         metrics: RequestMetrics? = null,
-        requestId: String = UUID.randomUUID().toString()
+        requestId: String = UUID.randomUUID().toString(),
+        onTextDelta: (String) -> Unit = {},
+        onStreamReset: () -> Unit = {},
+        onToolExecution: () -> Unit = {},
+        taskTier: TaskTier = TaskTier.NORMAL,
+        mayEscalateTier: () -> Boolean = { false },
+        sourceUserText: String = ""
     ): Result<String> {
         val url = router.endpointFor(target.provider, target.model, target.apiKey)
         val headers = router.headersFor(target.provider, target.apiKey)
+        val modelHasTools = settings.rootConfig.catalog.enabledModels(target.provider)
+            .firstOrNull { it.id == target.model }?.capabilities?.tools == true
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
@@ -449,7 +660,7 @@ class CognitiveBrain(
             val payload = JSONObject().apply {
                 put("model", target.model)
                 put("messages", messages)
-                put("tools", toolDefs)
+                if (modelHasTools) put("tools", toolDefs)
                 put("max_tokens", maxOutputTokens)
             }
 
@@ -465,7 +676,7 @@ class CognitiveBrain(
                     metrics?.providerAttemptNanos?.addAndGet(duration * 1_000_000L)
                     dns?.let { metrics?.dnsNanos?.addAndGet(it * 1_000_000L); metrics?.dnsSamples?.incrementAndGet() }
                     connect?.let { metrics?.connectNanos?.addAndGet(it * 1_000_000L); metrics?.connectSamples?.incrementAndGet() }
-                })
+                }, onTextDelta = onTextDelta, onStreamReset = onStreamReset, credentialId = target.credentialId)
             metrics?.recordProviderLatency(System.nanoTime() - t0)
             val responseJson = responseResult.getOrElse { return Result.failure(it) }
 
@@ -487,6 +698,10 @@ class CognitiveBrain(
                 return Result.success(reply)
             }
 
+            taskTier.nextForPlannedActions(toolCalls.length())?.let { nextTier ->
+                if (mayEscalateTier()) return Result.failure(TierEscalationRequired(nextTier, toolCalls.length()))
+            }
+
             for (i in 0 until toolCalls.length()) {
                 val tc = toolCalls.getJSONObject(i)
                 val tcId = tc.getString("id")
@@ -501,7 +716,8 @@ class CognitiveBrain(
                     onStatus("Running $fnName...")
                     metrics?.toolCalls?.incrementAndGet()
                     val tt0 = System.nanoTime()
-                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary)
+                    onToolExecution()
+                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary, sourceUserText)
                     metrics?.toolNanos?.addAndGet(System.nanoTime() - tt0)
                     out
                 }

@@ -9,11 +9,18 @@ let currentSettings = {};
 let isListening = false;
 let activeVoiceRequestId = "";
 let latestRequestId = "";
+let inFlightRequestId = "";
 const cancelledVoiceRequestIds = new Set();
 function markVoiceRequestCancelled(id) {
   if (!id) return;
   cancelledVoiceRequestIds.add(id);
   if (cancelledVoiceRequestIds.size > 100) cancelledVoiceRequestIds.delete(cancelledVoiceRequestIds.values().next().value);
+}
+function cancelCurrentRequest() {
+  if (!inFlightRequestId) return;
+  markVoiceRequestCancelled(inFlightRequestId);
+  SynaBridge.cancelRequest(inFlightRequestId);
+  inFlightRequestId = "";
 }
 let wakeWordActive = false;
 let chatCtrl = null;
@@ -70,7 +77,7 @@ function showMainView() {
 }
 
 function refreshKeyBanner() {
-  if (!currentSettings.hasLlmApiKey) {
+  if (!currentSettings.hasConfiguredAiRoute) {
     $("key-banner").classList.remove("hidden");
   } else {
     $("key-banner").classList.add("hidden");
@@ -107,7 +114,9 @@ function sendCurrentInput() {
   input.value = "";
   chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
-  latestRequestId = SynaBridge.sendMessage(text) || latestRequestId;
+  cancelCurrentRequest();
+  const requestId = SynaBridge.sendMessage(text);
+  if (requestId) latestRequestId = inFlightRequestId = requestId;
 }
 
 function openMemoryModal(filter = "") {
@@ -129,7 +138,6 @@ function bindEvents() {
     }
     currentSettings = JSON.parse(SynaBridge.getSettings());
     showMainView();
-    if (!currentSettings.hasLlmApiKey) settingsCtrl.open("apikeys");
   };
 
   $("send-btn").onclick = sendCurrentInput;
@@ -157,7 +165,6 @@ function bindEvents() {
   };
 
   $("settings-btn").onclick = () => settingsCtrl.open();
-  $("banner-settings-btn").onclick = () => settingsCtrl.open("apikeys");
   $("close-settings").onclick = () => settingsCtrl.close();
 
   $("memory-btn").onclick = () => openMemoryModal();
@@ -205,21 +212,47 @@ window.onBrainStatus = (payload) => {
     setStatus(payload.status, "busy");
   } else setStatus(payload, "busy");
 };
+window.onProviderConfigImported = (payload) => {
+  if (!settingsCtrl) return;
+  if (payload && payload.ok) {
+    settingsCtrl.showToast(`Imported ${payload.credentialSlots || 0} credential slot(s) into encrypted device storage`);
+  } else {
+    settingsCtrl.showToast((payload && payload.error) || "Provider configuration import failed");
+  }
+};
 window.onBrainReply = (payload) => {
   const reply = payload && typeof payload === "object" ? payload.reply : payload;
   const requestId = payload && typeof payload === "object" ? payload.requestId : "";
   if (requestId && (cancelledVoiceRequestIds.has(requestId) || (latestRequestId && requestId !== latestRequestId))) return;
   setStatus("Ready", "idle");
-  chatCtrl.appendMessage("assistant", reply, Date.now());
+  if (requestId === inFlightRequestId) inFlightRequestId = "";
+  if (!requestId || !chatCtrl.finishStream(requestId, reply)) chatCtrl.appendMessage("assistant", reply, Date.now());
+};
+window.onBrainStream = (payload) => {
+  if (!payload || !payload.requestId || cancelledVoiceRequestIds.has(payload.requestId) ||
+      (latestRequestId && payload.requestId !== latestRequestId)) return;
+  if (payload.type === "reset") chatCtrl.resetStream(payload.requestId);
+  else if (payload.type === "delta") chatCtrl.appendStreamDelta(payload.requestId, payload.text);
 };
 window.onBrainError = (payload) => {
   const err = payload && typeof payload === "object" ? payload.message : payload;
   const requestId = payload && typeof payload === "object" ? payload.requestId : "";
   if (requestId && (cancelledVoiceRequestIds.has(requestId) || (latestRequestId && requestId !== latestRequestId))) return;
+  if (requestId === inFlightRequestId) inFlightRequestId = "";
+  if (requestId) chatCtrl.finishStream(requestId);
   if (requestId === activeVoiceRequestId) activeVoiceRequestId = "";
   setStatus("Ready", "idle");
   chatCtrl.appendMessage("error", err);
 };
+window.onBrainCancelled = (payload) => {
+  const requestId = payload && typeof payload === "object" ? payload.requestId : "";
+  if (!requestId || requestId !== latestRequestId) return;
+  markVoiceRequestCancelled(requestId);
+  if (requestId === inFlightRequestId) inFlightRequestId = "";
+  chatCtrl.finishStream(requestId);
+  setStatus("Ready", "idle");
+};
+
 // Voice state machine states emitted by VoiceEngine.transitionTo().
 // Each maps to a distinct UI status so the user always sees the real stage.
 window.onVoiceState = (state) => {
@@ -315,8 +348,11 @@ window.onVoiceTranscript = (payload) => {
   activeVoiceRequestId = requestId || "";
   chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
-  if (activeVoiceRequestId) latestRequestId = SynaBridge.sendVoiceMessage(text, activeVoiceRequestId) || latestRequestId;
-  else latestRequestId = SynaBridge.sendMessage(text) || latestRequestId;
+  cancelCurrentRequest();
+  const submittedId = activeVoiceRequestId
+    ? SynaBridge.sendVoiceMessage(text, activeVoiceRequestId)
+    : SynaBridge.sendMessage(text);
+  if (submittedId) latestRequestId = inFlightRequestId = submittedId;
 };
 window.onUpdateDetected = (update) => {
   if (!update || !update.version) return;

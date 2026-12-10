@@ -1,0 +1,1597 @@
+{
+  "version": 3,
+  "routing": {
+    "default_role": "CHAT",
+    "provider_priority": [
+      "gemini",
+      "groq",
+      "openrouter",
+      "nvidia",
+      "opencode_zen"
+    ],
+    "allow_emergency_credentials": true,
+    "roles": {
+      "CHAT": {
+        "models": [
+          "gemini::gemini-3.5-flash-lite",
+          "gemini::gemini-3.1-flash-lite",
+          "groq::openai/gpt-oss-20b",
+          "opencode_zen::nemotron-3.5-lightning-free",
+          "opencode_zen::mimo-v2.6-flash-free",
+          "opencode_zen::deepseek-v4.1-flash-free",
+          "openrouter::google/gemma-4-26b-a4b-it:free",
+          "openrouter::liquid/lfm-3-1.7b:free"
+        ]
+      },
+      "HEAVY": {
+        "models": [
+          "gemini::gemini-3.8-flash",
+          "gemini::gemini-3.6-flash",
+          "groq::openai/gpt-oss-120b",
+          "groq::qwen/qwen3.8-27b",
+          "nvidia::minimax-m2.7",
+          "nvidia::step-3.5-flash",
+          "nvidia::seed-oss-36b-instruct",
+          "nvidia::mistralai/mistral-large-3-675b-instruct-2512",
+          "nvidia::kimi-k2.6",
+          "nvidia::deepseek-v4-flash",
+          "nvidia::glm-5.1",
+          "nvidia::nemotron-3-super-120b-a12b",
+          "opencode_zen::nemotron-3-ultra-free",
+          "openrouter::nvidia/nemotron-3.5-super-vl:free",
+          "openrouter::nvidia/nemotron-3-ultra-550b-a55b:free",
+          "openrouter::google/gemma-4-31b-it:free"
+        ]
+      },
+      "TASK": {
+        "models": [
+          "gemini::gemini-3.8-flash",
+          "gemini::gemini-3.6-flash",
+          "gemini::gemini-3.5-flash-lite",
+          "groq::openai/gpt-oss-120b",
+          "groq::openai/gpt-oss-20b",
+          "groq::qwen/qwen3.8-27b"
+        ]
+      },
+      "LONG": {
+        "minimum_context_tokens": 200000,
+        "models": [
+          "gemini::gemini-3.6-flash",
+          "groq::openai/gpt-oss-120b",
+          "opencode_zen::subq-savant-1.4-free",
+          "opencode_zen::longcat-2.5-preview-free",
+          "opencode_zen::beam-free",
+          "openrouter::nvidia/nemotron-3.5-lightning:free"
+        ]
+      }
+    },
+    "free_tier_policy": "Unknown or account-specific free limits are not treated as available quota.",
+    "task_tiers": {
+      "_comment": "Strict task-complexity pools. Each entry must also be enabled, assigned the TASK role, and declare verified required capabilities. Empty means this tier has no route; tiers never fall back to one another.",
+      "normal": [
+        "groq::openai/gpt-oss-20b"
+      ],
+      "medium": [
+        "groq::openai/gpt-oss-20b",
+        "groq::openai/gpt-oss-120b"
+      ],
+      "heavy": [
+        "groq::openai/gpt-oss-120b"
+      ]
+    }
+  },
+  "providers": {
+    "gemini": {
+      "enabled": true,
+      "display_name": "Google Gemini",
+      "adapter": "gemini",
+      "api_family": "generativelanguage",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "catalog_endpoint": "https://generativelanguage.googleapis.com/v1beta/models",
+      "catalog_status": "official",
+      "credentials": {
+        "primary": "GEMINI_API_KEY",
+        "emergency": "GEMINI_EMERGENCY_API_KEY"
+      },
+      "pricingType": "verify"
+    },
+    "groq": {
+      "enabled": true,
+      "display_name": "Groq",
+      "adapter": "groq",
+      "api_family": "chat_completions",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "catalog_endpoint": "https://api.groq.com/openai/v1/models",
+      "catalog_status": "official",
+      "credentials": {
+        "primary": "GROQ_API_KEY",
+        "emergency": "GROQ_EMERGENCY_API_KEY"
+      },
+      "pricingType": "verify"
+    },
+    "openrouter": {
+      "enabled": true,
+      "display_name": "OpenRouter",
+      "adapter": "openrouter",
+      "api_family": "chat_completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "catalog_endpoint": "https://openrouter.ai/api/v1/models",
+      "catalog_status": "official",
+      "credentials": {
+        "primary": "OPENROUTER_API_KEY",
+        "emergency": "OPENROUTER_EMERGENCY_API_KEY"
+      },
+      "pricingType": "verify",
+      "free_only": true,
+      "free_only_policy": "immutable_zero_price_allowlist",
+      "pricing_source": "https://openrouter.ai/api/v1/models"
+    },
+    "nvidia": {
+      "enabled": true,
+      "display_name": "NVIDIA NIM",
+      "adapter": "nvidia",
+      "api_family": "chat_completions",
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "catalog_endpoint": "https://integrate.api.nvidia.com/v1/models",
+      "catalog_status": "official_live_catalog_endpoint",
+      "credentials": {
+        "primary": "NVIDIA_API_KEY",
+        "emergency": "NVIDIA_EMERGENCY_API_KEY"
+      },
+      "pricingType": "verify"
+    },
+    "opencode_zen": {
+      "enabled": true,
+      "display_name": "OpenCode Zen",
+      "adapter": "opencode_zen",
+      "api_family": "per_model_catalog",
+      "baseUrl": "https://opencode.ai/inference/openai/v1",
+      "catalog_endpoint": "https://opencode.ai/inference/v1/models",
+      "catalog_status": "official_live_catalog",
+      "credentials": {
+        "primary": "OPENCODE_ZEN_API_KEY",
+        "emergency": "OPENCODE_ZEN_EMERGENCY_API_KEY"
+      },
+      "pricingType": "verify",
+      "account_status": "free_external_inference_quota_exhausted"
+    },
+    "sambanova": {
+      "enabled": false,
+      "display_name": "SambaNova",
+      "adapter": "sambanova",
+      "api_family": "chat_completions",
+      "baseUrl": "https://api.sambanova.ai/v1",
+      "catalog_endpoint": "",
+      "catalog_status": "needs_test",
+      "credentials": {
+        "primary": "SAMBANOVA_API_KEY",
+        "emergency": "SAMBANOVA_EMERGENCY_API_KEY"
+      },
+      "pricingType": "verify"
+    },
+    "huggingface": {
+      "enabled": false,
+      "display_name": "Hugging Face (future local models)",
+      "adapter": "local_model_extension",
+      "api_family": "future_offline",
+      "baseUrl": "",
+      "catalog_endpoint": "",
+      "catalog_status": "unsupported",
+      "credentials": {
+        "primary": "HUGGINGFACE_API_KEY",
+        "emergency": "HUGGINGFACE_EMERGENCY_API_KEY"
+      },
+      "pricingType": "verify"
+    },
+    "openai": {
+      "enabled": false,
+      "display_name": "OpenAI (optional)",
+      "adapter": "openai",
+      "api_family": "chat_completions",
+      "baseUrl": "https://api.openai.com/v1",
+      "catalog_endpoint": "",
+      "catalog_status": "needs_test",
+      "credentials": {
+        "primary": "OPENAI_API_KEY",
+        "emergency": "OPENAI_EMERGENCY_API_KEY"
+      },
+      "pricingType": "verify"
+    }
+  },
+  "model_catalog": {
+    "gemini::gemini-3.5-flash-lite": {
+      "id": "gemini-3.5-flash-lite",
+      "enabled": false,
+      "priority": 1,
+      "roles": [
+        "CHAT",
+        "TASK"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": true,
+        "streamingTools": false,
+        "tools": false,
+        "vision": false,
+        "json": false,
+        "reasoning": false
+      },
+      "capability_verification": {
+        "streaming": "verified",
+        "tools": "needs_test",
+        "vision": "needs_test",
+        "json": "needs_test",
+        "reasoning": "needs_test"
+      },
+      "verification_status": "live_inference_failed_authentication",
+      "availability_status": "authentication_rejected_http_401_2026-12-11",
+      "free_tier_status": "unknown",
+      "pricing": null
+    },
+    "gemini::gemini-3.1-flash-lite": {
+      "id": "gemini-3.1-flash-lite",
+      "enabled": false,
+      "priority": 2,
+      "roles": [
+        "CHAT",
+        "TASK"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": true
+      },
+      "capability_verification": {
+        "streaming": "verified",
+        "tools": "needs_test",
+        "vision": "needs_test"
+      },
+      "verification_status": "live_inference_failed_authentication",
+      "availability_status": "authentication_rejected_http_401_2026-12-11",
+      "free_tier_status": "unknown",
+      "pricing": null
+    },
+    "gemini::gemini-3.8-flash": {
+      "id": "gemini-3.8-flash",
+      "enabled": false,
+      "priority": 1,
+      "roles": [
+        "HEAVY",
+        "TASK"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {
+        "tools": "needs_test",
+        "vision": "needs_test"
+      },
+      "verification_status": "live_inference_failed_authentication",
+      "availability_status": "authentication_rejected_http_401_2026-12-11",
+      "free_tier_status": "unknown",
+      "pricing": null
+    },
+    "gemini::gemini-3.6-flash": {
+      "id": "gemini-3.6-flash",
+      "enabled": false,
+      "priority": 2,
+      "roles": [
+        "HEAVY",
+        "TASK",
+        "LONG"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {
+        "tools": "needs_test",
+        "vision": "needs_test"
+      },
+      "verification_status": "live_inference_failed_authentication",
+      "availability_status": "authentication_rejected_http_401_2026-12-11",
+      "free_tier_status": "unknown",
+      "pricing": null
+    },
+    "groq::openai/gpt-oss-20b": {
+      "id": "openai/gpt-oss-20b",
+      "enabled": true,
+      "priority": 1,
+      "roles": [
+        "CHAT",
+        "TASK"
+      ],
+      "contextWindow": 131072,
+      "maxOutputTokens": 65536,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "json": true
+      },
+      "capability_verification": {
+        "streaming": "verified",
+        "tools": "verified",
+        "vision": "needs_test",
+        "json": "verified"
+      },
+      "verification_status": "verified_text_inference",
+      "availability_status": "verified_text_inference_2026-12-11",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "verified_tests": [
+        "streaming_nonempty_text_delta"
+      ]
+    },
+    "groq::openai/gpt-oss-120b": {
+      "id": "openai/gpt-oss-120b",
+      "enabled": true,
+      "priority": 1,
+      "roles": [
+        "HEAVY",
+        "TASK",
+        "LONG"
+      ],
+      "contextWindow": 131072,
+      "maxOutputTokens": 65536,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "json": true
+      },
+      "capability_verification": {
+        "streaming": "verified",
+        "tools": "verified",
+        "vision": "needs_test",
+        "json": "verified"
+      },
+      "verification_status": "verified_text_inference",
+      "availability_status": "verified_text_inference_2026-12-11",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "verified_tests": [
+        "streaming_nonempty_text_delta"
+      ]
+    },
+    "groq::qwen/qwen3.8-27b": {
+      "id": "qwen/qwen3.8-27b",
+      "enabled": true,
+      "priority": 2,
+      "roles": [
+        "HEAVY",
+        "TASK"
+      ],
+      "contextWindow": 131072,
+      "maxOutputTokens": 16384,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "json": true
+      },
+      "capability_verification": {
+        "streaming": "verified",
+        "tools": "verified",
+        "vision": "needs_test",
+        "json": "verified"
+      },
+      "verification_status": "verified_text_inference",
+      "availability_status": "verified_text_inference_2026-12-11",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "verified_tests": [
+        "streaming_nonempty_text_delta"
+      ]
+    },
+    "openrouter::google/gemma-4-26b-a4b-it:free": {
+      "id": "google/gemma-4-26b-a4b-it:free",
+      "enabled": false,
+      "priority": 1,
+      "roles": [
+        "CHAT"
+      ],
+      "contextWindow": 262144,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {
+        "tools": "needs_test",
+        "vision": "needs_test"
+      },
+      "verification_status": "pricing_verified_inference_unavailable",
+      "availability_status": "live_inference_rate_limited_http_429",
+      "free_tier_status": "verified",
+      "pricing": {
+        "prompt": "0",
+        "completion": "0"
+      },
+      "pricing_verification": "verified",
+      "pricing_source": "OpenRouter live model catalog",
+      "pricing_verified_at": "2026-12-11"
+    },
+    "openrouter::liquid/lfm-3-1.7b:free": {
+      "id": "liquid/lfm-3-1.7b:free",
+      "enabled": false,
+      "priority": 2,
+      "roles": [
+        "CHAT"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "pricing_verified_output_unverified",
+      "availability_status": "live_http_200_no_user_facing_text",
+      "free_tier_status": "verified",
+      "pricing": {
+        "prompt": "0",
+        "completion": "0"
+      },
+      "pricing_verification": "verified",
+      "pricing_source": "OpenRouter live model catalog",
+      "pricing_verified_at": "2026-12-11"
+    },
+    "openrouter::nvidia/nemotron-3-ultra-550b-a55b:free": {
+      "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "enabled": true,
+      "priority": 1,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": true
+      },
+      "capability_verification": {
+        "streaming": "verified",
+        "tools": "needs_test",
+        "vision": "needs_test",
+        "json": "needs_test"
+      },
+      "verification_status": "verified_text_inference",
+      "availability_status": "verified_text_inference_2026-12-11",
+      "free_tier_status": "verified",
+      "pricing": {
+        "prompt": "0",
+        "completion": "0"
+      },
+      "pricing_verification": "verified",
+      "pricing_source": "OpenRouter live model catalog",
+      "pricing_verified_at": "2026-12-11",
+      "verified_tests": [
+        "catalog_exact_id",
+        "catalog_prompt_completion_zero",
+        "authenticated_text_inference_nonempty",
+        "streaming_nonempty_text_delta"
+      ],
+      "free_tier_entitlement_status": "account_quota_limited_or_unknown"
+    },
+    "openrouter::google/gemma-4-31b-it:free": {
+      "id": "google/gemma-4-31b-it:free",
+      "enabled": false,
+      "priority": 2,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": 262144,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {
+        "tools": "needs_test",
+        "vision": "needs_test"
+      },
+      "verification_status": "pricing_verified_inference_unavailable",
+      "availability_status": "live_inference_rate_limited_http_429",
+      "free_tier_status": "verified",
+      "pricing": {
+        "prompt": "0",
+        "completion": "0"
+      },
+      "pricing_verification": "verified",
+      "pricing_source": "OpenRouter live model catalog",
+      "pricing_verified_at": "2026-12-11"
+    },
+    "openrouter::cohere/north-mini-code:free": {
+      "id": "cohere/north-mini-code:free",
+      "enabled": false,
+      "priority": 3,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "needs_test",
+      "availability_status": "not_found_in_live_catalog",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "pricing_verification": "unknown"
+    },
+    "openrouter::recursive/flint-v1.0:free": {
+      "id": "recursive/flint-v1.0:free",
+      "enabled": false,
+      "priority": 4,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "needs_test",
+      "availability_status": "not_found_in_live_catalog",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "pricing_verification": "unknown"
+    },
+    "openrouter::nvidia/nemotron-3.5-super-vl:free": {
+      "id": "nvidia/nemotron-3.5-super-vl:free",
+      "enabled": true,
+      "priority": 1,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": 1048576,
+      "maxOutputTokens": 131072,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": true
+      },
+      "capability_verification": {
+        "streaming": "verified",
+        "tools": "needs_test",
+        "vision": "needs_test",
+        "json": "needs_test"
+      },
+      "verification_status": "verified_text_inference",
+      "availability_status": "verified_text_inference_2026-12-11",
+      "free_tier_status": "verified",
+      "pricing": {
+        "prompt": "0",
+        "completion": "0"
+      },
+      "pricing_verification": "verified",
+      "pricing_source": "OpenRouter live model catalog",
+      "pricing_verified_at": "2026-12-11",
+      "verified_tests": [
+        "catalog_exact_id",
+        "catalog_prompt_completion_zero",
+        "authenticated_text_inference_nonempty",
+        "streaming_nonempty_text_delta"
+      ],
+      "free_tier_entitlement_status": "account_quota_limited_or_unknown"
+    },
+    "openrouter::dots-studio/dots-3-note-preview:free": {
+      "id": "dots-studio/dots-3-note-preview:free",
+      "enabled": false,
+      "priority": 2,
+      "roles": [
+        "TASK"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "needs_test",
+      "availability_status": "not_found_in_live_catalog",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "pricing_verification": "unknown"
+    },
+    "openrouter::particle-ai/particle-1:free": {
+      "id": "particle-ai/particle-1:free",
+      "enabled": false,
+      "priority": 3,
+      "roles": [
+        "TASK"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {
+        "tools": "needs_test",
+        "vision": "needs_test"
+      },
+      "verification_status": "verified",
+      "availability_status": "not_found_in_live_catalog",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "pricing_verification": "unknown"
+    },
+    "openrouter::nvidia/nemotron-3.5-lightning:free": {
+      "id": "nvidia/nemotron-3.5-lightning:free",
+      "enabled": false,
+      "priority": 1,
+      "roles": [
+        "LONG"
+      ],
+      "contextWindow": 1000000,
+      "maxOutputTokens": 65536,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "tools": true
+      },
+      "capability_verification": {
+        "tools": "verified",
+        "streaming": "needs_test",
+        "vision": "needs_test"
+      },
+      "verification_status": "pricing_verified_output_unverified",
+      "availability_status": "live_http_200_no_user_facing_text",
+      "free_tier_status": "verified",
+      "pricing": {
+        "prompt": "0",
+        "completion": "0"
+      },
+      "pricing_verification": "verified",
+      "pricing_source": "OpenRouter live model catalog",
+      "pricing_verified_at": "2026-12-11"
+    },
+    "openrouter::inclusionai/ling-3.2-flash:free": {
+      "id": "inclusionai/ling-3.2-flash:free",
+      "enabled": false,
+      "priority": 2,
+      "roles": [
+        "LONG"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "needs_test",
+      "availability_status": "not_found_in_live_catalog",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "pricing_verification": "unknown"
+    },
+    "openrouter::baidu/ernie-5.5-flash-preview:free": {
+      "id": "baidu/ernie-5.5-flash-preview:free",
+      "enabled": false,
+      "priority": 3,
+      "roles": [
+        "LONG"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "needs_test",
+      "availability_status": "not_found_in_live_catalog",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "pricing_verification": "unknown"
+    },
+    "openrouter::thinkingmachines/inkling-2-small:free": {
+      "id": "thinkingmachines/inkling-2-small:free",
+      "enabled": false,
+      "priority": 4,
+      "roles": [
+        "LONG"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "needs_test",
+      "availability_status": "not_found_in_live_catalog",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "pricing_verification": "unknown"
+    },
+    "openrouter::openrouter/free": {
+      "id": "openrouter/free",
+      "enabled": false,
+      "priority": 99,
+      "roles": [
+        "CHAT",
+        "HEAVY",
+        "TASK",
+        "LONG"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "needs_test",
+      "availability_status": "dynamic_model_identity_not_pinned",
+      "free_tier_status": "needs_test",
+      "pricing": null,
+      "pricing_verification": "unknown"
+    },
+    "nvidia::minimax-m2.7": {
+      "id": "minimax-m2.7",
+      "enabled": false,
+      "priority": 1,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {
+        "tools": "needs_test",
+        "vision": "needs_test"
+      },
+      "verification_status": "exact_candidate_not_available",
+      "availability_status": "live_inference_http_404",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "catalog_verification": "authenticated_nvidia_models_catalog_2026-12-11"
+    },
+    "nvidia::step-3.5-flash": {
+      "id": "step-3.5-flash",
+      "enabled": false,
+      "priority": 2,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "exact_candidate_not_available",
+      "availability_status": "live_inference_http_404",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "catalog_verification": "authenticated_nvidia_models_catalog_2026-12-11"
+    },
+    "nvidia::seed-oss-36b-instruct": {
+      "id": "seed-oss-36b-instruct",
+      "enabled": false,
+      "priority": 3,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "exact_candidate_not_available",
+      "availability_status": "live_inference_http_404",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "catalog_verification": "authenticated_nvidia_models_catalog_2026-12-11"
+    },
+    "nvidia::mistralai/mistral-large-3-675b-instruct-2512": {
+      "id": "mistralai/mistral-large-3-675b-instruct-2512",
+      "enabled": false,
+      "priority": 4,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "exact_candidate_not_available",
+      "availability_status": "live_inference_http_410",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "catalog_verification": "authenticated_nvidia_models_catalog_2026-12-11"
+    },
+    "nvidia::kimi-k2.6": {
+      "id": "kimi-k2.6",
+      "enabled": false,
+      "priority": 5,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "exact_candidate_not_available",
+      "availability_status": "live_inference_http_404",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "catalog_verification": "authenticated_nvidia_models_catalog_2026-12-11"
+    },
+    "nvidia::deepseek-v4-flash": {
+      "id": "deepseek-v4-flash",
+      "enabled": false,
+      "priority": 6,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "exact_candidate_not_available",
+      "availability_status": "live_inference_http_404",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "catalog_verification": "authenticated_nvidia_models_catalog_2026-12-11"
+    },
+    "nvidia::glm-5.1": {
+      "id": "glm-5.1",
+      "enabled": false,
+      "priority": 7,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "exact_candidate_not_available",
+      "availability_status": "live_inference_http_404",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "catalog_verification": "authenticated_nvidia_models_catalog_2026-12-11"
+    },
+    "nvidia::nemotron-3-super-120b-a12b": {
+      "id": "nemotron-3-super-120b-a12b",
+      "enabled": false,
+      "priority": 8,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {},
+      "capability_verification": {},
+      "verification_status": "exact_candidate_not_available",
+      "availability_status": "live_inference_http_404",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "catalog_verification": "authenticated_nvidia_models_catalog_2026-12-11"
+    },
+    "opencode_zen::nemotron-3.5-lightning-free": {
+      "id": "nemotron-3.5-lightning-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "CHAT",
+        "LONG"
+      ],
+      "contextWindow": 262144,
+      "maxOutputTokens": 262144,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": false,
+        "json": true,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "unsupported",
+        "streaming": "needs_live_inference_test",
+        "json": "catalog_claimed_needs_live_test"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "name": "nemotron-3.5-lightning-free",
+      "api_family": "chat_completions",
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::mimo-v2.6-flash-free": {
+      "id": "mimo-v2.6-flash-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "CHAT"
+      ],
+      "contextWindow": 200000,
+      "maxOutputTokens": 32000,
+      "input_modalities": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": true,
+        "json": false,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "catalog_claimed_needs_live_test",
+        "streaming": "needs_live_inference_test",
+        "json": "unknown"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "name": "mimo-v2.6-flash-free",
+      "api_family": "chat_completions",
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::deepseek-v4.1-flash-free": {
+      "id": "deepseek-v4.1-flash-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "CHAT"
+      ],
+      "contextWindow": 200000,
+      "maxOutputTokens": 32000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": true,
+        "json": true,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "catalog_claimed_needs_live_test",
+        "streaming": "needs_live_inference_test",
+        "json": "catalog_claimed_needs_live_test"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "name": "deepseek-v4.1-flash-free",
+      "api_family": "chat_completions",
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::nemotron-3-ultra-free": {
+      "id": "nemotron-3-ultra-free",
+      "enabled": false,
+      "priority": 1,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false
+      },
+      "capability_verification": {
+        "streaming": "needs_live_inference_test"
+      },
+      "verification_status": "needs_test",
+      "availability_status": "not_in_requested_catalog_snapshot",
+      "free_tier_status": "needs_test",
+      "pricing": null
+    },
+    "opencode_zen::subq-savant-1.4-free": {
+      "id": "subq-savant-1.4-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "LONG"
+      ],
+      "contextWindow": 4194304,
+      "maxOutputTokens": 4194304,
+      "input_modalities": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": true,
+        "json": true,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "catalog_claimed_needs_live_test",
+        "streaming": "needs_live_inference_test",
+        "json": "catalog_claimed_needs_live_test"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "name": "subq-savant-1.4-free",
+      "api_family": "responses",
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::longcat-2.5-preview-free": {
+      "id": "longcat-2.5-preview-free",
+      "enabled": false,
+      "priority": 2,
+      "roles": [
+        "LONG"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false
+      },
+      "capability_verification": {
+        "streaming": "needs_live_inference_test"
+      },
+      "verification_status": "needs_test",
+      "availability_status": "not_in_requested_catalog_snapshot",
+      "free_tier_status": "needs_test",
+      "pricing": null
+    },
+    "opencode_zen::beam-free": {
+      "id": "beam-free",
+      "enabled": false,
+      "priority": 3,
+      "roles": [
+        "LONG"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false
+      },
+      "capability_verification": {
+        "streaming": "needs_live_inference_test"
+      },
+      "verification_status": "needs_test",
+      "availability_status": "not_in_requested_catalog_snapshot",
+      "free_tier_status": "needs_test",
+      "pricing": null
+    },
+    "opencode_zen::big-pickle": {
+      "id": "big-pickle",
+      "name": "big-pickle",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "CHAT"
+      ],
+      "contextWindow": 200000,
+      "maxOutputTokens": 32000,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "api_family": "chat_completions",
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": false,
+        "json": false,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "unsupported",
+        "streaming": "needs_live_inference_test",
+        "json": "unknown"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::flint-v1.1-free": {
+      "id": "flint-v1.1-free",
+      "name": "flint-v1.1-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": 262144,
+      "maxOutputTokens": 262144,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "api_family": "chat_completions",
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": false,
+        "json": false,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "unsupported",
+        "streaming": "needs_live_inference_test",
+        "json": "unknown"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::hy4-flash-free": {
+      "id": "hy4-flash-free",
+      "name": "hy4-flash-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "HEAVY",
+        "TASK"
+      ],
+      "contextWindow": 1000000,
+      "maxOutputTokens": 65536,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "api_family": "chat_completions",
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": true,
+        "json": false,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "catalog_claimed_needs_live_test",
+        "streaming": "needs_live_inference_test",
+        "json": "unknown"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::iceman-free": {
+      "id": "iceman-free",
+      "name": "iceman-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": 262144,
+      "maxOutputTokens": 131072,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "api_family": "chat_completions",
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": false,
+        "json": false,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "unsupported",
+        "streaming": "needs_live_inference_test",
+        "json": "unknown"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::muse-ember-1.1-free": {
+      "id": "muse-ember-1.1-free",
+      "name": "muse-ember-1.1-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "HEAVY",
+        "TASK"
+      ],
+      "contextWindow": 1000000,
+      "maxOutputTokens": 270000,
+      "input_modalities": [
+        "text",
+        "image",
+        "video",
+        "pdf"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "api_family": "responses",
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": true,
+        "json": true,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "catalog_claimed_needs_live_test",
+        "streaming": "needs_live_inference_test",
+        "json": "catalog_claimed_needs_live_test"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::nemotron-3.5-super-vl-free": {
+      "id": "nemotron-3.5-super-vl-free",
+      "name": "nemotron-3.5-super-vl-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "HEAVY",
+        "TASK",
+        "LONG"
+      ],
+      "contextWindow": 1000000,
+      "maxOutputTokens": 131072,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "api_family": "chat_completions",
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": true,
+        "json": false,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "catalog_claimed_needs_live_test",
+        "streaming": "needs_live_inference_test",
+        "json": "unknown"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::seaglass-alpha-free": {
+      "id": "seaglass-alpha-free",
+      "name": "seaglass-alpha-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "HEAVY"
+      ],
+      "contextWindow": 1000000,
+      "maxOutputTokens": 131072,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "api_family": "chat_completions",
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": true,
+        "vision": false,
+        "json": false,
+        "reasoning": true
+      },
+      "capability_verification": {
+        "tools": "catalog_claimed_needs_live_test",
+        "vision": "unsupported",
+        "streaming": "needs_live_inference_test",
+        "json": "unknown"
+      },
+      "verification_status": "catalog_listed",
+      "availability_status": "quota_limited_external_inference",
+      "free_tier_status": "catalog_zero_price_not_entitlement",
+      "pricing": {
+        "input": "0",
+        "output": "0"
+      },
+      "pricing_verification": "catalog_verified",
+      "last_verified_at": "2026-12-11"
+    },
+    "opencode_zen::tidepool-alpha-free": {
+      "id": "tidepool-alpha-free",
+      "name": "tidepool-alpha-free",
+      "enabled": false,
+      "priority": 100,
+      "roles": [
+        "CHAT"
+      ],
+      "contextWindow": null,
+      "maxOutputTokens": null,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "api_family": "unknown",
+      "capabilities": {
+        "streaming": false,
+        "streamingTools": false,
+        "tools": false,
+        "vision": false,
+        "json": false,
+        "reasoning": false
+      },
+      "capability_verification": {
+        "streaming": "needs_live_inference_test"
+      },
+      "verification_status": "unavailable",
+      "availability_status": "not_listed",
+      "free_tier_status": "unknown",
+      "pricing": null,
+      "pricing_verification": "unknown",
+      "last_verified_at": "2026-12-11"
+    }
+  }
+}

@@ -3,6 +3,7 @@ package com.syna.assistant.brain
 import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.diagnostics.DiagnosticsManager
 import com.syna.assistant.security.PrivacyController
+import com.syna.assistant.config.ModelRole
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Call
@@ -24,24 +25,95 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /**
- * Routes AI requests across Gemini, OpenAI, Groq, and OpenRouter with model validation,
+ * Routes configured AI providers using the root catalog with model validation,
  * rate-limit classification, backoff, quota tracking, and safe fallback.
  */
 class AIProviderRouter(
     private val settings: SettingsStore,
     private val tokenManager: TokenManager,
     private val diagnostics: DiagnosticsManager? = null,
+    credentialManager: CredentialManager? = null,
+    modelSelector: ModelSelector? = null,
+    // Kept last so existing trailing-lambda call sites keep working.
     private val networkAvailable: () -> Boolean = { true }
 ) {
+    /** Per-credential rotation and cooldowns (Batch 3). */
+    private val creds: CredentialManager by lazy {
+        credentialManager ?: CredentialManager(
+            rootConfig = settings.rootConfig,
+            legacyKeys = { key -> settings.secureStorage.getSecret(key) },
+            legacyProvider = { settings.legacyLlmProvider }
+        )
+    }
+
+    /** Task-aware model selection from the central catalog (Batch 3). */
+    private val selector: ModelSelector by lazy {
+        modelSelector ?: ModelSelector(
+            settings.rootConfig.catalog,
+            catalogAvailability = ::catalogModelAvailable,
+            catalogContextWindow = ::catalogContextWindow
+        )
+    }
+    private val quotaManager: QuotaManager by lazy { QuotaManager(settings.quotaStore()) }
+    @Volatile private var knownCatalogModels: Map<String, Set<String>>? = null
+
+    private fun catalogModelAvailable(provider: String, model: String): Boolean? =
+        knownCatalogModels?.get(provider.lowercase())?.contains(model)
+
+    private fun catalogContextWindow(provider: String, model: String): Int? = runCatching {
+        val providers = JSONObject(settings.readProviderCatalogCache()).optJSONObject("providers") ?: return@runCatching null
+        val models = providers.optJSONObject(provider.lowercase())?.optJSONArray("models") ?: return@runCatching null
+        for (index in 0 until models.length()) {
+            val entry = models.optJSONObject(index) ?: continue
+            if (entry.optString("id") == model) {
+                val context = if (entry.isNull("contextTokens")) 0L else entry.optLong("contextTokens")
+                return@runCatching context.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt()
+            }
+        }
+        null
+    }.getOrNull()
+
+    private fun refreshKnownCatalogModels() {
+        val parsed: Map<String, Set<String>>? = runCatching {
+            val providers = JSONObject(settings.readProviderCatalogCache()).optJSONObject("providers")
+                ?: return@runCatching null
+            buildMap<String, Set<String>> {
+                val keys = providers.keys()
+                while (keys.hasNext()) {
+                    val provider = keys.next().lowercase()
+                    val entry = providers.optJSONObject(provider) ?: continue
+                    if (entry.optLong("refreshed_at") <= 0) continue
+                    val models = entry.optJSONArray("models") ?: continue
+                    put(provider, (0 until models.length()).mapNotNull { models.optJSONObject(it)?.optString("id")?.takeIf(String::isNotBlank) }.toSet())
+                }
+            }
+        }.getOrNull()
+        knownCatalogModels = parsed
+    }
+    /**
+     * Provider error taxonomy (Phase 2). Each kind carries an explicit policy:
+     * [Policy.RETRYABLE] can be retried on the same target, [Policy.FALLBACK]
+     * may try another configured provider, [Policy.FATAL] stops the request.
+     */
     enum class ErrorKind {
+        // --- Configuration / permanent ---
         INVALID_MODEL,
         INVALID_API_KEY,
+        MODEL_NOT_AVAILABLE,
         HTTP_400_BAD_REQUEST,
         HTTP_401_UNAUTHORIZED,
         HTTP_403_FORBIDDEN,
+        INVALID_REQUEST,
+        TOKEN_LIMIT_EXCEEDED,
+        PAYMENT_REQUIRED,
         INSUFFICIENT_CREDITS,
+
+        // --- Quota / rate limiting ---
         DAILY_QUOTA_EXHAUSTED,
         RATE_LIMITED,
+
+        // --- Network / temporary ---
+        SERVER_ERROR,
         PROVIDER_UNAVAILABLE,
         OFFLINE_DEVICE,
         DNS_FAILURE,
@@ -49,10 +121,15 @@ class AIProviderRouter(
         CONNECTION_TIMEOUT,
         READ_TIMEOUT,
         CALL_TIMEOUT,
-        CANCELLED,
+        REQUEST_TIMEOUT,
+        CONNECTION_ERROR,
         NETWORK_ERROR,
         TIMEOUT,
-        MALFORMED_RESPONSE
+        CANCELLED,
+
+        // --- Parsing / unknown ---
+        MALFORMED_RESPONSE,
+        UNKNOWN_ERROR
     }
 
     class ProviderException(
@@ -67,11 +144,26 @@ class AIProviderRouter(
     data class ProviderTarget(
         val provider: String,
         val model: String,
-        val apiKey: String
+        val apiKey: String,
+        /** Non-reversible credential fingerprint (never the key itself). */
+        val credentialId: String = "",
+        val emergencyCredential: Boolean = false
     )
 
     companion object {
         internal const val MAX_RETRIES = 1
+
+        /**
+         * True when trying another configured provider could plausibly succeed.
+         * Malformed requests, cancelled requests and offline devices will fail
+         * everywhere, so they must not cycle through every provider.
+         */
+        internal fun isFallbackEligible(kind: ErrorKind): Boolean = when (kind) {
+            ErrorKind.OFFLINE_DEVICE, ErrorKind.CANCELLED, ErrorKind.INVALID_REQUEST,
+            ErrorKind.TOKEN_LIMIT_EXCEEDED, ErrorKind.HTTP_400_BAD_REQUEST,
+            ErrorKind.MALFORMED_RESPONSE -> false
+            else -> true
+        }
 
         internal fun classifyNetworkFailure(error: IOException, networkAvailable: Boolean): ErrorKind {
             if (!networkAvailable) return ErrorKind.OFFLINE_DEVICE
@@ -87,11 +179,58 @@ class AIProviderRouter(
         internal fun isRetryable(kind: ErrorKind): Boolean = kind in setOf(
             ErrorKind.DNS_FAILURE, ErrorKind.CONNECTION_FAILURE, ErrorKind.CONNECTION_TIMEOUT,
             ErrorKind.READ_TIMEOUT, ErrorKind.CALL_TIMEOUT, ErrorKind.RATE_LIMITED,
-            ErrorKind.PROVIDER_UNAVAILABLE
+            ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR
         )
+
+        internal fun canRetryStreamFailure(hasVisibleText: Boolean, kind: ErrorKind): Boolean =
+            !hasVisibleText && isRetryable(kind)
+
+        internal fun classifyStreamFailureKind(status: Int?, code: String?, type: String?, message: String): ErrorKind {
+            val signature = "${code.orEmpty()} ${type.orEmpty()} $message".lowercase()
+            if (listOf("invalid_api_key", "invalid api key", "api key invalid", "authentication failed").any(signature::contains)) return ErrorKind.INVALID_API_KEY
+            if (status == 401) return ErrorKind.HTTP_401_UNAUTHORIZED
+            if (status == 403) return ErrorKind.HTTP_403_FORBIDDEN
+            if (status == 429) return ErrorKind.RATE_LIMITED
+            if (status != null && status in 500..599) return ErrorKind.PROVIDER_UNAVAILABLE
+            return when {
+                listOf("unauthorized", "authentication").any(signature::contains) -> ErrorKind.INVALID_API_KEY
+                listOf("quota", "resource_exhausted", "rate_limit", "rate limit", "too many requests").any(signature::contains) -> ErrorKind.RATE_LIMITED
+                listOf("model_not_found", "model unavailable", "model is unavailable", "unknown model", "model not found").any(signature::contains) -> ErrorKind.MODEL_NOT_AVAILABLE
+                listOf("context length", "context window", "token limit", "maximum context").any(signature::contains) -> ErrorKind.TOKEN_LIMIT_EXCEEDED
+                listOf("unsupported parameter", "unknown field", "invalid argument").any(signature::contains) -> ErrorKind.INVALID_REQUEST
+                listOf("unavailable", "internal", "server error", "temporarily unavailable").any(signature::contains) -> ErrorKind.PROVIDER_UNAVAILABLE
+                else -> ErrorKind.SERVER_ERROR
+            }
+        }
 
         internal fun retryDelayMs(attempt: Int, jitterMs: Long = Random.nextLong(0L, 251L)): Long =
             minOf(250L * (1L shl attempt.coerceIn(0, 8)), 1_500L) + jitterMs.coerceIn(0L, 250L)
+
+        internal fun parseRetryAfterSeconds(value: String?, nowMs: Long = System.currentTimeMillis()): Long {
+            val raw = value?.trim().orEmpty()
+            raw.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
+            val resetAt = runCatching {
+                java.time.ZonedDateTime.parse(raw, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                    .toInstant().toEpochMilli()
+            }.getOrNull() ?: return 0L
+            return ((resetAt - nowMs) / 1_000L).coerceAtLeast(0L)
+        }
+
+        internal fun classifyRateLimitError(provider: String, message: String, retryAfterSeconds: Long, requestId: String = ""): ProviderException {
+            val lower = message.lowercase()
+            val explicitDaily = listOf("daily", "per-day", "per day", "per 24 hours", "daily quota").any(lower::contains)
+            val explicitShortWindow = listOf("per-minute", "per minute", "per-second", "per second", "tokens/minute", "requests/minute").any(lower::contains)
+            val isDaily = explicitDaily || (retryAfterSeconds > 3_600L && !explicitShortWindow)
+            return if (isDaily) ProviderException(
+                ErrorKind.DAILY_QUOTA_EXHAUSTED,
+                "Daily rate limit/quota reached for $provider ($message). Switch provider or wait for quota reset.",
+                provider, retryAfterSeconds, httpCode = 429, requestId = requestId
+            ) else ProviderException(
+                ErrorKind.RATE_LIMITED,
+                "Rate limited by $provider. Retrying shortly.",
+                provider, retryAfterSeconds, httpCode = 429, requestId = requestId
+            )
+        }
     }
 
     private class AttemptTiming {
@@ -139,7 +278,7 @@ class AIProviderRouter(
         }
         .build()
 
-    private val quotaExhaustedUntil = ConcurrentHashMap<String, Long>()
+    private val targetCooldownUntil = ConcurrentHashMap<String, Long>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
     private val cancelledRequests = ConcurrentHashMap.newKeySet<String>()
 
@@ -147,6 +286,7 @@ class AIProviderRouter(
         if (requestId.isNotBlank()) {
             cancelledRequests.add(requestId)
             activeCalls.remove(requestId)?.cancel()
+            diagnostics?.recordEvent("EVENT", "INFO", "UniversalStreaming", "StreamCancelled", "Provider request cancellation requested", sessionId = requestId, correlationId = requestId, outcome = "cancel_requested")
         }
     }
 
@@ -164,16 +304,15 @@ class AIProviderRouter(
                 ProviderException(ErrorKind.INVALID_MODEL, "Invalid model ID format: '$clean'.", provider)
             )
         }
-        // Reject known invalid patterns
-        val lower = clean.lowercase()
-        if (lower.contains("hydrogen")) {
-            return Result.failure(
-                ProviderException(
-                    ErrorKind.INVALID_MODEL,
-                    "Model '$clean' is not a valid provider model ID. Please select a valid model in Settings.",
-                    provider
-                )
-            )
+        if (provider.lowercase() !in setOf("nvidia", "gemini", "groq", "openrouter", "huggingface", "sambanova", "openai")) {
+            return Result.failure(ProviderException(ErrorKind.INVALID_REQUEST, "Unsupported provider '$provider'.", provider))
+        }
+        if (settings.rootConfig.catalog.enabledModels(provider).none { it.id == clean }) {
+            return Result.failure(ProviderException(
+                ErrorKind.INVALID_MODEL,
+                "Model '$clean' is not enabled in the configured models.json catalog for $provider.",
+                provider
+            ))
         }
         when (provider.lowercase()) {
             "gemini" -> {
@@ -181,7 +320,7 @@ class AIProviderRouter(
                     return Result.failure(
                         ProviderException(
                             ErrorKind.INVALID_MODEL,
-                            "Google Gemini does not accept slashed model IDs ('$clean'). Use format like 'gemini-2.0-flash'.",
+                            "Google Gemini model IDs in models.json must not contain a slash.",
                             provider
                         )
                     )
@@ -192,7 +331,7 @@ class AIProviderRouter(
                     return Result.failure(
                         ProviderException(
                             ErrorKind.INVALID_MODEL,
-                            "OpenAI does not accept '$clean'. Use format like 'gpt-4o-mini'.",
+                            "OpenAI model IDs in models.json must not contain a slash.",
                             provider
                         )
                     )
@@ -203,7 +342,7 @@ class AIProviderRouter(
                     return Result.failure(
                         ProviderException(
                             ErrorKind.INVALID_MODEL,
-                            "OpenRouter requires 'vendor/model' format (e.g. 'google/gemini-2.0-flash-001').",
+                            "OpenRouter model IDs in models.json must include a vendor prefix.",
                             provider
                         )
                     )
@@ -214,36 +353,136 @@ class AIProviderRouter(
         return Result.success(clean)
     }
 
-    fun resolveTargets(): List<ProviderTarget> {
-        val primaryProvider = settings.llmProvider.lowercase()
-        val primaryKey = settings.llmApiKey
-        val primaryModel = settings.effectiveModel()
+    /** Configured model priority, then that provider's credential rounds, then next provider. */
+    fun resolveTargets(task: String = "normal"): List<ProviderTarget> {
+        if (!settings.rootConfig.routerEnabled()) return emptyList()
+        refreshKnownCatalogModels()
+        val catalog = settings.rootConfig.catalog
+        val primaryProvider = settings.rootConfig.primaryProvider(settings.llmProvider)
+        val credentials = catalog.enabledProviderIds().associateWith { creds.eligibleCredentials(it) }
+        return ConfiguredRoutePlanner.plan(catalog, primaryProvider, credentials) { provider ->
+            selector.selectModels(provider, task)
+        }.map { ProviderTarget(it.provider, it.model, it.credential.apiKey, it.credential.id) }
+    }
 
-        val targets = mutableListOf<ProviderTarget>()
-        if (primaryKey.isNotBlank() && !isProviderOnCooldown(primaryProvider)) {
-            targets.add(ProviderTarget(primaryProvider, primaryModel, primaryKey))
+    fun resolveTargets(task: TaskSpec): List<ProviderTarget> {
+        val selectionStartedNanos = System.nanoTime()
+        if (!settings.rootConfig.routerEnabled()) return emptyList()
+        refreshKnownCatalogModels()
+        val catalog = settings.rootConfig.catalog
+        val primaryProvider = settings.rootConfig.primaryProvider(settings.llmProvider)
+        val credentialMap = catalog.enabledProviderIds().associateWith { provider ->
+            creds.eligibleCredentials(provider).take(1)
         }
-
-        if (settings.fallbackProvidersEnabled) {
-            val fallbacks = listOf("gemini", "groq", "openai", "openrouter")
-                .filter { it != primaryProvider }
-            for (fb in fallbacks) {
-                val fbKey = settings.secureStorage.getSecret("llm_api_key_$fb")
-                if (fbKey.isNotBlank() && !isProviderOnCooldown(fb)) {
-                    targets.add(ProviderTarget(fb, settings.defaultModelForProvider(fb), fbKey))
-                }
-            }
+        val targets = ConfiguredRoutePlanner.plan(catalog, primaryProvider, credentialMap) { provider ->
+            selector.selectModels(provider, task)
+        }.filter { quotaManager.isEligible(it.provider, it.model, it.credential.id) }
+            .map { ProviderTarget(it.provider, it.model, it.credential.apiKey, it.credential.id) }
+        runCatching {
+            diagnostics?.recordEvent("EVENT", "INFO", "AIProviderRouter", "RouteCandidatesResolved",
+                "Configured role candidates resolved", metadata = JSONObject().put("role", task.primaryRole.name)
+                    .put("candidateCount", targets.size).put("providerOrder", catalog.routing.providerPriority)
+                    .put("selectionMs", (System.nanoTime() - selectionStartedNanos) / 1_000_000L)
+                    .put("selected", targets.map { "${it.provider}/${it.model}" }).toString(), outcome = "resolved")
         }
         return targets
     }
 
-    fun isQuotaExhausted(provider: String): Boolean {
-        val until = quotaExhaustedUntil[provider.lowercase()] ?: return false
-        if (System.currentTimeMillis() >= until) {
-            quotaExhaustedUntil.remove(provider.lowercase())
-            return false
+    /** Emergency credentials form a final route phase and never load-balance normal requests. */
+    fun resolveEmergencyTargets(task: TaskSpec): List<ProviderTarget> {
+        refreshKnownCatalogModels()
+        val catalog = settings.rootConfig.catalog
+        val order = (catalog.routing.providerPriority + catalog.routing.fallbackOrder + catalog.enabledProviderIds()).distinct()
+        return order.flatMap { provider ->
+            if (catalog.providers[provider]?.enabled != true) return@flatMap emptyList()
+            val credential = creds.emergencyCredentialFor(provider) ?: return@flatMap emptyList()
+            selector.selectModels(provider, task).filter { quotaManager.isEligible(provider, it.id, credential.id) }
+                .map { ProviderTarget(provider, it.id, credential.apiKey, credential.id, emergencyCredential = true) }
         }
-        return true
+    }
+
+    /**
+     * Record a target attempt outcome so later requests rotate away from a bad
+     * credential/model. Credential errors cool only that credential; model
+     * errors cool only that model. `kind == null` means success.
+     */
+    fun onTargetResult(target: ProviderTarget, kind: ErrorKind?, retryAfterSeconds: Long = 0L) {
+        val targetKey = targetKey(target)
+        if (kind == null) {
+            creds.markSuccess(target.credentialId)
+            quotaManager.recordSuccess(target.provider, target.model, target.credentialId)
+            targetCooldownUntil.remove(targetKey)
+            return
+        }
+        if (kind == ErrorKind.RATE_LIMITED || kind == ErrorKind.DAILY_QUOTA_EXHAUSTED) {
+            quotaManager.recordRateLimit(target.provider, target.model, target.credentialId, retryAfterSeconds)
+            runCatching {
+                diagnostics?.recordEvent("EVENT", "WARNING", "QuotaManager", "ProviderQuotaCooldown",
+                    "A model and credential route entered quota cooldown",
+                    metadata = JSONObject().put("provider", target.provider).put("model", target.model)
+                        .put("credentialClass", if (target.emergencyCredential) "emergency" else "primary")
+                        .put("retryAfterSeconds", retryAfterSeconds.coerceAtLeast(0)).toString(),
+                    outcome = "cooldown")
+            }
+        }
+        if (kind in setOf(ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR)) {
+            setProviderCooldown(target.provider, if (retryAfterSeconds in 1..300) retryAfterSeconds * 1_000L else 15_000L)
+        }
+        when (kind) {
+            ErrorKind.INVALID_MODEL, ErrorKind.MODEL_NOT_AVAILABLE ->
+                selector.markModelFailed(target.provider, target.model)
+            ErrorKind.INVALID_API_KEY, ErrorKind.HTTP_401_UNAUTHORIZED,
+            ErrorKind.HTTP_403_FORBIDDEN, ErrorKind.PAYMENT_REQUIRED,
+            ErrorKind.DAILY_QUOTA_EXHAUSTED -> creds.markFailure(target.credentialId, kind, retryAfterSeconds)
+            else -> {
+                val duration = when (kind) {
+                    ErrorKind.RATE_LIMITED -> if (retryAfterSeconds in 1..120) retryAfterSeconds * 1_000L else 20_000L
+                    ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR -> 15_000L
+                    ErrorKind.DNS_FAILURE, ErrorKind.CONNECTION_FAILURE, ErrorKind.CONNECTION_ERROR,
+                    ErrorKind.CONNECTION_TIMEOUT, ErrorKind.READ_TIMEOUT, ErrorKind.CALL_TIMEOUT,
+                    ErrorKind.REQUEST_TIMEOUT, ErrorKind.TIMEOUT, ErrorKind.NETWORK_ERROR -> 8_000L
+                    else -> 0L
+                }
+                if (duration > 0L) targetCooldownUntil[targetKey] = System.currentTimeMillis() + duration
+                if (duration > 0L) runCatching {
+                    diagnostics?.recordEvent(
+                        "EVENT", "WARNING", "AIProviderRouter", "ProviderTargetCooldown",
+                        "A configured provider target entered temporary cooldown",
+                        metadata = JSONObject().put("provider", target.provider).put("model", target.model)
+                            .put("errorKind", kind.name).put("cooldownMs", duration).toString()
+                    )
+                }
+            }
+        }
+    }
+
+    /** Re-check cooldowns immediately before each attempt; route lists can be stale. */
+    fun isTargetEligible(target: ProviderTarget): Boolean {
+        if (isProviderOnCooldown(target.provider) || creds.isOnCooldown(target.credentialId) || selector.isModelCooling(target.provider, target.model) ||
+            !quotaManager.isEligible(target.provider, target.model, target.credentialId)) return false
+        val until = targetCooldownUntil[targetKey(target)] ?: return true
+        if (System.currentTimeMillis() >= until) {
+            targetCooldownUntil.remove(targetKey(target), until)
+            return true
+        }
+        return false
+    }
+
+    private fun targetKey(target: ProviderTarget) =
+        "${target.provider.lowercase()}|${target.model}|${target.credentialId}"
+
+    internal fun observeQuotaHeaders(provider: String, model: String, credentialId: String, headers: Map<String, String>) =
+        quotaManager.observeHeaders(provider, model, credentialId, headers)
+
+    internal fun catalogApiKey(provider: String): String = creds.credentialsFor(provider).firstOrNull()?.apiKey.orEmpty()
+
+    fun isQuotaExhausted(provider: String): Boolean {
+        val models = settings.rootConfig.catalog.enabledModels(provider).map { it.id }
+        val credentials = creds.credentialsFor(provider)
+        if (models.isEmpty() || credentials.isEmpty()) return false
+        return models.all { model -> credentials.all { credential ->
+            !quotaManager.isEligible(provider, model, credential.id)
+        } }
     }
 
     private val providerCooldownUntil = ConcurrentHashMap<String, Long>()
@@ -261,19 +500,26 @@ class AIProviderRouter(
         providerCooldownUntil[provider.lowercase()] = System.currentTimeMillis() + cooldownMs
     }
 
+    /**
+     * Resolve the request endpoint.
+     *
+     * `models.json` is the only endpoint source. Gemini uses its native
+     * generateContent endpoint; other listed providers use its compatible API.
+     */
     fun endpointFor(provider: String, model: String, apiKey: String): String {
-        return when (provider.lowercase()) {
-            "gemini" -> "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
-            "groq" -> "https://api.groq.com/openai/v1/chat/completions"
-            "openrouter" -> "https://openrouter.ai/api/v1/chat/completions"
-            "openai" -> "https://api.openai.com/v1/chat/completions"
-            else -> throw ProviderException(ErrorKind.INVALID_MODEL, "Unsupported AI provider: $provider", provider)
-        }
+        val id = provider.lowercase()
+        val definition = settings.rootConfig.catalog.providers[id]
+            ?: throw ProviderException(ErrorKind.INVALID_REQUEST, "Provider '$provider' is not configured in models.json.", provider)
+        if (!definition.enabled) throw ProviderException(ErrorKind.INVALID_REQUEST, "Provider '$provider' is disabled in models.json.", provider)
+        val base = definition.baseUrl.trim().trimEnd('/')
+        if (base.isBlank()) throw ProviderException(ErrorKind.INVALID_REQUEST, "No endpoint is configured for $provider in models.json.", provider)
+        val apiFamily = definition.models.firstOrNull { it.id == model }?.apiFamily.orEmpty()
+        return ProviderStreamingTransport.endpoint(id, base, model, apiFamily)
     }
 
     fun headersFor(provider: String, apiKey: String): Map<String, String> {
         return when (provider.lowercase()) {
-            "gemini" -> emptyMap()
+            "gemini" -> mapOf("x-goog-api-key" to apiKey)
             "openrouter" -> mapOf(
                 "Authorization" to "Bearer $apiKey",
                 "HTTP-Referer" to "https://syna.assistant.local",
@@ -292,7 +538,10 @@ class AIProviderRouter(
         onAttemptFailure: ((ErrorKind, Boolean) -> Unit)? = null,
         requestId: String = "",
         requestDeadlineNanos: Long = Long.MAX_VALUE,
-        onAttemptMetrics: ((durationMs: Long, dnsMs: Long?, connectMs: Long?, errorKind: ErrorKind?, retrying: Boolean) -> Unit)? = null
+        onAttemptMetrics: ((durationMs: Long, dnsMs: Long?, connectMs: Long?, errorKind: ErrorKind?, retrying: Boolean) -> Unit)? = null,
+        onTextDelta: ((String) -> Unit)? = null,
+        onStreamReset: (() -> Unit)? = null,
+        credentialId: String = ""
     ): Result<JSONObject> {
         if (requestId.isNotBlank() && requestId in cancelledRequests) return Result.failure(
             ProviderException(ErrorKind.CANCELLED, "Request cancelled.", provider, requestId = requestId)
@@ -301,17 +550,44 @@ class AIProviderRouter(
             return Result.failure(ProviderException(ErrorKind.OFFLINE_DEVICE,
                 "This device has no active internet connection. Reconnect and retry.", provider, requestId = requestId))
         }
-        if (isQuotaExhausted(provider)) {
+        val requestModel = payload.optString("model").ifBlank {
+            if (provider.equals("gemini", true)) url.substringAfter("/models/", "").substringBefore(':') else ""
+        }
+        if (provider.equals("openrouter", true)) {
+            val definition = settings.rootConfig.catalog.providers["openrouter"]
+                ?.models?.firstOrNull { it.id == requestModel }
+            if (!OpenRouterFreeOnlyPolicy.isAllowed(provider, requestModel, definition)) {
+                runCatching {
+                    diagnostics?.recordEvent(
+                        "EVENT", "WARNING", "AIProviderRouter", "OpenRouterModelBlocked",
+                        "OpenRouter request rejected by the free-only policy",
+                        metadata = JSONObject().put("provider", "openrouter")
+                            .put("model", requestModel.ifBlank { "missing" })
+                            .put("reason", "model is not in the verified zero-price allowlist").toString(),
+                        sessionId = requestId, correlationId = requestId
+                    )
+                }
+                return Result.failure(ProviderException(
+                    ErrorKind.INVALID_REQUEST,
+                    "OpenRouter free-only policy blocked this model because its exact identity and zero pricing are not verified.",
+                    provider, requestId = requestId
+                ))
+            }
+        }
+        if (requestModel.isNotBlank() && credentialId.isNotBlank() &&
+            !quotaManager.isEligible(provider, requestModel, credentialId)) {
             return Result.failure(
                 ProviderException(
                     ErrorKind.DAILY_QUOTA_EXHAUSTED,
-                    "Daily quota exhausted for $provider. Please switch provider or try again later.",
-                    provider
+                    "Configured quota state says this $provider model and credential are cooling down.",
+                    provider,
+                    requestId = requestId
                 )
             )
         }
 
         var attempt = 0
+        var visibleOutputDelivered = false
         val retryLimit = maxRetries.coerceIn(0, MAX_RETRIES)
         while (true) {
             if (requestId.isNotBlank() && requestId in cancelledRequests) return Result.failure(
@@ -325,8 +601,21 @@ class AIProviderRouter(
             }
             val timing = AttemptTiming()
             val attemptStarted = System.nanoTime()
-            val res = executeSinglePost(provider, url, payload, headers, timing, requestId,
-                minOf(18_000L, (remainingNanos / 1_000_000L).coerceAtLeast(1L)))
+            val modelId = if (provider.equals("gemini", true)) url.substringAfter("/models/").substringBefore(":") else payload.optString("model")
+            val selectedModel = settings.rootConfig.catalog.enabledModels(provider).firstOrNull { it.id == modelId }
+            val streaming = onTextDelta != null && selectedModel?.capabilities?.streaming == true &&
+                (!payload.has("tools") || selectedModel.capabilities.streamingTools)
+            val perCallLimitMs = if (streaming) 90_000L else 18_000L
+            val deltaCallback: ((String) -> Unit)? = if (streaming) ({ delta ->
+                if (delta.isNotEmpty()) visibleOutputDelivered = true
+                onTextDelta?.invoke(delta)
+            }) else null
+            val res = if (streaming) executeStreamingPost(
+                provider, url, payload, headers, timing, requestId,
+                minOf(perCallLimitMs, (remainingNanos / 1_000_000L).coerceAtLeast(1L)),
+                deltaCallback!!, onStreamReset, modelId, credentialId
+            ) else executeSinglePost(provider, url, payload, headers, timing, requestId,
+                minOf(perCallLimitMs, (remainingNanos / 1_000_000L).coerceAtLeast(1L)), modelId, credentialId)
             if (res.isSuccess) {
                 onAttemptMetrics?.invoke(
                     (System.nanoTime() - attemptStarted) / 1_000_000L,
@@ -339,7 +628,7 @@ class AIProviderRouter(
             }
 
             val ex = res.exceptionOrNull() as? ProviderException
-            val shouldRetry = ex != null && isRetryable(ex.kind) && attempt < retryLimit &&
+            val shouldRetry = ex != null && canRetryStreamFailure(visibleOutputDelivered, ex.kind) && attempt < retryLimit &&
                 (ex.kind != ErrorKind.RATE_LIMITED || ex.retryAfterSeconds in 0..2) &&
                 requestDeadlineNanos - System.nanoTime() > 300_000_000L
             onAttemptMetrics?.invoke(
@@ -366,18 +655,6 @@ class AIProviderRouter(
                         sessionId = requestId,
                         correlationId = requestId
                     )
-                    // Set cooldown for non-retryable provider failures
-                    when (ex.kind) {
-                        ErrorKind.INVALID_API_KEY,
-                        ErrorKind.INSUFFICIENT_CREDITS,
-                        ErrorKind.INVALID_MODEL, ErrorKind.HTTP_401_UNAUTHORIZED,
-                        ErrorKind.HTTP_403_FORBIDDEN -> {
-                            setProviderCooldown(provider, 30_000) // 30 second cooldown
-                        }
-                        else -> {
-                            // No cooldown for retryable errors
-                        }
-                    }
                 }
                 return res
             }
@@ -385,6 +662,15 @@ class AIProviderRouter(
             val waitMs = if (ex!!.kind == ErrorKind.RATE_LIMITED && ex.retryAfterSeconds in 1..2) {
                 ex.retryAfterSeconds * 1_000L
             } else retryDelayMs(attempt)
+            runCatching {
+                diagnostics?.recordEvent(
+                    "EVENT", "INFO", "AIProviderRouter", "ProviderRetryScheduled",
+                    "A bounded provider retry was scheduled",
+                    metadata = JSONObject().put("provider", provider).put("errorKind", ex.kind.name)
+                        .put("attempt", attempt + 1).put("waitMs", waitMs).toString(),
+                    sessionId = requestId, correlationId = requestId
+                )
+            }
             try {
                 Thread.sleep(waitMs)
             } catch (_: InterruptedException) {
@@ -395,6 +681,78 @@ class AIProviderRouter(
         }
     }
 
+    private fun executeStreamingPost(
+        provider: String,
+        url: String,
+        payload: JSONObject,
+        headers: Map<String, String>,
+        timing: AttemptTiming,
+        requestId: String,
+        callTimeoutMs: Long,
+        onTextDelta: (String) -> Unit,
+        onStreamReset: (() -> Unit)?,
+        modelId: String,
+        credentialId: String
+    ): Result<JSONObject> = try {
+        val streamStartNanos = System.nanoTime()
+        val apiFamily = settings.rootConfig.catalog.providers[provider.lowercase()]?.models
+            ?.firstOrNull { it.id == modelId }?.apiFamily.orEmpty()
+        val request = ProviderStreamingTransport.buildRequest(provider, url, payload, headers, apiFamily)
+            .newBuilder().tag(AttemptTiming::class.java, timing).build()
+        val call = client.newCall(request).also { it.timeout().timeout(callTimeoutMs, NANOSECONDS) }
+        if (requestId.isNotBlank()) activeCalls[requestId] = call
+        try {
+            call.execute().use { response ->
+                observeQuotaHeaders(provider, modelId, credentialId, response.headers.toMultimap().mapValues { it.value.firstOrNull().orEmpty() })
+                if (!response.isSuccessful) {
+                    val body = response.body?.string().orEmpty()
+                    return Result.failure(classifyHttpError(provider, response.code, body, response.header("Retry-After"), requestId))
+                }
+                val body = response.body ?: return Result.failure(ProviderException(ErrorKind.MALFORMED_RESPONSE, "Empty streaming response from $provider.", provider, requestId = requestId))
+                diagnostics?.recordEvent("EVENT", "INFO", "UniversalStreaming", "StreamStarted", "Provider response stream opened", metadata = JSONObject().put("provider", provider).toString(), sessionId = requestId, correlationId = requestId)
+                var firstTextRecorded = false
+                var eventCount = 0
+                val json = ProviderStreamingTransport.read(
+                    body.byteStream(), provider, requestId,
+                    isCancelled = { requestId.isNotBlank() && requestId in cancelledRequests },
+                    onToolCallsCompleted = { onStreamReset?.invoke() },
+                    apiFamily = apiFamily
+                ) { event ->
+                    eventCount++
+                    if (event is StreamEvent.TextDelta) {
+                        if (!firstTextRecorded) {
+                            firstTextRecorded = true
+                            diagnostics?.recordEvent("PERFORMANCE", "INFO", "UniversalStreaming", "FirstTextDelta", "First provider text delta received", metadata = JSONObject().put("provider", provider).put("firstTextMs", (System.nanoTime() - streamStartNanos) / 1_000_000L).toString(), sessionId = requestId, correlationId = requestId)
+                        }
+                        onTextDelta(event.text)
+                    }
+                }
+                extractUsage(provider, json)
+                diagnostics?.recordEvent("PERFORMANCE", "INFO", "UniversalStreaming", "StreamCompleted", "Provider stream completed", metadata = JSONObject().put("provider", provider).put("normalizedEventCount", eventCount).put("totalStreamMs", (System.nanoTime() - streamStartNanos) / 1_000_000L).toString(), sessionId = requestId, correlationId = requestId)
+                Result.success(json)
+            }
+        } finally { if (requestId.isNotBlank()) activeCalls.remove(requestId, call) }
+    } catch (e: ProviderStreamFailure) {
+        val kind = classifyStreamFailureKind(e.status, e.code, e.type, e.message.orEmpty())
+        Result.failure(ProviderException(kind,
+            "$provider stream failed: ${PrivacyController.sanitizeForLogs(e.message.orEmpty())}", provider, requestId = requestId))
+    } catch (e: java.io.EOFException) {
+        Result.failure(ProviderException(ErrorKind.MALFORMED_RESPONSE,
+            "$provider stream ended before its documented terminal event.", provider, requestId = requestId))
+    } catch (e: UnknownHostException) {
+        timing.finishPending(); Result.failure(ProviderException(ErrorKind.DNS_FAILURE, "DNS could not resolve ${runCatching { url.toHttpUrl().host }.getOrDefault("provider host") }.", provider, requestId = requestId))
+    } catch (e: SocketTimeoutException) {
+        timing.finishPending(); Result.failure(ProviderException(ErrorKind.READ_TIMEOUT, "$provider stream timed out.", provider, requestId = requestId))
+    } catch (e: InterruptedIOException) {
+        timing.finishPending(); Result.failure(ProviderException(if (requestId in cancelledRequests) ErrorKind.CANCELLED else ErrorKind.CALL_TIMEOUT,
+            if (requestId in cancelledRequests) "Request cancelled." else "$provider stream timed out.", provider, requestId = requestId))
+    } catch (e: IOException) {
+        timing.finishPending(); Result.failure(ProviderException(classifyNetworkFailure(e, networkAvailable()),
+            "Network error while streaming from $provider.", provider, requestId = requestId))
+    } catch (e: Exception) {
+        Result.failure(ProviderException(ErrorKind.MALFORMED_RESPONSE, "Could not parse $provider streaming response: ${PrivacyController.sanitizeForLogs(e.message.orEmpty())}", provider, requestId = requestId))
+    }
+
     private fun executeSinglePost(
         provider: String,
         url: String,
@@ -402,28 +760,39 @@ class AIProviderRouter(
         headers: Map<String, String>,
         timing: AttemptTiming,
         requestId: String,
-        callTimeoutMs: Long
+        callTimeoutMs: Long,
+        modelId: String,
+        credentialId: String
     ): Result<JSONObject> {
         return try {
+            val apiFamily = settings.rootConfig.catalog.providers[provider.lowercase()]?.models
+                ?.firstOrNull { it.id == modelId }?.apiFamily.orEmpty()
+            val requestPayload = if (provider.equals("opencode_zen", true) && apiFamily.equals("responses", true)) {
+                OpenCodeResponsesProtocol.toRequest(payload)
+            } else payload
             val builder = Request.Builder()
                 .url(url)
                 .tag(AttemptTiming::class.java, timing)
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .post(requestPayload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             headers.forEach { (k, v) -> builder.addHeader(k, v) }
 
             val call = client.newCall(builder.build())
             call.timeout().timeout(callTimeoutMs, NANOSECONDS)
             if (requestId.isNotBlank()) activeCalls[requestId] = call
             try { call.execute().use { resp ->
+                observeQuotaHeaders(provider, modelId, credentialId, resp.headers.toMultimap().mapValues { it.value.firstOrNull().orEmpty() })
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     return Result.failure(classifyHttpError(provider, resp.code, bodyStr, resp.header("Retry-After"), requestId))
                 }
-                val json = runCatching { JSONObject(bodyStr) }.getOrElse {
+                val rawJson = runCatching { JSONObject(bodyStr) }.getOrElse {
                     return Result.failure(
                         ProviderException(ErrorKind.MALFORMED_RESPONSE, "Invalid JSON response from $provider.", provider)
                     )
                 }
+                val json = if (provider.equals("opencode_zen", true) && apiFamily.equals("responses", true)) {
+                    OpenCodeResponsesProtocol.normalizeResponse(rawJson)
+                } else rawJson
                 extractUsage(provider, json)
                 Result.success(json)
             } } finally {
@@ -479,7 +848,7 @@ class AIProviderRouter(
 
         val safeMessage = PrivacyController.sanitizeForLogs(rawMessage)
         val lower = safeMessage.lowercase()
-        val retryAfter = retryAfterHeader?.toLongOrNull() ?: 0L
+        val retryAfter = parseRetryAfterSeconds(retryAfterHeader)
 
         val invalidKeyInBody = (lower.contains("api key") || lower.contains("apikey") || lower.contains("credential")) &&
             (lower.contains("invalid") || lower.contains("incorrect") || lower.contains("malformed") || lower.contains("not valid"))
@@ -505,10 +874,25 @@ class AIProviderRouter(
                 provider, httpCode = code, requestId = requestId
             )
             400, 404 -> {
+                val tokenLimit = (lower.contains("token") || lower.contains("context window")) &&
+                    listOf("limit", "maximum", "too long", "exceed").any(lower::contains)
+                if (tokenLimit) return ProviderException(
+                    ErrorKind.TOKEN_LIMIT_EXCEEDED,
+                    "$provider rejected the request because its configured context or token limit was exceeded.",
+                    provider, httpCode = code, requestId = requestId
+                )
+                val unsupportedParameter = listOf("unsupported parameter", "unknown field", "unknown parameter", "invalid argument")
+                    .any(lower::contains)
+                if (code == 400 && unsupportedParameter) return ProviderException(
+                    ErrorKind.INVALID_REQUEST,
+                    "$provider rejected an unsupported request parameter: $safeMessage",
+                    provider, httpCode = code, requestId = requestId
+                )
                 val identifiesInvalidModel = lower.contains("model") &&
-                    (lower.contains("not found") || lower.contains("invalid") || lower.contains("unsupported") || lower.contains("unknown"))
+                    (lower.contains("not found") || lower.contains("invalid") || lower.contains("unsupported") || lower.contains("unknown") || lower.contains("unavailable"))
                 if (identifiesInvalidModel) {
-                    ProviderException(ErrorKind.INVALID_MODEL, "Invalid model for $provider: $safeMessage", provider, httpCode = code, requestId = requestId)
+                    val kind = if (lower.contains("unavailable") || lower.contains("not available")) ErrorKind.MODEL_NOT_AVAILABLE else ErrorKind.INVALID_MODEL
+                    ProviderException(kind, "Model is unavailable for $provider: $safeMessage", provider, httpCode = code, requestId = requestId)
                 } else if (code == 400) {
                     ProviderException(ErrorKind.HTTP_400_BAD_REQUEST, "$provider rejected the request (HTTP 400): $safeMessage", provider, httpCode = code, requestId = requestId)
                 } else {
@@ -516,30 +900,7 @@ class AIProviderRouter(
                 }
             }
             429 -> {
-                val isDaily = lower.contains("daily") ||
-                    lower.contains("per-day") ||
-                    lower.contains("quota") ||
-                    retryAfter > 3600L
-                if (isDaily) {
-                    quotaExhaustedUntil[provider.lowercase()] = System.currentTimeMillis() + 15 * 60_000L
-                    ProviderException(
-                        ErrorKind.DAILY_QUOTA_EXHAUSTED,
-                        "Daily rate limit/quota reached for $provider ($safeMessage). Switch provider or wait for quota reset.",
-                        provider,
-                        retryAfter,
-                        httpCode = code,
-                        requestId = requestId
-                    )
-                } else {
-                    ProviderException(
-                        ErrorKind.RATE_LIMITED,
-                        "Rate limited by $provider. Retrying shortly.",
-                        provider,
-                        retryAfter,
-                        httpCode = code,
-                        requestId = requestId
-                    )
-                }
+                classifyRateLimitError(provider, safeMessage, retryAfter, requestId)
             }
             in 500..599 -> ProviderException(
                 ErrorKind.PROVIDER_UNAVAILABLE,

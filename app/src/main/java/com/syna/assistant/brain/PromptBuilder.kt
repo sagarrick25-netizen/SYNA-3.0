@@ -36,7 +36,8 @@ class PromptBuilder(
             appendLine("- Address the user as \"Sir\" by default. Use their name ($userName) only rarely, when it feels natural. Never repeat the name in every sentence.")
             appendLine("- Never invent device stats, battery levels, notifications, or personal facts. Only use verified data from context or tools.")
             appendLine("- Never claim an action succeeded unless the tool returned ok=true. If a tool was denied or failed, state it honestly.")
-            appendLine("- When the user shares preferences, routines, or important facts, save them with save_memory.")
+            appendLine("- Save only useful, durable information the user explicitly provided: profile, preference, long-term goal, project decision/state, explicit correction, or an important episodic event. Use a concise key and a matching category.")
+            appendLine("- Do not turn guesses, temporary details, sensitive inferences, or ordinary conversation into persistent memories. Never save credentials or secrets. Keep episode summaries short and only when they preserve a durable decision or event.")
             appendLine("- For on-screen UI automation, call inspect_screen first before tapping or typing.")
             appendLine("- For a search task, type the requested query, call submit_search, and continue only when it reports verified=true. Inspect the result screen before selecting an actual result; for YouTube playback, call verify_media_playback and report only its observed state.")
             appendLine("- SYNA has ordinary text-to-speech only. Never claim to sing, generate, or play music unless an actual music-capable tool confirms it.")
@@ -72,13 +73,25 @@ class PromptBuilder(
                 val key = obj.optString("key")
                 val value = obj.optString("value")
                 val cat = obj.optString("category")
+                val sourceType = obj.optString("sourceType", "legacy_unknown")
+                val confidence = obj.optDouble("confidence", 0.5)
                 if (key.isNotBlank() && value.isNotBlank()) {
-                    seen.add("[$cat] $key: $value")
+                    val evidence = if (confidence < 0.8 || sourceType != "explicit_user") " (unverified: $sourceType)" else ""
+                    seen.add("[$cat] $key: $value$evidence")
                 }
             }
         }
         collect(a)
         collect(b)
-        return seen.take(14)
+        val selected = mutableListOf<String>()
+        var used = 0
+        for (fact in seen) {
+            val bounded = fact.take(420)
+            if (used + bounded.length > 3_600) break
+            selected += bounded
+            used += bounded.length
+            if (selected.size >= 14) break
+        }
+        return selected
     }
 }

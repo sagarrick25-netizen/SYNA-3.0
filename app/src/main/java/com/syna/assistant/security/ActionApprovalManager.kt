@@ -48,6 +48,7 @@ class ActionApprovalManager(
          */
         val TASK_ORDINARY = setOf(
             "open_app",
+            "toggle_flashlight",
             "tap_ui_text",
             "tap_coordinates",
             "type_text",

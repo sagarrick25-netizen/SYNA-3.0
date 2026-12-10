@@ -10,6 +10,26 @@ class MemoryManager(
     val central: CentralMemory,
     val cloudSync: CloudMemorySync
 ) {
+    /**
+     * Background-safe consolidation of a user's turn. Only explicit fact-shaped statements are
+     * promoted; assistant prose and uncertain conversation remain ordinary chat history.
+     */
+    fun consolidateUserTurn(userText: String, sourceRef: String): Int {
+        val result = MemoryConsolidationPipeline(
+            save = { fact, ref -> central.saveFact(
+                    category = fact.category,
+                    key = fact.key,
+                    value = fact.value,
+                    importance = fact.importance,
+                    sourceType = fact.sourceType,
+                    sourceRef = ref,
+                    confidence = fact.confidence
+                ) },
+            onFailure = { central.recordConsolidationFailure(it) }
+        ).run(userText, sourceRef)
+        return result.saved
+    }
+
     fun listFacts(query: String = "", limit: Int = 60): JSONArray = central.searchFacts(query, limit)
 
     fun saveOrUpdateFact(
@@ -17,15 +37,22 @@ class MemoryManager(
         key: String,
         value: String,
         importance: Int = 5,
-        pinned: Boolean = false
+        pinned: Boolean = false,
+        sourceType: String = "explicit_user",
+        sourceRef: String = "",
+        confidence: Double = 1.0
     ): JSONObject {
         val cleanKey = key.trim()
         val cleanVal = value.trim()
         if (cleanKey.isEmpty() || cleanVal.isEmpty()) {
             return JSONObject().put("ok", false).put("error", "Key and value are required")
         }
-        central.saveFact(category, cleanKey, cleanVal, importance, pinned)
-        return JSONObject().put("ok", true).put("key", cleanKey)
+        if (MemoryStoragePolicy.appearsToContainSecret("$cleanKey\n$cleanVal")) {
+            return JSONObject().put("ok", false).put("error", "Credential-like content cannot be saved as memory")
+        }
+        val saved = central.saveFact(category, cleanKey, cleanVal, importance, pinned, sourceType, sourceRef, confidence)
+        return if (saved) JSONObject().put("ok", true).put("key", cleanKey)
+        else JSONObject().put("ok", false).put("error", "Memory was not saved; check storage budget or diagnostics")
     }
 
     fun deleteFact(key: String): JSONObject {

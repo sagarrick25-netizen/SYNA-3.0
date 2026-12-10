@@ -1,6 +1,41 @@
+import org.gradle.api.tasks.PathSensitivity
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// ---------------------------------------------------------------------------
+// Root configuration packaging
+// ---------------------------------------------------------------------------
+// Copies only the non-secret provider/model catalog into APK assets.
+// Provider credentials are imported at runtime into Android Keystore-backed storage.
+// ---------------------------------------------------------------------------
+val synaRootDir: File = rootProject.projectDir
+val synaGeneratedAssets = layout.buildDirectory.dir("generated/synaConfig/assets")
+
+val generateSynaConfig = tasks.register("generateSynaConfig") {
+    group = "syna"
+    description = "Packages only root models.json into generated APK assets."
+    val modelsFile = synaRootDir.resolve("models.json")
+    inputs.file(modelsFile).optional().withPathSensitivity(PathSensitivity.NONE)
+    outputs.dir(synaGeneratedAssets)
+    doLast {
+        val outDir = synaGeneratedAssets.get().asFile
+        outDir.mkdirs()
+        // Remove only the obsolete generated credential asset left by older builds.
+        outDir.resolve("syna.env").takeIf { it.isFile }?.delete()
+        if (modelsFile.isFile) {
+            modelsFile.copyTo(outDir.resolve("models.json"), overwrite = true)
+        } else {
+            outDir.resolve("models.json").writeText("{}")
+            logger.lifecycle("generateSynaConfig: no root models.json found - packaging an empty catalog")
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(generateSynaConfig)
 }
 
 android {
@@ -11,8 +46,8 @@ android {
         applicationId = "com.syna.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "3.1.3"
+        versionCode = 6
+        versionName = "3.1.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -93,6 +128,12 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(synaGeneratedAssets)
+        }
     }
 }
 

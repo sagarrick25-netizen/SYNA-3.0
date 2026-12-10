@@ -1,0 +1,22 @@
+# Provider Streaming Protocol Audit
+
+Checked 2026-12-08 against official provider documentation. Streaming is enabled only per exact catalog model through `capabilities.streaming`; model availability, tool support, and pricing are not inferred.
+
+| Provider | Documented endpoint and auth | Stream framing / text | Termination and caveats |
+|---|---|---|---|
+| Gemini | `POST /v1beta/models/{model}:streamGenerateContent`; `x-goog-api-key` | `alt=sse`; JSON `candidates[].content.parts[].text` | Candidate `finishReason`; native `functionCall` parts and `usageMetadata` when present. No `[DONE]` assumed. See [Generate content API](https://ai.google.dev/api/generate-content) and [text generation](https://ai.google.dev/gemini-api/docs/text-generation). |
+| NVIDIA NIM | `POST https://integrate.api.nvidia.com/v1/chat/completions`; Bearer | `stream:true`; data-only SSE, Chat Completions `choices[].delta` | Current NIM references document `data: [DONE]`; selected model features vary. Tool-call deltas and reasoning fields are model-specific. See [NIM LLM APIs](https://docs.api.nvidia.com/nim/reference/llm-apis) and [NIM chat completion reference](https://docs.api.nvidia.com/nim/reference/nvidia-nvidia-nemotron-nano-9b-v2-infer). |
+| Groq | `POST https://api.groq.com/openai/v1/chat/completions`; Bearer | `stream:true`; data-only SSE `choices[].delta` | `[DONE]`; chat reference documents partial deltas and `stream_options`. Model support is not universal. See [Text generation](https://console.groq.com/docs/text-chat) and [API reference](https://console.groq.com/docs/api-reference). |
+| SambaNova | `POST https://api.sambanova.ai/v1/chat/completions`; Bearer | `stream:true`; API reference describes partial message deltas in data-only SSE | Endpoint reference specifies `[DONE]`; a separate response prose mentions `response.completed`, so this terminal-format documentation is not fully consistent. Adapter follows the explicit `stream` field's `[DONE]` description; real model testing remains needed. See [Create chat completion](https://docs.sambanova.ai/docs/api-reference/chat-completions/create-chat-based-completion). |
+| OpenRouter | Chat Completions endpoint from the configured catalog URL; Bearer; optional attribution headers | `stream:true`; data-only SSE `choices[].delta.content` | Chat Completions ends `[DONE]`; may send an extra usage chunk and can report an in-band error after HTTP 200. The separate Responses API has different event names and is not used by SYNA's current configured endpoint. See [Streaming](https://openrouter.ai/docs/api/reference/streaming) and [Chat completion API](https://openrouter.ai/docs/api/api-reference/chat/create). |
+| Hugging Face Inference Providers | `POST https://router.huggingface.co/v1/chat/completions`; Bearer token with Inference Providers permission | `stream:true`; SSE Chat Completions `choices[].delta` | Documented `stream_options.include_usage` usage frame may occur before `[DONE]`. Provider and model capability varies. See [Chat Completion](https://huggingface.co/docs/inference-providers/en/tasks/chat-completion). |
+
+## Implemented behavior and limits
+
+- Gemini has a separate native candidate/parts adapter. The other five adapters share only the documented Chat Completions delta shape; provider identities remain distinct.
+- The SSE reader uses a UTF-8 reader across network read boundaries, accepts CR/LF line endings and multi-line `data:` fields, skips keep-alive comments, and bounds line/event size.
+- Text deltas are sent to one request-correlated assistant message. The bridge batches them before WebView dispatch. Tool-call fragments are accumulated before the existing tool loop runs.
+- A retry is allowed only before visible text; provider/model fallback is also stopped after an action tool has executed. The UI does not silently combine answers.
+- No configured model IDs exist in the current catalog. Therefore no provider stream or live API test can run until the user enters exact model IDs and marks supported capabilities. `streamingTools` is a separate opt-in; plain `streaming` does not assert tool streaming support.
+- HTTP usage metadata is retained when supplied. Provider/model-specific tool streaming support must be verified by configured model and a live request; no provider-wide guarantee is made.
+- DNS/TLS phases continue to use OkHttp event timings where available. First text and total stream timings are recorded without response content or credentials.

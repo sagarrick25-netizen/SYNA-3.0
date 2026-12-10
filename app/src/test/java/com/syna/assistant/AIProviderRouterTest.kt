@@ -21,14 +21,6 @@ class AIProviderRouterTest {
     }
 
     @Test
-    fun `validates model format rules`() {
-        val invalid = "google/gemini-hydrogen-latest"
-        assertTrue(invalid.contains("hydrogen"))
-        assertTrue(invalid.contains("/"))
-        assertEquals(AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED.name, "DAILY_QUOTA_EXHAUSTED")
-    }
-
-    @Test
     fun `classifies DNS failures separately from offline devices`() {
         assertEquals(AIProviderRouter.ErrorKind.DNS_FAILURE,
             AIProviderRouter.classifyNetworkFailure(UnknownHostException("no address"), networkAvailable = true))
@@ -49,5 +41,41 @@ class AIProviderRouterTest {
         assertEquals(250L, AIProviderRouter.retryDelayMs(attempt = 0, jitterMs = 0))
         assertEquals(500L, AIProviderRouter.retryDelayMs(attempt = 1, jitterMs = 0))
         assertEquals(1_500L, AIProviderRouter.retryDelayMs(attempt = 8, jitterMs = 0))
+    }
+
+    @Test
+    fun `partial streamed output prevents retry while failures before output remain retryable`() {
+        assertTrue(AIProviderRouter.canRetryStreamFailure(false, AIProviderRouter.ErrorKind.CONNECTION_FAILURE))
+        assertFalse(AIProviderRouter.canRetryStreamFailure(true, AIProviderRouter.ErrorKind.CONNECTION_FAILURE))
+        assertFalse(AIProviderRouter.canRetryStreamFailure(false, AIProviderRouter.ErrorKind.CANCELLED))
+    }
+
+    @Test
+    fun `stream error frames preserve authentication quota model and parameter classifications`() {
+        assertEquals(AIProviderRouter.ErrorKind.INVALID_API_KEY,
+            AIProviderRouter.classifyStreamFailureKind(401, "invalid_api_key", "authentication_error", "invalid API key"))
+        assertEquals(AIProviderRouter.ErrorKind.RATE_LIMITED,
+            AIProviderRouter.classifyStreamFailureKind(429, "rate_limit_exceeded", "", "too many requests"))
+        assertEquals(AIProviderRouter.ErrorKind.MODEL_NOT_AVAILABLE,
+            AIProviderRouter.classifyStreamFailureKind(null, "model_not_found", "", "model not found"))
+        assertEquals(AIProviderRouter.ErrorKind.INVALID_REQUEST,
+            AIProviderRouter.classifyStreamFailureKind(400, "unsupported_parameter", "invalid_request_error", "unsupported parameter"))
+        assertEquals(AIProviderRouter.ErrorKind.PROVIDER_UNAVAILABLE,
+            AIProviderRouter.classifyStreamFailureKind(503, "", "server_error", "temporarily unavailable"))
+    }
+
+    @Test
+    fun `HTTP 429 distinguishes short rate limits from explicit daily quota`() {
+        val minute = AIProviderRouter.classifyRateLimitError("groq", "Quota exceeded for requests per minute", 30)
+        assertEquals(AIProviderRouter.ErrorKind.RATE_LIMITED, minute.kind)
+        assertEquals(30L, minute.retryAfterSeconds)
+
+        val daily = AIProviderRouter.classifyRateLimitError("groq", "Daily quota exhausted", 0)
+        assertEquals(AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED, daily.kind)
+    }
+
+    @Test fun `Retry-After supports seconds and HTTP date values`() {
+        assertEquals(30L, AIProviderRouter.parseRetryAfterSeconds("30", nowMs = 1_000L))
+        assertEquals(60L, AIProviderRouter.parseRetryAfterSeconds("Thu, 01 Jan 1970 00:01:01 GMT", nowMs = 1_000L))
     }
 }

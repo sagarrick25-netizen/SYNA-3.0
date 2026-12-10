@@ -2,7 +2,9 @@ package com.syna.assistant.bridge
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.syna.assistant.config.RootConfig
 import com.syna.assistant.security.SecureStorage
+import com.syna.assistant.brain.QuotaManager
 import org.json.JSONObject
 
 /**
@@ -11,10 +13,42 @@ import org.json.JSONObject
  */
 class SettingsStore(context: Context) {
 
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences("syna_3_settings", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("syna_3_settings", Context.MODE_PRIVATE)
+
+    /** Non-secret models.json catalog packaged as an APK asset. */
+    val rootConfig: RootConfig by lazy { RootConfig.get(appContext) }
 
     val secureStorage = SecureStorage(context)
+
+    fun quotaStore(): QuotaManager.Store = object : QuotaManager.Store {
+        override fun read(): String = prefs.getString("provider_quota_state", "").orEmpty()
+        override fun write(value: String) { prefs.edit().putString("provider_quota_state", value).apply() }
+    }
+
+    fun readProviderCatalogCache(): String = prefs.getString("provider_catalog_cache", "").orEmpty()
+    fun writeProviderCatalogCache(value: String) { prefs.edit().putString("provider_catalog_cache", value).apply() }
+
+    /** Import only configured provider secret slots; values remain encrypted and never return to the WebView. */
+    fun importProviderEnvironment(text: String): Int {
+        require(text.length <= 128 * 1024) { "Configuration file is too large." }
+        val imported = RootConfig.parseEnv(text)
+        var count = 0
+        rootConfig.catalog.providers.values.forEach { provider ->
+            val primary = imported[provider.primaryCredentialRef].orEmpty().trim()
+            val emergency = imported[provider.emergencyCredentialRef].orEmpty().trim()
+            if (primary.isNotEmpty()) {
+                secureStorage.putSecret("provider_${provider.id}_primary", primary)
+                count++
+            }
+            if (emergency.isNotEmpty()) {
+                secureStorage.putSecret("provider_${provider.id}_emergency", emergency)
+                count++
+            }
+        }
+        return count
+    }
 
     init {
         secureStorage.migrateFromPlainPrefs(
@@ -31,12 +65,22 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("is_onboarded", false)
         set(value) = prefs.edit().putBoolean("is_onboarded", value).apply()
 
+    /** Config-file provider wins; the stored value remains a migration fallback. */
     var llmProvider: String
-        get() = prefs.getString("llm_provider", "gemini") ?: "gemini"
+        get() = rootConfig.primaryProvider(legacyLlmProvider).trim().lowercase()
         set(value) = prefs.edit().putString("llm_provider", value.trim().lowercase()).apply()
 
+    internal val legacyLlmProvider: String
+        get() = prefs.getString("llm_provider", "").orEmpty().trim().lowercase()
+
     var llmApiKey: String
-        get() = secureStorage.getSecret("llm_api_key")
+        // Keep old settings compatible without ever applying an unscoped key
+        // to a different provider after configuration changes.
+        get() = rootConfig.firstCredential(llmProvider)
+            .ifBlank { secureStorage.getSecret("llm_api_key_$llmProvider") }
+            .ifBlank {
+                if (legacyLlmProvider == llmProvider) secureStorage.getSecret("llm_api_key") else ""
+            }
         set(value) = secureStorage.putSecret("llm_api_key", value)
 
     var llmModel: String
@@ -107,50 +151,21 @@ class SettingsStore(context: Context) {
         get() = prefs.getInt("quiet_hours_end", 7).coerceIn(0, 23)
         set(value) = prefs.edit().putInt("quiet_hours_end", value.coerceIn(0, 23)).apply()
 
-    fun effectiveModel(): String {
-        if (llmModel.isNotBlank()) return llmModel
-        return defaultModelForProvider(llmProvider)
-    }
+    fun effectiveModel(): String = defaultModelForProvider(llmProvider)
 
-    fun defaultModelForProvider(provider: String): String = when (provider.lowercase()) {
-        "openai" -> "gpt-4o-mini"
-        "groq" -> "llama-3.3-70b-versatile"
-        "openrouter" -> "google/gemini-2.0-flash-001"
-        else -> "gemini-2.0-flash"
-    }
+    /** No model fallback exists outside the manually maintained catalog. */
+    fun defaultModelForProvider(provider: String): String =
+        rootConfig.catalog.firstModelId(provider).orEmpty()
 
-    fun getModelSuggestions(provider: String): List<String> = when (provider.lowercase()) {
-        "gemini" -> listOf(
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
-            "gemini-1.5-flash",
-            "gemini-1.5-flash-8b",
-            "gemini-1.5-pro"
-        )
-        "openai" -> listOf(
-            "gpt-4o-mini",
-            "gpt-4o",
-            "gpt-4-turbo",
-            "gpt-3.5-turbo"
-        )
-        "groq" -> listOf(
-            "llama-3.3-70b-versatile",
-            "llama-3.1-70b-versatile",
-            "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768",
-            "gemma2-9b-it"
-        )
-        "openrouter" -> listOf(
-            "google/gemini-2.0-flash-001",
-            "google/gemini-2.0-flash-lite-001",
-            "anthropic/claude-3.5-sonnet",
-            "openai/gpt-4o-mini",
-            "meta-llama/llama-3.3-70b-instruct"
-        )
-        else -> emptyList()
-    }
+    val hasConfiguredAiRoute: Boolean
+        get() = rootConfig.catalog.enabledProviderIds().any { provider ->
+            rootConfig.catalog.enabledModels(provider).isNotEmpty() &&
+                (rootConfig.credentialsFor(provider).isNotEmpty() ||
+                    secureStorage.getSecret("llm_api_key_$provider").isNotBlank() ||
+                    (legacyLlmProvider == provider && secureStorage.getSecret("llm_api_key").isNotBlank()))
+        }
 
-    fun hasRequiredKeys(): Boolean = llmApiKey.isNotBlank()
+    fun hasRequiredKeys(): Boolean = hasConfiguredAiRoute
 
     /**
      * Safe JSON representation for WebView UI: API keys are masked, never returned in plaintext.
@@ -160,6 +175,7 @@ class SettingsStore(context: Context) {
         put("isOnboarded", isOnboarded)
         put("llmProvider", llmProvider)
         put("hasLlmApiKey", llmApiKey.isNotBlank())
+        put("hasConfiguredAiRoute", hasConfiguredAiRoute)
         put("llmApiKeyMasked", secureStorage.getMaskedSecret("llm_api_key"))
         put("llmModel", llmModel)
         put("effectiveModel", effectiveModel())

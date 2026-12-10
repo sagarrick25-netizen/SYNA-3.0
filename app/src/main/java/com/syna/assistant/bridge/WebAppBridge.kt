@@ -53,14 +53,29 @@ class WebAppBridge(
     private val diagnostics: DiagnosticsManager,
     private val updateHistory: UpdateHistoryManager,
     private val scope: CoroutineScope,
-    private val emitEvent: (String, String) -> Unit
+    private val emitEvent: (String, String) -> Unit,
+    private val onImportProviderConfig: () -> Unit = {},
+    private val onRefreshProviderCatalog: () -> Unit = {}
 ) {
     private val activeRequests = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val pendingContent = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val voiceRequestIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val backgroundAutomationRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     @JavascriptInterface
     fun getSettings(): String = settings.toJson().toString()
+
+    @JavascriptInterface
+    fun requestProviderConfigImport(): String = runCatching {
+        onImportProviderConfig()
+        JSONObject().put("ok", true).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", "Could not open the configuration picker.").toString() }
+
+    @JavascriptInterface
+    fun refreshProviderCatalog(): String = runCatching {
+        onRefreshProviderCatalog()
+        JSONObject().put("ok", true).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", "Catalog refresh could not start.").toString() }
 
     @JavascriptInterface
     fun copyDiagnosticText(text: String): String = runCatching {
@@ -134,17 +149,61 @@ class WebAppBridge(
         if (pendingContent.putIfAbsent(contentKey, requestId) != null) return ""
         if (isVoice) voiceRequestIds.add(requestId)
         val job = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val streamPending = StringBuilder()
+            var lastStreamEmit = System.nanoTime()
+            fun flushStream() {
+                if (streamPending.isEmpty()) return
+                val delta = streamPending.toString()
+                streamPending.setLength(0)
+                lastStreamEmit = System.nanoTime()
+                emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "delta").put("text", delta).toString())
+            }
             try {
                 val result = brain.processUserMessage(clean, onStatus = { status ->
                     emitEvent("onBrainStatus", JSONObject().put("requestId", requestId).put("status", status).toString())
-                }, requestId = requestId)
+                }, requestId = requestId, onRequestPolicy = { continueWhileBackgrounded ->
+                    if (continueWhileBackgrounded) backgroundAutomationRequests.add(requestId)
+                }, onTextDelta = { delta ->
+                    streamPending.append(delta)
+                    if (System.nanoTime() - lastStreamEmit >= 40_000_000L) flushStream()
+                }, onStreamReset = {
+                    flushStream()
+                    emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "reset").toString())
+                })
                 currentCoroutineContext().ensureActive()
                 result.onSuccess { reply ->
+                    flushStream()
                     val safeReply = if (reply.isBlank() || reply.equals("null", true))
                         "SYNA could not generate a response. Please try again." else reply
                     emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", safeReply).toString())
                     if (isVoice) voice.speak(safeReply, requestId) else voice.speak(safeReply)
+                    // Durable extraction and any retention work run after the response on a
+                    // background dispatcher. Only explicit user wording is considered by the
+                    // deterministic consolidator; assistant output is never promoted to fact.
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            val saved = memoryManager.consolidateUserTurn(clean, requestId)
+                            if (saved > 0) diagnostics.recordEvent(
+                                "EVENT", "INFO", "CentralMemory", "MemoryConsolidationCompleted",
+                                "Explicit durable information was consolidated",
+                                metadata = JSONObject().put("savedFacts", saved).toString(),
+                                sessionId = requestId, correlationId = requestId
+                            )
+                            val storage = memoryManager.central.getStorageSnapshot()
+                            if (storage.optDouble("utilizationPercent", 0.0) >= 90.0) {
+                                memoryManager.central.cleanupLowValueRecords(20)
+                            }
+                        }.onFailure { error ->
+                            diagnostics.recordError(
+                                "MemoryConsolidationFailed",
+                                "Background memory consolidation failed (${error.javaClass.simpleName}).",
+                                "WebAppBridge", category = "WARNING", severity = "WARNING",
+                                sessionId = requestId, correlationId = requestId
+                            )
+                        }
+                    }
                 }.onFailure { error ->
+                    flushStream()
                     val friendly = userFacingProviderError(error)
                     emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
                     if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
@@ -153,6 +212,7 @@ class WebAppBridge(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
+                flushStream()
                 val friendly = userFacingProviderError(error)
                 emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
                 if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
@@ -162,6 +222,7 @@ class WebAppBridge(
                 activeRequests.remove(requestId)
                 pendingContent.remove(contentKey, requestId)
                 voiceRequestIds.remove(requestId)
+                backgroundAutomationRequests.remove(requestId)
                 if (isVoice) voice.onRequestPipelineFinished(requestId)
             }
         }
@@ -176,11 +237,12 @@ class WebAppBridge(
             AIProviderRouter.ErrorKind.OFFLINE_DEVICE -> "This device is offline. Reconnect to the internet and try again."
             AIProviderRouter.ErrorKind.DNS_FAILURE -> "SYNA could not resolve the AI provider's network address. Check internet or DNS and retry."
             AIProviderRouter.ErrorKind.INVALID_API_KEY, AIProviderRouter.ErrorKind.HTTP_401_UNAUTHORIZED,
-            AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN -> "The configured provider rejected access. Check its API key and account permissions in Settings."
-            AIProviderRouter.ErrorKind.INVALID_MODEL -> "The provider does not recognize this model. Choose a supported model in Settings."
+            AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN -> "The configured provider rejected access. Check that provider's credential in the project .env file."
+            AIProviderRouter.ErrorKind.INVALID_MODEL, AIProviderRouter.ErrorKind.MODEL_NOT_AVAILABLE -> "The provider does not recognize this model. Check its exact ID and enabled status in models.json."
             AIProviderRouter.ErrorKind.RATE_LIMITED, AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED -> "The provider is rate-limiting this request. Wait briefly or choose another configured provider."
             AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT, AIProviderRouter.ErrorKind.READ_TIMEOUT,
             AIProviderRouter.ErrorKind.CALL_TIMEOUT, AIProviderRouter.ErrorKind.TIMEOUT -> "The provider did not respond before SYNA's request time limit. Try again."
+            AIProviderRouter.ErrorKind.INVALID_REQUEST, AIProviderRouter.ErrorKind.HTTP_400_BAD_REQUEST -> "Provider configuration is invalid. Check the endpoint and model settings in models.json."
             else -> "SYNA could not generate a response. ${provider?.message ?: "Please try again."}"
         }
     }
@@ -192,11 +254,31 @@ class WebAppBridge(
         voice.cancelRequest(requestId)
     }
 
+    @JavascriptInterface
+    fun cancelRequest(requestId: String) {
+        router.cancelRequest(requestId)
+        activeRequests.remove(requestId)?.cancel()
+        voice.cancelRequest(requestId)
+    }
+
     fun cancelInFlightRequests() {
         activeRequests.forEach { (id, job) -> router.cancelRequest(id); job.cancel() }
         activeRequests.clear()
         pendingContent.clear()
         voiceRequestIds.clear()
+        backgroundAutomationRequests.clear()
+    }
+
+    /** Cancel foreground chat streams on app backgrounding while allowing an approved task to operate another app. */
+    fun cancelForegroundOnlyRequests() {
+        activeRequests.keys.toList().filterNot { it in backgroundAutomationRequests }.forEach { id ->
+            diagnostics.recordEvent("EVENT", "INFO", "WebAppBridge", "RequestCancelledOnBackground", "Foreground-only response was cancelled when SYNA left the foreground", sessionId = id, correlationId = id, outcome = "cancelled")
+            emitEvent("onBrainCancelled", JSONObject().put("requestId", id).toString())
+            router.cancelRequest(id)
+            activeRequests.remove(id)?.cancel()
+            pendingContent.entries.removeIf { it.value == id }
+            if (voiceRequestIds.remove(id)) voice.cancelRequest(id)
+        }
     }
 
     fun cancelVoiceRequests() {
@@ -232,19 +314,21 @@ class WebAppBridge(
     }
 
     @JavascriptInterface
-    fun getModelSuggestions(provider: String): String {
-        val arr = JSONArray()
-        settings.getModelSuggestions(provider).forEach { arr.put(it) }
-        return arr.toString()
-    }
-
-    @JavascriptInterface
     fun clearChat() {
         memoryManager.central.clearMessages()
     }
 
     @JavascriptInterface
     fun getMemories(query: String = ""): String = memoryManager.listFacts(query, 80).toString()
+
+    @JavascriptInterface
+    fun getMemoryStorageStatus(): String = memoryManager.central.getStorageSnapshot().toString()
+
+    @JavascriptInterface
+    fun setMemoryStorageBudgetMb(megabytes: Int): String {
+        memoryManager.central.storageBudgetBytes = megabytes.toLong() * 1024L * 1024L
+        return memoryManager.central.getStorageSnapshot().toString()
+    }
 
     @JavascriptInterface
     fun saveMemory(jsonStr: String): String {
@@ -255,7 +339,10 @@ class WebAppBridge(
                 key = obj.optString("key"),
                 value = obj.optString("value"),
                 importance = obj.optInt("importance", 5),
-                pinned = obj.optBoolean("pinned", false)
+                pinned = obj.optBoolean("pinned", false),
+                sourceType = obj.optString("sourceType", "explicit_user"),
+                sourceRef = obj.optString("sourceRef", ""),
+                confidence = obj.optDouble("confidence", 1.0)
             ).toString()
         } catch (e: Exception) {
             JSONObject().put("ok", false).put("error", e.message ?: "Invalid memory payload").toString()

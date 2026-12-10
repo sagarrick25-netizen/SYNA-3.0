@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -15,6 +16,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -26,6 +28,7 @@ import com.syna.assistant.brain.AIProviderRouter
 import com.syna.assistant.brain.CognitiveBrain
 import com.syna.assistant.brain.ContextEngine
 import com.syna.assistant.brain.PromptBuilder
+import com.syna.assistant.brain.ProviderCatalogManager
 import com.syna.assistant.brain.TokenManager
 import com.syna.assistant.brain.ToolRegistry
 import com.syna.assistant.bridge.SettingsStore
@@ -53,7 +56,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
 class MainActivity : AppCompatActivity() {
 
@@ -67,8 +74,43 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bridge: WebAppBridge
     private lateinit var routineScheduler: RoutineScheduler
     private lateinit var diagnostics: DiagnosticsManager
+    private lateinit var settingsStore: SettingsStore
+    private lateinit var providerCatalogManager: ProviderCatalogManager
     @Volatile private var webPageReady = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val providerEnvPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null || !::settingsStore.isInitialized) return@registerForActivityResult
+        val result = runCatching {
+            val input = contentResolver.openInputStream(uri) ?: error("Selected file could not be opened.")
+            val bytes = input.use { stream ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(4096)
+                var total = 0
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    require(total <= 128 * 1024) { "Configuration file is larger than 128 KiB." }
+                    out.write(buffer, 0, count)
+                }
+                out.toByteArray()
+            }
+            val text = String(bytes, Charsets.UTF_8)
+            require(text.contains('=')) { "Selected file does not look like a .env configuration file." }
+            settingsStore.importProviderEnvironment(text).also { importedSlots ->
+                if (importedSlots > 0 && ::providerCatalogManager.isInitialized) {
+                    providerCatalogManager.refreshAsync(force = true)
+                }
+            }
+        }
+        val payload = result.fold(
+            { JSONObject().put("ok", true).put("credentialSlots", it) },
+            { JSONObject().put("ok", false).put("error", it.message ?: "Import failed.") }
+        )
+        if (!payload.optBoolean("ok")) diagnostics.recordEvent("EVENT", "WARNING", "ProviderConfigImport", "ImportFailed", "Provider configuration import failed", metadata = JSONObject().put("failureType", "invalid_or_unreadable_file").toString())
+        else diagnostics.recordEvent("EVENT", "INFO", "ProviderConfigImport", "ImportCompleted", "Provider credential slots imported into encrypted device storage", metadata = JSONObject().put("credentialSlots", payload.optInt("credentialSlots")).toString())
+        emitToJs("onProviderConfigImported", payload.toString())
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -85,8 +127,9 @@ class MainActivity : AppCompatActivity() {
         val updateHistory = (application as SynaApplication).updateHistory
 
         val settings = SettingsStore(this)
+        settingsStore = settings
         val privacy = PrivacyController(this)
-        val memory = CentralMemory(this)
+        val memory = CentralMemory(this, diagnostics)
         val cloudSync = CloudMemorySync(settings, memory, privacy, diagnostics)
         val memoryManager = MemoryManager(memory, cloudSync)
 
@@ -110,6 +153,20 @@ class MainActivity : AppCompatActivity() {
         val tokenManager = TokenManager()
         val router = AIProviderRouter(settings, tokenManager, diagnostics) {
             networkMonitor.getState().connected
+        }
+        providerCatalogManager = ProviderCatalogManager(
+            catalog = settings.rootConfig.catalog,
+            apiKeyForProvider = router::catalogApiKey,
+            readCache = settings::readProviderCatalogCache,
+            writeCache = settings::writeProviderCatalogCache,
+            diagnostics = diagnostics
+        )
+        providerCatalogManager.refreshAsync()
+        scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(24L * 60L * 60L * 1_000L)
+                if (isActive) providerCatalogManager.refresh(force = false)
+            }
         }
 
         val approvalManager = ActionApprovalManager(privacy) { payload ->
@@ -201,7 +258,9 @@ class MainActivity : AppCompatActivity() {
             diagnostics = diagnostics,
             updateHistory = updateHistory,
             scope = scope,
-            emitEvent = ::emitToJs
+            emitEvent = ::emitToJs,
+            onImportProviderConfig = { runOnUiThread { providerEnvPicker.launch(arrayOf("text/plain", "application/octet-stream", "*/*")) } },
+            onRefreshProviderCatalog = { providerCatalogManager.refreshAsync(force = true) }
         )
 
         webView.addJavascriptInterface(bridge, "SynaBridge")
@@ -298,7 +357,10 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         // Background, home-screen and app-switch transitions all invalidate the
         // active recognizer session and release audio resources.
-        if (::bridge.isInitialized) bridge.cancelVoiceRequests()
+        if (::bridge.isInitialized) {
+            bridge.cancelForegroundOnlyRequests()
+            bridge.cancelVoiceRequests()
+        }
         if (::voiceEngine.isInitialized) voiceEngine.setHostForeground(false)
     }
 

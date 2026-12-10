@@ -74,7 +74,8 @@ class ToolRegistry(
         name: String,
         args: JSONObject,
         taskId: String? = null,
-        taskSummary: String = ""
+        taskSummary: String = "",
+        sourceUserText: String = ""
     ): JSONObject {
         // Consequential actions always require their own explicit confirmation.
         if (approvalManager.isSensitiveAction(name)) {
@@ -150,13 +151,19 @@ class ToolRegistry(
                 "swipe_screen" -> withAccessibility(name, taskId) { it.swipe(args.optString("direction", "up")) }
                 "system_navigation" -> withAccessibility(name, taskId) { it.performSystemAction(args.optString("action", "home")) }
                 "save_memory" -> {
-                    memory.saveFact(
+                    val explicitCorrection = com.syna.assistant.memory.MemoryConsolidationPolicy
+                        .isExplicitCorrection(sourceUserText, args.optString("value"))
+                    val saved = memory.saveFact(
                         args.optString("category", "general"),
                         args.optString("key"),
                         args.optString("value"),
-                        args.optInt("importance", 5)
+                        args.optInt("importance", 5),
+                        sourceType = if (explicitCorrection) "explicit_correction" else "assistant_extracted",
+                        sourceRef = taskId.orEmpty(),
+                        confidence = if (explicitCorrection) 0.95 else 0.65
                     )
-                    JSONObject().put("ok", true).put("saved", args.optString("key"))
+                    JSONObject().put("ok", saved).put("saved", if (saved) args.optString("key") else "")
+                        .put("error", if (saved) "" else "Memory not saved; check storage budget and ensure the item is a user-provided fact.")
                 }
                 "search_memory" -> JSONObject().put("ok", true).put("facts", memory.searchFacts(args.optString("query")))
                 "sync_cloud_memory" -> {

@@ -234,3 +234,138 @@ jobs:
           rm -f "$KEYSTORE_PATH"
 
           echo "Temporary release keystore cleanup completed."
+
+  # =====================================================================
+  # Verification job
+  # Runs on every event (including pull requests). Uses NO signing secrets:
+  # unit tests, debug APK, APK metadata checks, APK secret scan.
+  # =====================================================================
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # 1 + 6. Full unit-test suite (regression tests, routing, memory, security)
+      - name: Run all unit tests
+        run: gradle testDebugUnitTest --no-daemon
+
+      # 5. OpenRouter free-only policy regression tests (explicit)
+      - name: Run OpenRouter free-only policy tests
+        run: >
+          gradle testDebugUnitTest --no-daemon
+          --tests "com.syna.assistant.brain.OpenRouterFreeOnlyPolicyTest"
+
+      # 2. Debug APK build
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      # 3. APK package ID and version verification (values read from Gradle config)
+      - name: Verify APK package and version
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -s "$APK" ]]; then
+            echo "::error::Debug APK missing: $APK"
+            exit 1
+          fi
+
+          EXPECTED_PACKAGE=$(grep -E 'applicationId\s*=' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          EXPECTED_VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          EXPECTED_VERSION_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          if [[ ! -x "$AAPT2" ]]; then
+            echo "::error::aapt2 not found at $AAPT2"
+            exit 1
+          fi
+          BADGING=$("$AAPT2" dump badging "$APK")
+
+          ACTUAL_PACKAGE=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -1)
+          ACTUAL_VERSION_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -1)
+          ACTUAL_VERSION_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
+
+          echo "Package:      $ACTUAL_PACKAGE (expected $EXPECTED_PACKAGE)"
+          echo "Version name: $ACTUAL_VERSION_NAME (expected $EXPECTED_VERSION_NAME)"
+          echo "Version code: $ACTUAL_VERSION_CODE (expected $EXPECTED_VERSION_CODE)"
+
+          [[ "$ACTUAL_PACKAGE" == "$EXPECTED_PACKAGE" ]] || { echo "::error::Package ID mismatch"; exit 1; }
+          [[ "$ACTUAL_VERSION_NAME" == "$EXPECTED_VERSION_NAME" ]] || { echo "::error::versionName mismatch"; exit 1; }
+          [[ "$ACTUAL_VERSION_CODE" == "$EXPECTED_VERSION_CODE" ]] || { echo "::error::versionCode mismatch"; exit 1; }
+          echo "APK metadata verified."
+
+      # 4. Secret scan: no API keys and no non-empty .env contents in the APK
+      - name: Scan APK for secrets
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          SCAN_DIR="$RUNNER_TEMP/apk-scan"
+          rm -rf "$SCAN_DIR"
+          mkdir -p "$SCAN_DIR"
+          unzip -q -o "$APK" -d "$SCAN_DIR"
+
+          # (a) A packaged env asset must contain no non-empty values.
+          # Only file names / counts are printed - never values.
+          # Fail-closed: grep exit 1 = no match (safe); anything else = error.
+          ENV_FILES=$(find "$SCAN_DIR" -type f \( -name '.env' -o -name 'syna.env' -o -name '*.env' \))
+          if [[ $? -ne 0 ]]; then
+            echo "::error::Could not enumerate packaged env assets."
+            exit 1
+          fi
+          while IFS= read -r envfile; do
+            [[ -z "$envfile" ]] && continue
+            set +e
+            grep -Eq '^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*[^[:space:]]+' "$envfile"
+            GREP_STATUS=$?
+            set -e
+            if [[ $GREP_STATUS -eq 0 ]]; then
+              echo "::error::Packaged env asset contains non-empty values: ${envfile#$SCAN_DIR/}"
+              exit 1
+            elif [[ $GREP_STATUS -ne 1 ]]; then
+              echo "::error::Could not scan packaged env asset (grep exit $GREP_STATUS): ${envfile#$SCAN_DIR/}"
+              exit 1
+            fi
+            echo "Packaged env asset is empty of values: ${envfile#$SCAN_DIR/}"
+          done <<< "$ENV_FILES"
+
+          # (b) Known API-key shapes. -l prints only file names, never matches.
+          # Fail-closed: grep exit 1 = no matches (safe); exit 2+ = scan error.
+          KEY_PATTERN='(nvapi-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,})'
+          set +e
+          grep -rEl "$KEY_PATTERN" "$SCAN_DIR" > "$RUNNER_TEMP/key-hits.txt"
+          KEY_GREP_STATUS=$?
+          set -e
+          if [[ $KEY_GREP_STATUS -eq 0 ]]; then
+            echo "::error::Potential API key material found in APK. Files (values hidden):"
+            sed "s|$SCAN_DIR/||" "$RUNNER_TEMP/key-hits.txt"
+            exit 1
+          elif [[ $KEY_GREP_STATUS -ne 1 ]]; then
+            echo "::error::Secret scan failed with grep exit code $KEY_GREP_STATUS."
+            exit 1
+          fi
+
+          echo "Secret scan passed: no API keys or .env values packaged."
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SYNA-3.0-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
