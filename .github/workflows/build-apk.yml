@@ -225,8 +225,8 @@ jobs:
           ACTUAL_VERSION_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
           echo "Package: $ACTUAL_PACKAGE versionName: $ACTUAL_VERSION_NAME versionCode: $ACTUAL_VERSION_CODE"
           [[ "$ACTUAL_PACKAGE" == "com.syna.assistant" ]] || { echo "::error::Release package ID mismatch"; exit 1; }
-          [[ "$ACTUAL_VERSION_NAME" == "3.1.4" ]] || { echo "::error::Release versionName mismatch"; exit 1; }
-          [[ "$ACTUAL_VERSION_CODE" == "6" ]] || { echo "::error::Release versionCode mismatch"; exit 1; }
+          [[ "$ACTUAL_VERSION_NAME" == "3.1.5" ]] || { echo "::error::Release versionName mismatch"; exit 1; }
+          [[ "$ACTUAL_VERSION_CODE" == "7" ]] || { echo "::error::Release versionCode mismatch"; exit 1; }
 
       # --------------------------------------------------
       # 10c. Secret scan for the release APK (fail closed)
