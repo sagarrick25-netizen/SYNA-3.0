@@ -1,6 +1,6 @@
-# SYNA 3.1 — Personal Android AI Assistant
+# SYNA 3.0 — Personal Android AI Assistant
 
-SYNA 3.1 is a modular, privacy-first, Jarvis-class Android AI assistant built with **Kotlin**, **Android WebView (`WebViewAssetLoader`)**, **WebGL GLSL Shaders**, **SQLite Central Memory**, and **On-Device Intelligence**.
+SYNA 3.0 is a modular, privacy-first, Jarvis-class Android AI assistant built with **Kotlin**, **Android WebView (`WebViewAssetLoader`)**, **WebGL GLSL Shaders**, **SQLite Central Memory**, and **On-Device Intelligence**.
 
 ## Key Upgrades in 3.1
 - **Status Bar & Keyboard Fix**: Single `WindowInsetsCompat` (`systemBars` + `ime`) inset strategy keeps the SYNA header pinned below the status bar while only the chat viewport and composer adapt to the keyboard.
