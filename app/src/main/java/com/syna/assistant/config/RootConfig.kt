@@ -83,11 +83,15 @@ class ModelsCatalog(
     val version: Int = 1
 ) {
     /** Enabled models with a non-blank id, ordered by priority (lowest first). */
-    fun enabledModels(provider: String): List<ModelDefinition> =
-        providers[provider.lowercase()]?.models
+    fun enabledModels(provider: String): List<ModelDefinition> {
+        // A disabled provider contributes no selectable models, even if its
+        // catalog entries are marked enabled.
+        if (providers[provider.lowercase()]?.enabled != true) return emptyList()
+        return providers[provider.lowercase()]?.models
             ?.filter { it.enabled && it.id.isNotBlank() }
             ?.sortedBy { it.priority }
             ?: emptyList()
+    }
 
     /** Highest-priority enabled model id for a provider, or null. */
     fun firstModelId(provider: String): String? =
@@ -360,6 +364,25 @@ class RootConfig(
 
     /** First configured credential for a provider, or "" when none is set. */
     fun firstCredential(provider: String): String = credentialsFor(provider).firstOrNull().orEmpty()
+
+    /**
+     * Resolve a `.env` text into provider secret slots:
+     * `"provider_<id>_primary"` / `"provider_<id>_emergency"` -> value.
+     *
+     * Pure function: performs no storage. Unknown keys and blank values are
+     * ignored. Used by SettingsStore.importProviderEnvironment().
+     */
+    fun recognizedCredentialSlots(envText: String): Map<String, String> {
+        val env = parseEnv(envText)
+        val out = LinkedHashMap<String, String>()
+        catalog.providers.values.forEach { provider ->
+            env[provider.primaryCredentialRef]?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { out["provider_${provider.id}_primary"] = it }
+            env[provider.emergencyCredentialRef]?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { out["provider_${provider.id}_emergency"] = it }
+        }
+        return out
+    }
 
     fun primaryCredentialRef(provider: String): String = catalog.providers[provider.lowercase()]?.primaryCredentialRef
         ?: "${provider.uppercase()}_API_KEY"

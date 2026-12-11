@@ -30,25 +30,59 @@ class SettingsStore(context: Context) {
     fun readProviderCatalogCache(): String = prefs.getString("provider_catalog_cache", "").orEmpty()
     fun writeProviderCatalogCache(value: String) { prefs.edit().putString("provider_catalog_cache", value).apply() }
 
-    /** Import only configured provider secret slots; values remain encrypted and never return to the WebView. */
-    fun importProviderEnvironment(text: String): Int {
-        require(text.length <= 128 * 1024) { "Configuration file is too large." }
-        val imported = RootConfig.parseEnv(text)
-        var count = 0
-        rootConfig.catalog.providers.values.forEach { provider ->
-            val primary = imported[provider.primaryCredentialRef].orEmpty().trim()
-            val emergency = imported[provider.emergencyCredentialRef].orEmpty().trim()
-            if (primary.isNotEmpty()) {
-                secureStorage.putSecret("provider_${provider.id}_primary", primary)
-                count++
+    // ------------------------------------------------------------------
+    // Provider .env import: atomic, verified, lockable
+    // ------------------------------------------------------------------
+
+    var providerConfigLocked: Boolean
+        get() = prefs.getBoolean("provider_config_locked", false)
+        private set(value) = prefs.edit().putBoolean("provider_config_locked", value).apply()
+
+    var providerConfigFileName: String
+        get() = prefs.getString("provider_config_file_name", "").orEmpty()
+        private set(value) = prefs.edit().putString("provider_config_file_name", value).apply()
+
+    var providerConfigImportedAt: Long
+        get() = prefs.getLong("provider_config_imported_at", 0L)
+        private set(value) = prefs.edit().putLong("provider_config_imported_at", value).apply()
+
+    private val providerConfigManager: ProviderConfigManager by lazy {
+        ProviderConfigManager(
+            rootConfig = rootConfig,
+            secrets = object : ProviderSecretStore {
+                override fun get(key: String): String = secureStorage.getSecret(key)
+                override fun put(key: String, value: String) = secureStorage.putSecret(key, value)
+                override fun delete(key: String) = secureStorage.deleteSecret(key)
+            },
+            state = object : ProviderConfigStateStore {
+                override var locked: Boolean
+                    get() = providerConfigLocked
+                    set(value) { providerConfigLocked = value }
+                override var fileName: String
+                    get() = providerConfigFileName
+                    set(value) { providerConfigFileName = value }
+                override var importedAt: Long
+                    get() = providerConfigImportedAt
+                    set(value) { providerConfigImportedAt = value }
             }
-            if (emergency.isNotEmpty()) {
-                secureStorage.putSecret("provider_${provider.id}_emergency", emergency)
-                count++
-            }
-        }
-        return count
+        )
     }
+
+    /**
+     * Import only configured provider secret slots.
+     * Atomic and verified: a failed replacement preserves existing credentials.
+     */
+    fun importProviderEnvironment(text: String, fileName: String = ""): Int =
+        providerConfigManager.import(text, fileName)
+
+    /** Unlock the picker. Credentials are preserved until a replacement import succeeds. */
+    fun unlockProviderConfiguration() = providerConfigManager.unlock()
+
+    /** Remove all imported provider credentials and reset the lock. */
+    fun removeProviderConfiguration() = providerConfigManager.remove()
+
+    /** Non-secret status for the Settings panel. */
+    fun providerConfigurationStatus(): JSONObject = providerConfigManager.status()
 
     init {
         secureStorage.migrateFromPlainPrefs(

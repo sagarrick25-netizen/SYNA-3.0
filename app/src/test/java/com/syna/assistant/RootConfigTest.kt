@@ -103,6 +103,20 @@ class RootConfigTest {
     }
 
     @Test
+    fun `disabled provider exposes no selectable models`() {
+        val catalog = ModelsCatalog.parse(
+            """
+            {"providers":{"opencode_zen":{"enabled":false,"models":[
+              {"id":"m", "enabled":true, "priority":1, "roles":["CHAT"]}
+            ]}}}
+            """.trimIndent()
+        )
+        assertTrue(catalog.enabledModels("opencode_zen").isEmpty())
+        assertNull(catalog.firstModelId("opencode_zen"))
+        assertTrue(catalog.enabledProviderIds().isEmpty())
+    }
+
+    @Test
     fun `router can be disabled from env`() {
         assertFalse(RootConfig.create("SYNA_ROUTER_ENABLED=false", "{}").routerEnabled())
         assertTrue(RootConfig.create("SYNA_ROUTER_ENABLED=true", "{}").routerEnabled())

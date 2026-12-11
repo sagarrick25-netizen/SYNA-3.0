@@ -77,6 +77,25 @@ class WebAppBridge(
         JSONObject().put("ok", true).toString()
     }.getOrElse { JSONObject().put("ok", false).put("error", "Catalog refresh could not start.").toString() }
 
+    /** Non-secret import/lock/provider status for the Settings panel. */
+    @JavascriptInterface
+    fun getProviderConfigStatus(): String =
+        settings.providerConfigurationStatus().toString()
+
+    /** Unlock the picker (credentials are kept until a replacement succeeds). */
+    @JavascriptInterface
+    fun unlockProviderConfig(): String = runCatching {
+        settings.unlockProviderConfiguration()
+        JSONObject().put("ok", true).put("status", settings.providerConfigurationStatus()).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Unlock failed").toString() }
+
+    /** Remove imported provider credentials (UI must confirm first). */
+    @JavascriptInterface
+    fun removeProviderConfig(): String = runCatching {
+        settings.removeProviderConfiguration()
+        JSONObject().put("ok", true).put("status", settings.providerConfigurationStatus()).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Remove failed").toString() }
+
     @JavascriptInterface
     fun copyDiagnosticText(text: String): String = runCatching {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

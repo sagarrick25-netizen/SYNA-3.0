@@ -219,6 +219,9 @@ window.onProviderConfigImported = (payload) => {
   } else {
     settingsCtrl.showToast((payload && payload.error) || "Provider configuration import failed");
   }
+  // Re-render the ENV CONFIGURATION panel from actual native state
+  // (on failure this shows the preserved previous configuration).
+  settingsCtrl.applyProviderConfigStatus(payload && payload.status);
 };
 window.onBrainReply = (payload) => {
   const reply = payload && typeof payload === "object" ? payload.reply : payload;

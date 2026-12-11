@@ -97,7 +97,14 @@ class MainActivity : AppCompatActivity() {
             }
             val text = String(bytes, Charsets.UTF_8)
             require(text.contains('=')) { "Selected file does not look like a .env configuration file." }
-            settingsStore.importProviderEnvironment(text).also { importedSlots ->
+            // Resolve a human-readable filename for the status panel.
+            val fileName = runCatching {
+                contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
+                    }
+            }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+            settingsStore.importProviderEnvironment(text, fileName).also { importedSlots ->
                 if (importedSlots > 0 && ::providerCatalogManager.isInitialized) {
                     providerCatalogManager.refreshAsync(force = true)
                 }
@@ -107,6 +114,9 @@ class MainActivity : AppCompatActivity() {
             { JSONObject().put("ok", true).put("credentialSlots", it) },
             { JSONObject().put("ok", false).put("error", it.message ?: "Import failed.") }
         )
+        // Always include the current (non-secret) configuration status. On a
+        // failed import this is the preserved previous configuration.
+        runCatching { payload.put("status", settingsStore.providerConfigurationStatus()) }
         if (!payload.optBoolean("ok")) diagnostics.recordEvent("EVENT", "WARNING", "ProviderConfigImport", "ImportFailed", "Provider configuration import failed", metadata = JSONObject().put("failureType", "invalid_or_unreadable_file").toString())
         else diagnostics.recordEvent("EVENT", "INFO", "ProviderConfigImport", "ImportCompleted", "Provider credential slots imported into encrypted device storage", metadata = JSONObject().put("credentialSlots", payload.optInt("credentialSlots")).toString())
         emitToJs("onProviderConfigImported", payload.toString())

@@ -211,6 +211,72 @@ jobs:
           echo "Certificate fingerprint verified successfully."
 
       # --------------------------------------------------
+      # 10b. Verify release APK metadata
+      # --------------------------------------------------
+      - name: Verify release APK package and version
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          BADGING=$("$AAPT2" dump badging "$APK")
+          ACTUAL_PACKAGE=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -1)
+          ACTUAL_VERSION_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -1)
+          ACTUAL_VERSION_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
+          echo "Package: $ACTUAL_PACKAGE versionName: $ACTUAL_VERSION_NAME versionCode: $ACTUAL_VERSION_CODE"
+          [[ "$ACTUAL_PACKAGE" == "com.syna.assistant" ]] || { echo "::error::Release package ID mismatch"; exit 1; }
+          [[ "$ACTUAL_VERSION_NAME" == "3.1.4" ]] || { echo "::error::Release versionName mismatch"; exit 1; }
+          [[ "$ACTUAL_VERSION_CODE" == "6" ]] || { echo "::error::Release versionCode mismatch"; exit 1; }
+
+      # --------------------------------------------------
+      # 10c. Secret scan for the release APK (fail closed)
+      # --------------------------------------------------
+      - name: Scan release APK for secrets
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          SCAN_DIR="$RUNNER_TEMP/release-apk-scan"
+          rm -rf "$SCAN_DIR"
+          mkdir -p "$SCAN_DIR"
+          unzip -q -o "$APK" -d "$SCAN_DIR"
+
+          ENV_FILES=$(find "$SCAN_DIR" -type f \( -name '.env' -o -name 'syna.env' -o -name '*.env' \))
+          if [[ $? -ne 0 ]]; then
+            echo "::error::Could not enumerate packaged env assets."
+            exit 1
+          fi
+          while IFS= read -r envfile; do
+            [[ -z "$envfile" ]] && continue
+            set +e
+            grep -Eq '^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*=[[:space:]]*[^[:space:]]+' "$envfile"
+            GREP_STATUS=$?
+            set -e
+            if [[ $GREP_STATUS -eq 0 ]]; then
+              echo "::error::Packaged env asset contains non-empty values: ${envfile#$SCAN_DIR/}"
+              exit 1
+            elif [[ $GREP_STATUS -ne 1 ]]; then
+              echo "::error::Could not scan packaged env asset (grep exit $GREP_STATUS)"
+              exit 1
+            fi
+          done <<< "$ENV_FILES"
+
+          KEY_PATTERN='(nvapi-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,})'
+          set +e
+          grep -rEl "$KEY_PATTERN" "$SCAN_DIR" > "$RUNNER_TEMP/release-key-hits.txt"
+          KEY_GREP_STATUS=$?
+          set -e
+          if [[ $KEY_GREP_STATUS -eq 0 ]]; then
+            echo "::error::Potential API key material found in release APK. Files (values hidden):"
+            sed "s|$SCAN_DIR/||" "$RUNNER_TEMP/release-key-hits.txt"
+            exit 1
+          elif [[ $KEY_GREP_STATUS -ne 1 ]]; then
+            echo "::error::Release secret scan failed with grep exit code $KEY_GREP_STATUS."
+            exit 1
+          fi
+          echo "Release secret scan passed."
+
+      # --------------------------------------------------
       # 11. Upload verified APK artifact
       # --------------------------------------------------
       - name: Upload SYNA 3.0 Release APK Artifact

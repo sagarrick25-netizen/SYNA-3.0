@@ -130,6 +130,23 @@ android {
         unitTests.isReturnDefaultValues = true
     }
 
+    // Release packaging hygiene: license/notice metadata is not needed at
+    // runtime. Keep .kotlin_module and all functional resources intact.
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/LICENSE",
+                "META-INF/LICENSE.txt",
+                "META-INF/NOTICE",
+                "META-INF/NOTICE.txt",
+                "META-INF/DEPENDENCIES",
+                "META-INF/INDEX.LIST"
+            )
+        }
+    }
+
     sourceSets {
         getByName("main") {
             assets.srcDir(synaGeneratedAssets)

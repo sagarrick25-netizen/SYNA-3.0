@@ -19,6 +19,12 @@ class DiagnosticsManager(context: Context) {
         private const val PREFS_NAME = "syna_diagnostics_prefs"
         private const val KEY_RECORDS = "error_records"
         private const val MAX_RECORDS = 250
+
+        /** Records older than this are pruned so storage cannot grow forever. */
+        private const val MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
+
+        /** Hard cap on the serialized JSON payload kept in SharedPreferences. */
+        private const val MAX_STORED_CHARS = 512 * 1024
     }
 
     private val prefs: SharedPreferences =
@@ -81,9 +87,9 @@ class DiagnosticsManager(context: Context) {
         recoverySucceeded: Boolean? = null
     ) {
         try {
-        val safeMsg = PrivacyController.sanitizeForLogs(message)
-        val safeDetails = PrivacyController.sanitizeForLogs(details)
-        val safeTrace = PrivacyController.sanitizeForLogs(stackTrace)
+        val safeMsg = PrivacyController.sanitizeForLogs(message).take(1000)
+        val safeDetails = PrivacyController.sanitizeForLogs(details).take(2000)
+        val safeTrace = PrivacyController.sanitizeForLogs(stackTrace).take(2500)
         val safeMetadata = PrivacyController.sanitizeForLogs(metadata).take(2000)
         val resolvedSeverity = severity ?: if (category == "PERFORMANCE") latencySeverity(safeMsg) else "ERROR"
         val fingerprint = computeFingerprint(type, safeMsg, source, correlationId)
@@ -273,20 +279,36 @@ class DiagnosticsManager(context: Context) {
         val raw = prefs.getString(KEY_RECORDS, null) ?: return
         try {
             val arr = JSONArray(raw)
+            val cutoff = System.currentTimeMillis() - MAX_AGE_MS
             synchronized(lock) {
                 records.clear()
                 for (i in 0 until arr.length()) {
                     val record = ErrorRecord.fromJson(arr.getJSONObject(i))
+                    // Drop stale records on load so retention is enforced even
+                    // when the app is not actively producing diagnostics.
+                    if (record.lastOccurrence < cutoff) continue
                     records.add(if (record.category == "PERFORMANCE") record.copy(severity = latencySeverity(record.message)) else record)
                 }
+                while (records.size > MAX_RECORDS) records.removeAt(records.lastIndex)
             }
         } catch (_: Exception) {
         }
     }
 
     private fun saveToPrefs() {
-        val arr = JSONArray()
+        val cutoff = System.currentTimeMillis() - MAX_AGE_MS
+        records.removeAll { it.lastOccurrence < cutoff }
+        while (records.size > MAX_RECORDS) records.removeAt(records.lastIndex)
+        var arr = JSONArray()
         records.forEach { arr.put(it.toJson()) }
-        prefs.edit().putString(KEY_RECORDS, arr.toString()).apply()
+        var serialized = arr.toString()
+        // Trim the oldest records until the stored payload fits the budget.
+        while (serialized.length > MAX_STORED_CHARS && records.size > 1) {
+            records.removeAt(records.lastIndex)
+            arr = JSONArray()
+            records.forEach { arr.put(it.toJson()) }
+            serialized = arr.toString()
+        }
+        prefs.edit().putString(KEY_RECORDS, serialized).apply()
     }
 }

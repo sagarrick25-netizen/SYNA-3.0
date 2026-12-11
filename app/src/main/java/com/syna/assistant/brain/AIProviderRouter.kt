@@ -20,7 +20,6 @@ import java.net.UnknownHostException
 import java.net.SocketTimeoutException
 import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit.NANOSECONDS
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
@@ -205,6 +204,15 @@ class AIProviderRouter(
 
         internal fun retryDelayMs(attempt: Int, jitterMs: Long = Random.nextLong(0L, 251L)): Long =
             minOf(250L * (1L shl attempt.coerceIn(0, 8)), 1_500L) + jitterMs.coerceIn(0L, 250L)
+
+        /**
+         * Per-call timeout in MILLISECONDS, bounded by the remaining request
+         * deadline. Always >= 1 ms so a call is never given a zero/nanosecond
+         * budget (the Phase 1 shared-transport bug applied this value as
+         * NANOSECONDS, expiring every provider call almost instantly).
+         */
+        internal fun effectiveCallTimeoutMs(perCallLimitMs: Long, remainingNanos: Long): Long =
+            minOf(perCallLimitMs, (remainingNanos / 1_000_000L).coerceAtLeast(1L))
 
         internal fun parseRetryAfterSeconds(value: String?, nowMs: Long = System.currentTimeMillis()): Long {
             val raw = value?.trim().orEmpty()
@@ -612,10 +620,10 @@ class AIProviderRouter(
             }) else null
             val res = if (streaming) executeStreamingPost(
                 provider, url, payload, headers, timing, requestId,
-                minOf(perCallLimitMs, (remainingNanos / 1_000_000L).coerceAtLeast(1L)),
+                effectiveCallTimeoutMs(perCallLimitMs, remainingNanos),
                 deltaCallback!!, onStreamReset, modelId, credentialId
             ) else executeSinglePost(provider, url, payload, headers, timing, requestId,
-                minOf(perCallLimitMs, (remainingNanos / 1_000_000L).coerceAtLeast(1L)), modelId, credentialId)
+                effectiveCallTimeoutMs(perCallLimitMs, remainingNanos), modelId, credentialId)
             if (res.isSuccess) {
                 onAttemptMetrics?.invoke(
                     (System.nanoTime() - attemptStarted) / 1_000_000L,
@@ -699,7 +707,9 @@ class AIProviderRouter(
             ?.firstOrNull { it.id == modelId }?.apiFamily.orEmpty()
         val request = ProviderStreamingTransport.buildRequest(provider, url, payload, headers, apiFamily)
             .newBuilder().tag(AttemptTiming::class.java, timing).build()
-        val call = client.newCall(request).also { it.timeout().timeout(callTimeoutMs, NANOSECONDS) }
+        // callTimeoutMs is in MILLISECONDS. Applying it as NANOSECONDS made
+        // every provider call expire almost instantly (shared-transport bug).
+        val call = client.newCall(request).also { it.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS) }
         if (requestId.isNotBlank()) activeCalls[requestId] = call
         try {
             call.execute().use { response ->
@@ -777,7 +787,8 @@ class AIProviderRouter(
             headers.forEach { (k, v) -> builder.addHeader(k, v) }
 
             val call = client.newCall(builder.build())
-            call.timeout().timeout(callTimeoutMs, NANOSECONDS)
+            // callTimeoutMs is in MILLISECONDS (see the streaming call site fix).
+            call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
             if (requestId.isNotBlank()) activeCalls[requestId] = call
             try { call.execute().use { resp ->
                 observeQuotaHeaders(provider, modelId, credentialId, resp.headers.toMultimap().mapValues { it.value.firstOrNull().orEmpty() })

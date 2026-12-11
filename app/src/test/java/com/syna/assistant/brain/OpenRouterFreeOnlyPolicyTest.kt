@@ -69,4 +69,21 @@ class OpenRouterFreeOnlyPolicyTest {
         assertTrue(OpenRouterFreeOnlyPolicy.isAllowed("openrouter", free.id, free))
         assertFalse(OpenRouterFreeOnlyPolicy.isAllowed("openrouter", "vendor/paid-model", free))
     }
+
+    @Test fun `a catalog containing only paid models selects nothing`() {
+        val catalog = ModelsCatalog.parse("""
+          {"version":3,"routing":{"provider_priority":["openrouter"],"roles":{"CHAT":{"models":["openrouter::vendor/paid-model"]}},
+            "task_tiers":{"normal":[],"medium":[],"heavy":[]}},
+           "providers":{"openrouter":{"enabled":true,"baseUrl":"https://example.invalid"}},
+           "model_catalog":{"openrouter::vendor/paid-model":{"id":"vendor/paid-model","enabled":true,"roles":["CHAT"],
+             "pricing":{"prompt":"0.001","completion":"0.002"},"pricing_verification":"verified","free_tier_status":"paid"}}}
+        """.trimIndent())
+        val selected = ModelSelector(catalog).selectModels("openrouter", TaskSpec(ModelRole.CHAT, estimatedContextTokens = 1))
+        assertTrue("Paid-only catalog must never be selected", selected.isEmpty())
+    }
+
+    @Test fun `missing or negative pricing is rejected even for an allowlisted ID`() {
+        assertTrue(select("nvidia/nemotron-3.5-super-vl:free", "{\"prompt\":\"-0.1\",\"completion\":\"0\"}").isEmpty())
+        assertTrue(select("nvidia/nemotron-3.5-super-vl:free", "{\"prompt\":\"0\"}").isEmpty())
+    }
 }

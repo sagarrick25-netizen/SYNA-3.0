@@ -111,27 +111,7 @@ export class SettingsController {
         break;
 
       case "provider-config":
-        this.detailEl.innerHTML = `
-          <div class="control-box">
-            <div>
-              <div class="control-title">Import provider credentials</div>
-              <div class="control-sub">Choose your local .env file. SYNA imports only configured provider key slots into encrypted device storage. Credential values are never shown in this screen or sent to the WebView.</div>
-            </div>
-          </div>
-          <button id="s-import-provider-config" class="primary-btn">Choose .env file</button>
-          <button id="s-refresh-provider-catalog" class="mini-btn">Refresh available model catalog</button>
-          <div class="control-sub">Catalog refresh runs in the background for providers with a configured key. Discovery never enables models or changes their role configuration.</div>
-          <div class="control-sub">The application package does not contain .env credentials. Provider and model choices remain in models.json.</div>
-        `;
-        this.detailEl.querySelector("#s-import-provider-config").onclick = () => {
-          const result = JSON.parse(this.bridge.requestProviderConfigImport());
-          if (!result.ok) this.showToast(result.error || "Could not open the file picker");
-          else this.showToast("Select the .env file from device storage");
-        };
-        this.detailEl.querySelector("#s-refresh-provider-catalog").onclick = () => {
-          const result = JSON.parse(this.bridge.refreshProviderCatalog());
-          this.showToast(result.ok ? "Model catalog refresh started" : (result.error || "Catalog refresh could not start"));
-        };
+        this.renderProviderConfig();
         break;
 
       case "voice":
@@ -389,6 +369,105 @@ export class SettingsController {
           }
         };
         break;
+    }
+  }
+
+  /**
+   * Render the ENV CONFIGURATION panel from actual native state.
+   * Never shows credential values; "Connected" is never claimed without a test.
+   */
+  renderProviderConfig(statusOverride = null) {
+    let status;
+    try {
+      status = statusOverride || JSON.parse(this.bridge.getProviderConfigStatus());
+    } catch (e) {
+      status = { locked: false, fileName: "", providers: [] };
+    }
+    const locked = !!status.locked;
+    const fileName = status.fileName || "";
+    const providers = status.providers || [];
+
+    const rows = providers.map((p) => {
+      let state;
+      if (!p.enabled) state = "Disabled";
+      else if (p.configured) state = "Configured — Not tested";
+      else state = "Not configured";
+      return `<div class="control-sub">• ${escapeHtml(p.name || p.id)}: ${escapeHtml(state)}</div>`;
+    }).join("") || `<div class="control-sub">No providers defined in models.json.</div>`;
+
+    const importedAt = status.importedAt
+      ? new Date(Number(status.importedAt)).toLocaleString()
+      : "";
+    const headline = locked
+      ? `🔒 Configuration Locked`
+      : (fileName ? `Unlocked (previous import: ${escapeHtml(fileName)})` : "Not imported");
+    const statusLine = locked ? "Imported successfully" : (fileName ? "Imported, currently unlocked" : "No configuration imported");
+
+    this.detailEl.innerHTML = `
+      <div class="control-box">
+        <div>
+          <div class="control-title">ENV CONFIGURATION</div>
+          <div class="control-sub">Status: ${escapeHtml(statusLine)}</div>
+          ${fileName ? `<div class="control-sub">File: ${escapeHtml(fileName)}</div>` : ""}
+          ${importedAt ? `<div class="control-sub">Imported: ${escapeHtml(importedAt)}</div>` : ""}
+          <div class="control-sub">${headline}</div>
+        </div>
+        <span style="font-size:20px;">${locked ? "🔒" : "🔓"}</span>
+      </div>
+      <div class="section-label">Provider configuration</div>
+      ${rows}
+      <div class="control-sub">Storage: securely saved in encrypted device storage. Configuration: ${locked ? "locked" : "editable"}.</div>
+      <div class="control-sub">Credential values are never shown here. "Connected" is only shown after a real provider test; existing keys mean "Configured — Not tested".</div>
+      <div class="mem-actions" style="margin-top:12px;">
+        ${locked
+          ? `<button id="s-unlock-provider-config" class="mini-btn">Unlock / Change Configuration</button>`
+          : `<button id="s-import-provider-config" class="primary-btn" style="flex:1;">Choose .env file</button>`}
+        ${fileName ? `<button id="s-remove-provider-config" class="mini-btn danger">Remove Configuration</button>` : ""}
+      </div>
+      <button id="s-refresh-provider-catalog" class="mini-btn" style="margin-top:8px;">Refresh available model catalog</button>
+      <div class="control-sub">Catalog refresh runs in the background for providers with a configured key. Discovery never enables models or changes their role configuration.</div>
+    `;
+
+    const importBtn = this.detailEl.querySelector("#s-import-provider-config");
+    if (importBtn) importBtn.onclick = () => {
+      const result = JSON.parse(this.bridge.requestProviderConfigImport());
+      if (!result.ok) this.showToast(result.error || "Could not open the file picker");
+      else this.showToast("Select the .env file from device storage");
+    };
+
+    const unlockBtn = this.detailEl.querySelector("#s-unlock-provider-config");
+    if (unlockBtn) unlockBtn.onclick = () => {
+      const ok = (typeof confirm === "function")
+        ? confirm("Change provider configuration? Current credentials stay valid until a replacement import succeeds.")
+        : true;
+      if (!ok) return;
+      const res = JSON.parse(this.bridge.unlockProviderConfig());
+      if (res.ok) { this.showToast("Configuration unlocked"); this.renderProviderConfig(res.status); }
+      else this.showToast(res.error || "Unlock failed");
+    };
+
+    const removeBtn = this.detailEl.querySelector("#s-remove-provider-config");
+    if (removeBtn) removeBtn.onclick = () => {
+      const ok = (typeof confirm === "function")
+        ? confirm("Remove all imported provider credentials? This cannot be undone.")
+        : true;
+      if (!ok) return;
+      const res = JSON.parse(this.bridge.removeProviderConfig());
+      if (res.ok) { this.showToast("Configuration removed"); this.renderProviderConfig(res.status); }
+      else this.showToast(res.error || "Remove failed");
+    };
+
+    const refreshBtn = this.detailEl.querySelector("#s-refresh-provider-catalog");
+    if (refreshBtn) refreshBtn.onclick = () => {
+      const result = JSON.parse(this.bridge.refreshProviderCatalog());
+      this.showToast(result.ok ? "Model catalog refresh started" : (result.error || "Catalog refresh could not start"));
+    };
+  }
+
+  /** Called from the native import callback; re-renders only if the section is visible. */
+  applyProviderConfigStatus(status) {
+    if (this.activeSection === "provider-config" && this.detailEl) {
+      this.renderProviderConfig(status || null);
     }
   }
 

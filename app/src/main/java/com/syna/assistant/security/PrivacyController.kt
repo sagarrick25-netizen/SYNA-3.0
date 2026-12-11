@@ -51,18 +51,38 @@ class PrivacyController(context: Context) {
     }
 
     companion object {
+        /** Provider key shapes are redacted first, before generic label rules. */
         private val SECRET_PATTERNS = listOf(
             Regex("AIza[0-9A-Za-z\\-_]{20,}"),
             Regex("sk-[A-Za-z0-9\\-_]{16,}"),
             Regex("gsk_[A-Za-z0-9\\-_]{16,}"),
+            Regex("nvapi-[A-Za-z0-9\\-_]{16,}"),
+            Regex("hf_[A-Za-z0-9]{16,}"),
+            Regex("xai-[A-Za-z0-9\\-_]{16,}"),
+            Regex("pplx-[A-Za-z0-9\\-_]{16,}"),
             Regex("Bearer\\s+[A-Za-z0-9\\-._~+/]+=*", RegexOption.IGNORE_CASE),
-            Regex("key=[A-Za-z0-9\\-_]{12,}", RegexOption.IGNORE_CASE)
+            // URL-style query key, not the `api_key=` label (handled below).
+            Regex("[?&]key=[A-Za-z0-9\\-_]{12,}", RegexOption.IGNORE_CASE)
+        )
+
+        /**
+         * Catches labelled secrets that do not match a known key shape, e.g.
+         * `API_KEY=...`, `Authorization: ...`, `password = ...`. The label is
+         * preserved so diagnostics stay readable while the value is removed.
+         */
+        private val LABELLED_SECRET = Regex(
+            "(?i)\\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|authorization)\\b" +
+                "\\s*[:=]\\s*[\"']?[^\\s\"',;}]{4,}",
+            RegexOption.IGNORE_CASE
         )
 
         fun sanitizeForLogs(input: String): String {
             var out = input
             for (pattern in SECRET_PATTERNS) {
                 out = out.replace(pattern, "[REDACTED]")
+            }
+            out = out.replace(LABELLED_SECRET) { match ->
+                "${match.groupValues[1]}=[REDACTED]"
             }
             return out
         }
