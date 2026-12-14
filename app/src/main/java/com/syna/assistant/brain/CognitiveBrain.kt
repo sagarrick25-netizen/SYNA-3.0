@@ -52,6 +52,11 @@ class CognitiveBrain(
     ): Result<String> {
         val stableRequestId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
             .ifBlank { UUID.randomUUID().toString() }
+        if (router.isCancelled(stableRequestId)) {
+            return Result.failure(AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = stableRequestId
+            ))
+        }
 
         // Exact, locally supported commands go through the existing ToolRegistry
         // before task classification or provider selection.
@@ -106,13 +111,22 @@ class CognitiveBrain(
             }
         }
         onRequestPolicy(backgroundAutomationAllowed)
+        if (router.isCancelled(stableRequestId)) {
+            tools.releaseTask(taskId)
+            return Result.failure(AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = stableRequestId
+            ))
+        }
 
         // Approval time is user wait time, not provider latency budget.
         val metrics = RequestMetrics(complexity.requestBudgetMs)
 
-        memory.appendMessage("user", userText)
         val systemPrompt = promptBuilder.buildSystemPrompt(userText)
+        // Read prior turns before this request is persisted. The current utterance
+        // is added in memory so it reaches the provider even if history storage is
+        // full or the text is rejected by the secret filter.
         val rawHistory = memory.getRecentMessages(18)
+        val requestHistory = rawHistory + ("user" to userText)
 
         var lastError: Throwable? = null
         var streamedOutputDelivered = false
@@ -139,6 +153,12 @@ class CognitiveBrain(
         var nextTaskTier: TaskTier? = null
         var escalationSignal: TierEscalationRequired? = null
         for (target in targets) {
+            if (router.isCancelled(stableRequestId)) {
+                lastError = AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = stableRequestId
+                )
+                break
+            }
             if (target.emergencyCredential && !mayUseEmergencyCredential(taskSpec, lastError)) break
             if (System.nanoTime() >= metrics.deadlineNanos) {
                 lastError = AIProviderRouter.ProviderException(
@@ -162,7 +182,7 @@ class CognitiveBrain(
             if (validated.isFailure) {
                 lastError = validated.exceptionOrNull()
                 val invalid = lastError as? AIProviderRouter.ProviderException
-                router.onTargetResult(target, invalid?.kind ?: AIProviderRouter.ErrorKind.INVALID_MODEL)
+                router.onTargetResult(target, invalid?.kind ?: AIProviderRouter.ErrorKind.INVALID_MODEL, requestId = stableRequestId)
                 if (target != targets.lastOrNull()) {
                     metrics.beginFallback()
                     diagnostics?.recordEvent("EVENT", "WARNING", "AIProviderRouter", "ProviderFallback",
@@ -175,7 +195,7 @@ class CognitiveBrain(
             }
 
             val outputBudget = tokenManager.resolveOutputBudget(target.provider, settings.maxOutputTokens)
-            val trimmedHistory = tokenManager.trimHistory(rawHistory, systemPrompt, target.provider, outputBudget)
+            val trimmedHistory = tokenManager.trimHistory(requestHistory, systemPrompt, target.provider, outputBudget)
 
             val res = when (target.provider) {
                 "gemini" -> runGeminiLoop(
@@ -218,8 +238,16 @@ class CognitiveBrain(
 
             if (res.isSuccess) {
                 val reply = res.getOrThrow()
-                router.onTargetResult(target, null)
-                memory.appendMessage("assistant", reply)
+                if (router.isCancelled(stableRequestId)) {
+                    return Result.failure(AIProviderRouter.ProviderException(
+                        AIProviderRouter.ErrorKind.CANCELLED,
+                        "Request cancelled.",
+                        target.provider,
+                        requestId = stableRequestId
+                    ))
+                }
+                router.onTargetResult(target, null, requestId = stableRequestId)
+                persistTurn(userText, reply)
                 recordMetrics(metrics, complexity, "success", taskId = taskId, requestId = stableRequestId,
                     taskTier = taskSpec.taskTier)
                 return Result.success(reply)
@@ -229,7 +257,7 @@ class CognitiveBrain(
             if (escalation != null && !toolExecutionStarted && escalationCount < 2) {
                 // The model returned a concrete multi-action tool plan. No action
                 // has run, so changing tier cannot duplicate side effects.
-                router.onTargetResult(target, null)
+                router.onTargetResult(target, null, requestId = stableRequestId)
                 nextTaskTier = escalation.nextTier
                 escalationSignal = escalation
                 break
@@ -238,7 +266,7 @@ class CognitiveBrain(
             lastError = res.exceptionOrNull()
             val pEx = lastError as? AIProviderRouter.ProviderException
             // Report the outcome so the router rotates credentials/models next time.
-            router.onTargetResult(target, pEx?.kind, pEx?.retryAfterSeconds ?: 0L)
+            router.onTargetResult(target, pEx?.kind, pEx?.retryAfterSeconds ?: 0L, requestId = stableRequestId)
             // Fallback policy is owned by the router (single source of truth).
             // Once any answer bytes are visible, do not append a different model's answer.
             val canFallback = !streamedOutputDelivered && !toolExecutionStarted && pEx != null && AIProviderRouter.isFallbackEligible(pEx.kind)
@@ -274,14 +302,44 @@ class CognitiveBrain(
             tools.releaseTask(taskId)
         }
 
-        val finalErr = lastError ?: IllegalStateException(
+        val finalErr = if (router.isCancelled(stableRequestId)) {
+            AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.CANCELLED,
+                "Request cancelled.",
+                metrics.lastProvider,
+                requestId = stableRequestId
+            )
+        } else lastError ?: IllegalStateException(
             "No remaining configured provider/model/credential route is currently eligible. Check models.json, .env, and recent provider cooldowns."
         )
-        diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage", taskId = taskId,
-            sessionId = stableRequestId, correlationId = stableRequestId)
-        recordMetrics(metrics, complexity, "failure", finalErr.message, taskId, stableRequestId,
-            taskTier = taskSpec.taskTier)
+        if ((finalErr as? AIProviderRouter.ProviderException)?.kind == AIProviderRouter.ErrorKind.CANCELLED) {
+            diagnostics?.recordEvent(
+                "EVENT", "INFO", "CognitiveBrain", "RequestCancelled",
+                "Request stopped before a final answer was produced",
+                taskId = taskId, sessionId = stableRequestId, correlationId = stableRequestId,
+                outcome = "cancelled"
+            )
+        } else {
+            diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage", taskId = taskId,
+                sessionId = stableRequestId, correlationId = stableRequestId)
+        }
+        recordMetrics(metrics, complexity, if (router.isCancelled(stableRequestId)) "cancelled" else "failure",
+            finalErr.message, taskId, stableRequestId, taskTier = taskSpec.taskTier)
         return Result.failure(finalErr)
+    }
+
+    /** Persist a completed turn only after a final answer exists. */
+    private fun persistTurn(userText: String, reply: String) {
+        runCatching {
+            memory.appendMessage("user", userText)
+            memory.appendMessage("assistant", reply)
+        }.onFailure { error ->
+            diagnostics?.recordError(
+                "ConversationPersistFailed",
+                "A completed conversation turn could not be persisted (${error.javaClass.simpleName}).",
+                "CognitiveBrain", category = "WARNING", severity = "WARNING"
+            )
+        }
     }
 
     private fun executeLocalIntent(
@@ -297,8 +355,13 @@ class CognitiveBrain(
             is LocalIntent.OpenApp -> Triple("open_app", JSONObject().put("app_name", intent.appName), intent.appName)
         }
         val taskSummary = tools.buildTaskSummary(userText, appScope)
-        memory.appendMessage("user", userText)
         onStatus("Running the supported phone action...")
+        if (router.isCancelled(requestId)) {
+            tools.releaseTask(taskId)
+            return Result.failure(AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = requestId
+            ))
+        }
         if (tools.isTaskOrdinaryAction(toolName)) {
             onStatus("Checking task permission...")
             if (!tools.requestTaskAuthorization(taskId, taskSummary, appScope)) {
@@ -311,7 +374,8 @@ class CognitiveBrain(
         }
         onRequestPolicy(true)
         return try {
-            val result = tools.execute(toolName, arguments, taskId, taskSummary, userText)
+            val result = tools.execute(toolName, arguments, taskId, taskSummary, userText,
+                isCancelled = { router.isCancelled(requestId) })
             if (!result.optBoolean("ok", false)) {
                 val message = result.optString("error", "The phone action failed or could not be verified.")
                 diagnostics?.recordEvent("EVENT", "WARNING", "LocalIntent", "LocalActionFailed", "Supported local action did not succeed", metadata = JSONObject()
@@ -327,7 +391,12 @@ class CognitiveBrain(
                         else "The request to open ${intent.appName} was accepted, but the active app could not be verified."
                     }
                 }
-                memory.appendMessage("assistant", reply)
+                if (router.isCancelled(requestId)) {
+                    return Result.failure(AIProviderRouter.ProviderException(
+                        AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = requestId
+                    ))
+                }
+                persistTurn(userText, reply)
                 diagnostics?.recordEvent("EVENT", "INFO", "LocalIntent", "LocalActionCompleted", "A supported local action completed through ToolRegistry", metadata = JSONObject()
                     .put("tool", toolName).put("verified", result.optBoolean("verified", false))
                     .put("state", result.optString("state", "accepted")).toString(), taskId = taskId,
@@ -526,6 +595,11 @@ class CognitiveBrain(
         val executedSignatures = HashSet<String>()
 
         repeat(maxRounds) { round ->
+            if (router.isCancelled(requestId)) {
+                return Result.failure(AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = requestId
+                ))
+            }
             metrics?.rounds?.incrementAndGet()
             onStatus("Thinking...")
             val payload = JSONObject().apply {
@@ -595,13 +669,24 @@ class CognitiveBrain(
                 val toolOut = if (!executedSignatures.add(sig)) {
                     JSONObject().put("ok", false).put("state", "skipped_duplicate").put("error", "Duplicate tool call prevented.")
                 } else {
+                    if (router.isCancelled(requestId)) {
+                        return Result.failure(AIProviderRouter.ProviderException(
+                            AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = requestId
+                        ))
+                    }
                     onStatus("Running $fnName...")
                     metrics?.toolCalls?.incrementAndGet()
                     val tt0 = System.nanoTime()
                     onToolExecution()
-                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary, sourceUserText)
+                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary, sourceUserText,
+                        isCancelled = { router.isCancelled(requestId) })
                     metrics?.toolNanos?.addAndGet(System.nanoTime() - tt0)
                     out
+                }
+                if (router.isCancelled(requestId)) {
+                    return Result.failure(AIProviderRouter.ProviderException(
+                        AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = requestId
+                    ))
                 }
                 responseParts.put(JSONObject().apply {
                     put("functionResponse", JSONObject().apply {
@@ -655,6 +740,11 @@ class CognitiveBrain(
         val executedSignatures = HashSet<String>()
 
         repeat(maxRounds) { round ->
+            if (router.isCancelled(requestId)) {
+                return Result.failure(AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = requestId
+                ))
+            }
             metrics?.rounds?.incrementAndGet()
             onStatus("Thinking...")
             val payload = JSONObject().apply {
@@ -713,13 +803,24 @@ class CognitiveBrain(
                 val toolOut = if (!executedSignatures.add(sig)) {
                     JSONObject().put("ok", false).put("state", "skipped_duplicate").put("error", "Duplicate tool call prevented.")
                 } else {
+                    if (router.isCancelled(requestId)) {
+                        return Result.failure(AIProviderRouter.ProviderException(
+                            AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = requestId
+                        ))
+                    }
                     onStatus("Running $fnName...")
                     metrics?.toolCalls?.incrementAndGet()
                     val tt0 = System.nanoTime()
                     onToolExecution()
-                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary, sourceUserText)
+                    val out = tools.execute(fnName, fnArgs, taskId, taskSummary, sourceUserText,
+                        isCancelled = { router.isCancelled(requestId) })
                     metrics?.toolNanos?.addAndGet(System.nanoTime() - tt0)
                     out
+                }
+                if (router.isCancelled(requestId)) {
+                    return Result.failure(AIProviderRouter.ProviderException(
+                        AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = requestId
+                    ))
                 }
                 messages.put(JSONObject().apply {
                     put("role", "tool")

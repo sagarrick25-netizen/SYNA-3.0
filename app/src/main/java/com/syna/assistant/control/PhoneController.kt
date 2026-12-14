@@ -128,6 +128,45 @@ class PhoneController(private val context: Context) {
         return JSONObject().put("ok", true).put("url", normalized)
     }
 
+    /**
+     * Open a YouTube search, watch URL, or bare video id.
+     *
+     * The YouTube package is preferred when installed so the accessibility
+     * flow (and playback verification) acts on the native player rather than a
+     * browser tab. The return value reports only that the intent was accepted;
+     * playback is verified separately.
+     */
+    fun openYouTubeSearch(query: String): JSONObject {
+        val clean = query.trim()
+        if (clean.isEmpty()) {
+            return JSONObject().put("ok", false).put("state", "empty_query")
+                .put("error", "A search query or YouTube URL is required.")
+        }
+        val normalized = when {
+            clean.startsWith("http://") || clean.startsWith("https://") -> clean
+            clean.matches(Regex("^[A-Za-z0-9_-]{11}$")) -> "https://www.youtube.com/watch?v=$clean"
+            else -> "https://www.youtube.com/results?search_query=${Uri.encode(clean)}"
+        }
+        var intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val packageManager = context.packageManager
+        if (normalized.contains("youtube.com") || normalized.contains("youtu.be")) {
+            val youtubeIntent = Intent(intent).setPackage("com.google.android.youtube")
+            if (youtubeIntent.resolveActivity(packageManager) != null) {
+                intent = youtubeIntent
+            }
+        }
+        return try {
+            context.startActivity(intent)
+            JSONObject().put("ok", true).put("accepted", true).put("verified", false)
+                .put("state", "youtube_opened").put("query", clean).put("url", normalized)
+        } catch (error: Exception) {
+            JSONObject().put("ok", false).put("state", "launch_failed")
+                .put("error", error.message ?: "No app could open the YouTube URL.")
+        }
+    }
+
     fun openSettingsPanel(panel: String): JSONObject {
         val action = when (panel.lowercase()) {
             "wifi" -> Settings.ACTION_WIFI_SETTINGS

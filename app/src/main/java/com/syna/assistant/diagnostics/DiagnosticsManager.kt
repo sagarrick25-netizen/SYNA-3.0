@@ -6,7 +6,6 @@ import com.syna.assistant.security.PrivacyController
 import org.json.JSONArray
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -49,13 +48,6 @@ class DiagnosticsManager(context: Context) {
         }
     }
 
-    private fun computeFingerprint(type: String, message: String, source: String, correlationId: String): String {
-        val base = "${type.lowercase(Locale.ROOT)}|${message.lowercase(Locale.ROOT)}|${source.lowercase(Locale.ROOT)}"
-        val input = if (correlationId.isBlank()) base else "$base|${correlationId.lowercase(Locale.ROOT)}"
-        return MessageDigest.getInstance("MD5").digest(input.toByteArray())
-            .joinToString("") { "%02x".format(it) }
-    }
-
     fun installUncaughtExceptionHandler() {
         if (previousHandler != null) return
         previousHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -92,7 +84,7 @@ class DiagnosticsManager(context: Context) {
         val safeTrace = PrivacyController.sanitizeForLogs(stackTrace).take(2500)
         val safeMetadata = PrivacyController.sanitizeForLogs(metadata).take(2000)
         val resolvedSeverity = severity ?: if (category == "PERFORMANCE") latencySeverity(safeMsg) else "ERROR"
-        val fingerprint = computeFingerprint(type, safeMsg, source, correlationId)
+        val fingerprint = DiagnosticFingerprint.compute(category, type, safeMsg, source, correlationId, safeMetadata)
         val now = System.currentTimeMillis()
 
         synchronized(lock) {
@@ -105,14 +97,14 @@ class DiagnosticsManager(context: Context) {
                     lastOccurrence = now,
                     stackTrace = if (safeTrace.isNotBlank()) safeTrace else existing.stackTrace,
                     timestamp = now,
-                    severity = resolvedSeverity,
-                    metadata = safeMetadata,
-                    taskId = taskId,
-                    sessionId = sessionId,
-                    correlationId = correlationId,
-                    outcome = outcome,
-                    recoveryAction = recoveryAction,
-                    recoverySucceeded = recoverySucceeded
+                    severity = maxSeverity(existing.severity, resolvedSeverity),
+                    metadata = if (safeMetadata == "{}") existing.metadata else safeMetadata,
+                    taskId = taskId.ifBlank { existing.taskId },
+                    sessionId = sessionId.ifBlank { existing.sessionId },
+                    correlationId = correlationId.ifBlank { existing.correlationId },
+                    outcome = outcome.ifBlank { existing.outcome },
+                    recoveryAction = recoveryAction.ifBlank { existing.recoveryAction },
+                    recoverySucceeded = recoverySucceeded ?: existing.recoverySucceeded
                 )
                 records[existingIndex] = updated
                 // Move to front (most recent first)
@@ -204,16 +196,26 @@ class DiagnosticsManager(context: Context) {
         val topFrame = throwable.stackTrace.firstOrNull()?.let {
             "${it.fileName ?: "Unknown"}:${it.lineNumber}"
         } ?: source
+        // Preserve the caller-supplied component for attribution; the top frame
+        // is evidence, not the component name.
+        val component = source.ifBlank { topFrame }
+        val evidence = if (source.isNotBlank() && topFrame != source) "topFrame=$topFrame" else ""
         recordError(
             type = type,
             message = throwable.message ?: throwable.javaClass.simpleName,
-            source = topFrame,
-            details = details,
+            source = component,
+            details = listOf(details, evidence).filter { it.isNotBlank() }.joinToString("\n"),
             stackTrace = sw.toString().take(2500),
             taskId = taskId,
             sessionId = sessionId,
             correlationId = correlationId
         )
+    }
+
+    private fun maxSeverity(first: String, second: String): String {
+        val rank = mapOf("UNKNOWN" to 0, "INFO" to 1, "NORMAL" to 1, "WARNING" to 2, "SLOW" to 2,
+            "ERROR" to 3, "VERY_SLOW" to 3, "CRITICAL" to 4)
+        return if ((rank[second] ?: 0) >= (rank[first] ?: 0)) second else first
     }
 
     fun getErrorsJson(): JSONArray {

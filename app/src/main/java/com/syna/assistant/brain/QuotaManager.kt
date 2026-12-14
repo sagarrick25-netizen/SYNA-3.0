@@ -36,6 +36,43 @@ class QuotaManager(
 
     private val records = ConcurrentHashMap<String, Snapshot>()
 
+    companion object {
+        /**
+         * Parse a provider reset value into an absolute epoch millisecond time.
+         *
+         * Groq documents Go-style durations such as `7.66s` and `1m2.4s`, while
+         * other providers send plain seconds or an absolute timestamp. Unknown
+         * values stay unknown rather than being guessed.
+         */
+        internal fun parseResetMillis(raw: String, nowMs: Long = System.currentTimeMillis()): Long? {
+            val value = raw.trim().lowercase()
+            if (value.isEmpty()) return null
+            value.toLongOrNull()?.let { numeric ->
+                return if (numeric > 1_000_000_000_000L) numeric else nowMs + numeric.coerceAtLeast(0L) * 1_000L
+            }
+            value.toDoubleOrNull()?.let { seconds ->
+                return nowMs + (seconds * 1_000.0).toLong().coerceAtLeast(0L)
+            }
+            var totalMs = 0.0
+            var index = 0
+            val part = Regex("(\\d+(?:\\.\\d+)?)(ms|h|m|s)")
+            while (index < value.length) {
+                val match = part.find(value, index) ?: return null
+                if (match.range.first != index) return null
+                val amount = match.groupValues[1].toDoubleOrNull() ?: return null
+                totalMs += when (match.groupValues[2]) {
+                    "ms" -> amount
+                    "s" -> amount * 1_000.0
+                    "m" -> amount * 60_000.0
+                    "h" -> amount * 3_600_000.0
+                    else -> return null
+                }
+                index = match.range.last + 1
+            }
+            return nowMs + totalMs.toLong().coerceAtLeast(0L)
+        }
+    }
+
     init { restore(store.read()) }
 
     private fun key(provider: String, model: String, credential: String) =
@@ -72,9 +109,7 @@ class QuotaManager(
         fun long(vararg names: String) = names.firstNotNullOfOrNull { h[it]?.toLongOrNull() }
         fun reset(vararg names: String): Long? {
             val raw = names.firstNotNullOfOrNull { h[it] } ?: return null
-            val seconds = raw.removeSuffix("s").toDoubleOrNull()
-            return seconds?.let { now() + (it * 1000).toLong().coerceAtLeast(0) }
-                ?: raw.toLongOrNull()?.let { value -> if (value > 1_000_000_000_000L) value else value * 1000L }
+            return parseResetMillis(raw, now())
         }
         val rpmLimit = long("x-ratelimit-limit-requests", "ratelimit-limit-requests", "x-ratelimit-limit")
         val rpmRemaining = long("x-ratelimit-remaining-requests", "ratelimit-remaining-requests", "x-ratelimit-remaining")

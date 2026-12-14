@@ -330,6 +330,18 @@ input:focus, select:focus { border-color: var(--accent); }
   cursor: pointer;
 }
 
+.stop-btn {
+  padding: 11px 14px;
+  border-radius: 20px;
+  border: 1px solid var(--danger);
+  background: transparent;
+  color: var(--danger);
+  font-weight: 700;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+
 /* Modal & Settings */
 .modal {
   position: fixed;

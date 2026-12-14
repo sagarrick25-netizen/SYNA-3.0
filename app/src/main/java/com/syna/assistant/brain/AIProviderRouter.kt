@@ -153,6 +153,13 @@ class AIProviderRouter(
         internal const val MAX_RETRIES = 1
 
         /**
+         * A 429 with a short Retry-After can be retried on the same target. Longer
+         * waits are delegated to an eligible alternate provider instead of freezing
+         * the foreground request; the target still enters quota cooldown.
+         */
+        internal const val MAX_INLINE_RETRY_AFTER_SECONDS = 3L
+
+        /**
          * True when trying another configured provider could plausibly succeed.
          * Malformed requests, cancelled requests and offline devices will fail
          * everywhere, so they must not cycle through every provider.
@@ -226,8 +233,14 @@ class AIProviderRouter(
 
         internal fun classifyRateLimitError(provider: String, message: String, retryAfterSeconds: Long, requestId: String = ""): ProviderException {
             val lower = message.lowercase()
-            val explicitDaily = listOf("daily", "per-day", "per day", "per 24 hours", "daily quota").any(lower::contains)
-            val explicitShortWindow = listOf("per-minute", "per minute", "per-second", "per second", "tokens/minute", "requests/minute").any(lower::contains)
+            val explicitDaily = listOf(
+                "daily", "per-day", "per day", "per 24 hours", "daily quota",
+                "requests per day", "tokens per day", "rpd", "tpd"
+            ).any(lower::contains)
+            val explicitShortWindow = listOf(
+                "per-minute", "per minute", "per-second", "per second",
+                "tokens/minute", "requests/minute", "rpm", "tpm"
+            ).any(lower::contains)
             val isDaily = explicitDaily || (retryAfterSeconds > 3_600L && !explicitShortWindow)
             return if (isDaily) ProviderException(
                 ErrorKind.DAILY_QUOTA_EXHAUSTED,
@@ -299,6 +312,31 @@ class AIProviderRouter(
     }
 
     fun clearCancellation(requestId: String) { cancelledRequests.remove(requestId) }
+
+    fun isCancelled(requestId: String): Boolean =
+        requestId.isNotBlank() && requestId in cancelledRequests
+
+    /**
+     * Sleep in short slices so Stop is honoured even though the worker thread is
+     * not interrupted by coroutine cancellation.
+     *
+     * @return false when the request was cancelled while waiting.
+     */
+    private fun sleepUnlessCancelled(requestId: String, waitMs: Long): Boolean {
+        var remaining = waitMs.coerceAtLeast(0L)
+        while (remaining > 0L) {
+            if (isCancelled(requestId)) return false
+            val slice = minOf(remaining, 50L)
+            try {
+                Thread.sleep(slice)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            remaining -= slice
+        }
+        return !isCancelled(requestId)
+    }
 
     fun validateModelForProvider(provider: String, model: String): Result<String> {
         val clean = model.trim()
@@ -414,7 +452,12 @@ class AIProviderRouter(
      * credential/model. Credential errors cool only that credential; model
      * errors cool only that model. `kind == null` means success.
      */
-    fun onTargetResult(target: ProviderTarget, kind: ErrorKind?, retryAfterSeconds: Long = 0L) {
+    fun onTargetResult(
+        target: ProviderTarget,
+        kind: ErrorKind?,
+        retryAfterSeconds: Long = 0L,
+        requestId: String = ""
+    ) {
         val targetKey = targetKey(target)
         if (kind == null) {
             creds.markSuccess(target.credentialId)
@@ -430,7 +473,7 @@ class AIProviderRouter(
                     metadata = JSONObject().put("provider", target.provider).put("model", target.model)
                         .put("credentialClass", if (target.emergencyCredential) "emergency" else "primary")
                         .put("retryAfterSeconds", retryAfterSeconds.coerceAtLeast(0)).toString(),
-                    outcome = "cooldown")
+                    sessionId = requestId, correlationId = requestId, outcome = "cooldown")
             }
         }
         if (kind in setOf(ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR)) {
@@ -625,6 +668,9 @@ class AIProviderRouter(
             ) else executeSinglePost(provider, url, payload, headers, timing, requestId,
                 effectiveCallTimeoutMs(perCallLimitMs, remainingNanos), modelId, credentialId)
             if (res.isSuccess) {
+                if (isCancelled(requestId)) return Result.failure(
+                    ProviderException(ErrorKind.CANCELLED, "Request cancelled.", provider, requestId = requestId)
+                )
                 onAttemptMetrics?.invoke(
                     (System.nanoTime() - attemptStarted) / 1_000_000L,
                     timing.dnsDurationNanos.takeIf { it > 0L }?.div(1_000_000L),
@@ -636,8 +682,9 @@ class AIProviderRouter(
             }
 
             val ex = res.exceptionOrNull() as? ProviderException
-            val shouldRetry = ex != null && canRetryStreamFailure(visibleOutputDelivered, ex.kind) && attempt < retryLimit &&
-                (ex.kind != ErrorKind.RATE_LIMITED || ex.retryAfterSeconds in 0..2) &&
+            val shouldRetry = ex != null && !isCancelled(requestId) &&
+                canRetryStreamFailure(visibleOutputDelivered, ex.kind) && attempt < retryLimit &&
+                (ex.kind != ErrorKind.RATE_LIMITED || ex.retryAfterSeconds in 0..MAX_INLINE_RETRY_AFTER_SECONDS) &&
                 requestDeadlineNanos - System.nanoTime() > 300_000_000L
             onAttemptMetrics?.invoke(
                 (System.nanoTime() - attemptStarted) / 1_000_000L,
@@ -667,9 +714,12 @@ class AIProviderRouter(
                 return res
             }
 
-            val waitMs = if (ex!!.kind == ErrorKind.RATE_LIMITED && ex.retryAfterSeconds in 1..2) {
-                ex.retryAfterSeconds * 1_000L
+            val waitMs = if (ex!!.kind == ErrorKind.RATE_LIMITED && ex.retryAfterSeconds in 1..MAX_INLINE_RETRY_AFTER_SECONDS) {
+                ex.retryAfterSeconds * 1_000L + Random.nextLong(0L, 151L)
             } else retryDelayMs(attempt)
+            if (waitMs >= (requestDeadlineNanos - System.nanoTime()) / 1_000_000L) {
+                return res
+            }
             runCatching {
                 diagnostics?.recordEvent(
                     "EVENT", "INFO", "AIProviderRouter", "ProviderRetryScheduled",
@@ -679,10 +729,7 @@ class AIProviderRouter(
                     sessionId = requestId, correlationId = requestId
                 )
             }
-            try {
-                Thread.sleep(waitMs)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+            if (!sleepUnlessCancelled(requestId, waitMs)) {
                 return Result.failure(ProviderException(ErrorKind.CANCELLED, "Request cancelled.", provider, requestId = requestId))
             }
             attempt++

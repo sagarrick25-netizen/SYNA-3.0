@@ -58,9 +58,9 @@ class WebAppBridge(
     private val onRefreshProviderCatalog: () -> Unit = {}
 ) {
     private val activeRequests = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
-    private val pendingContent = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val voiceRequestIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val backgroundAutomationRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val requestStates = RequestCancellationRegistry()
 
     @JavascriptInterface
     fun getSettings(): String = settings.toJson().toString()
@@ -164,8 +164,9 @@ class WebAppBridge(
     private fun submitMessage(text: String, requestId: String, isVoice: Boolean): String {
         val clean = text.trim()
         if (clean.isEmpty()) return ""
-        val contentKey = clean
-        if (pendingContent.putIfAbsent(contentKey, requestId) != null) return ""
+        // Request identity, not message text, is the deduplication key. Two
+        // legitimate identical utterances ("yes", "yes") must both run.
+        if (!requestStates.register(requestId)) return ""
         if (isVoice) voiceRequestIds.add(requestId)
         val job = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val streamPending = StringBuilder()
@@ -190,6 +191,7 @@ class WebAppBridge(
                     emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "reset").toString())
                 })
                 currentCoroutineContext().ensureActive()
+                if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
                 result.onSuccess { reply ->
                     flushStream()
                     val safeReply = if (reply.isBlank() || reply.equals("null", true))
@@ -223,23 +225,33 @@ class WebAppBridge(
                     }
                 }.onFailure { error ->
                     flushStream()
-                    val friendly = userFacingProviderError(error)
-                    emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
-                    if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
-                    diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage", sessionId = requestId, correlationId = requestId)
+                    if (requestStates.isCancelled(requestId) || isCancellation(error)) {
+                        diagnostics.recordEvent(
+                            "EVENT", "INFO", "WebAppBridge", "RequestCancelled",
+                            "Cancelled request produced no reply or error bubble",
+                            sessionId = requestId, correlationId = requestId, outcome = "cancelled"
+                        )
+                    } else {
+                        val friendly = userFacingProviderError(error)
+                        emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
+                        if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
+                        diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage", sessionId = requestId, correlationId = requestId)
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
                 flushStream()
-                val friendly = userFacingProviderError(error)
-                emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
-                if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
-                diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage", sessionId = requestId, correlationId = requestId)
+                if (!requestStates.isCancelled(requestId) && !isCancellation(error)) {
+                    val friendly = userFacingProviderError(error)
+                    emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
+                    if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
+                    diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage", sessionId = requestId, correlationId = requestId)
+                }
             } finally {
                 router.clearCancellation(requestId)
+                requestStates.finish(requestId)
                 activeRequests.remove(requestId)
-                pendingContent.remove(contentKey, requestId)
                 voiceRequestIds.remove(requestId)
                 backgroundAutomationRequests.remove(requestId)
                 if (isVoice) voice.onRequestPipelineFinished(requestId)
@@ -248,6 +260,41 @@ class WebAppBridge(
         activeRequests[requestId] = job
         job.start()
         return requestId
+    }
+
+    private fun isCancellation(error: Throwable): Boolean =
+        error is CancellationException ||
+            (error as? AIProviderRouter.ProviderException)?.kind == AIProviderRouter.ErrorKind.CANCELLED
+
+    private fun taskIdFor(requestId: String): String {
+        val stable = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
+            .ifBlank { requestId }
+        return "task_$stable"
+    }
+
+    /**
+     * Single cancellation path for text, voice and pending approvals.
+     *
+     * All underlying operations are idempotent; only the first cancellation
+     * emits an event and a UI callback. Repeated Stop presses therefore cannot
+     * produce duplicate bubbles, diagnostics or state changes.
+     */
+    private fun cancelRequestInternal(requestId: String, notify: Boolean, reason: String): Boolean {
+        if (requestId.isBlank()) return false
+        val newly = requestStates.cancel(requestId)
+        approvalManager.cancelTaskRequests(taskIdFor(requestId))
+        SynaAccessibilityService.instance?.interruptActiveAction()
+        router.cancelRequest(requestId)
+        activeRequests.remove(requestId)?.cancel()
+        voice.cancelRequest(requestId)
+        if (newly) {
+            diagnostics.recordEvent(
+                "EVENT", "INFO", "WebAppBridge", "RequestCancelled", reason,
+                sessionId = requestId, correlationId = requestId, outcome = "cancelled"
+            )
+            if (notify) emitEvent("onBrainCancelled", JSONObject().put("requestId", requestId).toString())
+        }
+        return newly
     }
 
     private fun userFacingProviderError(error: Throwable): String {
@@ -268,22 +315,21 @@ class WebAppBridge(
 
     @JavascriptInterface
     fun cancelVoiceRequest(requestId: String) {
-        router.cancelRequest(requestId)
-        activeRequests.remove(requestId)?.cancel()
-        voice.cancelRequest(requestId)
+        cancelRequestInternal(requestId, notify = true, reason = "Voice request cancelled by the user")
     }
 
     @JavascriptInterface
     fun cancelRequest(requestId: String) {
-        router.cancelRequest(requestId)
-        activeRequests.remove(requestId)?.cancel()
-        voice.cancelRequest(requestId)
+        cancelRequestInternal(requestId, notify = true, reason = "Request cancelled by the user")
     }
 
     fun cancelInFlightRequests() {
-        activeRequests.forEach { (id, job) -> router.cancelRequest(id); job.cancel() }
+        (activeRequests.keys + requestStates.activeIds()).toSet().forEach { id ->
+            cancelRequestInternal(id, notify = false, reason = "Request cancelled because SYNA closed")
+        }
+        approvalManager.cancelAllPending()
+        SynaAccessibilityService.instance?.interruptActiveAction()
         activeRequests.clear()
-        pendingContent.clear()
         voiceRequestIds.clear()
         backgroundAutomationRequests.clear()
     }
@@ -291,20 +337,13 @@ class WebAppBridge(
     /** Cancel foreground chat streams on app backgrounding while allowing an approved task to operate another app. */
     fun cancelForegroundOnlyRequests() {
         activeRequests.keys.toList().filterNot { it in backgroundAutomationRequests }.forEach { id ->
-            diagnostics.recordEvent("EVENT", "INFO", "WebAppBridge", "RequestCancelledOnBackground", "Foreground-only response was cancelled when SYNA left the foreground", sessionId = id, correlationId = id, outcome = "cancelled")
-            emitEvent("onBrainCancelled", JSONObject().put("requestId", id).toString())
-            router.cancelRequest(id)
-            activeRequests.remove(id)?.cancel()
-            pendingContent.entries.removeIf { it.value == id }
-            if (voiceRequestIds.remove(id)) voice.cancelRequest(id)
+            cancelRequestInternal(id, notify = true, reason = "Foreground-only response was cancelled when SYNA left the foreground")
         }
     }
 
     fun cancelVoiceRequests() {
         voiceRequestIds.toList().forEach { id ->
-            router.cancelRequest(id)
-            activeRequests.remove(id)?.cancel()
-            voice.cancelRequest(id)
+            cancelRequestInternal(id, notify = false, reason = "Voice request cancelled when SYNA left the foreground")
         }
     }
 

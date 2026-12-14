@@ -16,11 +16,16 @@ function markVoiceRequestCancelled(id) {
   cancelledVoiceRequestIds.add(id);
   if (cancelledVoiceRequestIds.size > 100) cancelledVoiceRequestIds.delete(cancelledVoiceRequestIds.values().next().value);
 }
+function setStopVisible(visible) {
+  const stop = $("stop-btn");
+  if (stop) stop.classList.toggle("hidden", !visible);
+}
 function cancelCurrentRequest() {
   if (!inFlightRequestId) return;
   markVoiceRequestCancelled(inFlightRequestId);
   SynaBridge.cancelRequest(inFlightRequestId);
   inFlightRequestId = "";
+  setStopVisible(false);
 }
 let wakeWordActive = false;
 let chatCtrl = null;
@@ -116,7 +121,10 @@ function sendCurrentInput() {
   setStatus("Thinking...", "busy");
   cancelCurrentRequest();
   const requestId = SynaBridge.sendMessage(text);
-  if (requestId) latestRequestId = inFlightRequestId = requestId;
+  if (requestId) {
+    latestRequestId = inFlightRequestId = requestId;
+    setStopVisible(true);
+  }
 }
 
 function openMemoryModal(filter = "") {
@@ -141,6 +149,10 @@ function bindEvents() {
   };
 
   $("send-btn").onclick = sendCurrentInput;
+  $("stop-btn").onclick = () => {
+    cancelCurrentRequest();
+    setStatus("Ready", "idle");
+  };
   $("msg-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") sendCurrentInput();
   });
@@ -229,6 +241,7 @@ window.onBrainReply = (payload) => {
   if (requestId && (cancelledVoiceRequestIds.has(requestId) || (latestRequestId && requestId !== latestRequestId))) return;
   setStatus("Ready", "idle");
   if (requestId === inFlightRequestId) inFlightRequestId = "";
+  setStopVisible(false);
   if (!requestId || !chatCtrl.finishStream(requestId, reply)) chatCtrl.appendMessage("assistant", reply, Date.now());
 };
 window.onBrainStream = (payload) => {
@@ -242,6 +255,7 @@ window.onBrainError = (payload) => {
   const requestId = payload && typeof payload === "object" ? payload.requestId : "";
   if (requestId && (cancelledVoiceRequestIds.has(requestId) || (latestRequestId && requestId !== latestRequestId))) return;
   if (requestId === inFlightRequestId) inFlightRequestId = "";
+  setStopVisible(false);
   if (requestId) chatCtrl.finishStream(requestId);
   if (requestId === activeVoiceRequestId) activeVoiceRequestId = "";
   setStatus("Ready", "idle");
@@ -252,6 +266,7 @@ window.onBrainCancelled = (payload) => {
   if (!requestId || requestId !== latestRequestId) return;
   markVoiceRequestCancelled(requestId);
   if (requestId === inFlightRequestId) inFlightRequestId = "";
+  setStopVisible(false);
   chatCtrl.finishStream(requestId);
   setStatus("Ready", "idle");
 };
@@ -355,7 +370,10 @@ window.onVoiceTranscript = (payload) => {
   const submittedId = activeVoiceRequestId
     ? SynaBridge.sendVoiceMessage(text, activeVoiceRequestId)
     : SynaBridge.sendMessage(text);
-  if (submittedId) latestRequestId = inFlightRequestId = submittedId;
+  if (submittedId) {
+    latestRequestId = inFlightRequestId = submittedId;
+    setStopVisible(true);
+  }
 };
 window.onUpdateDetected = (update) => {
   if (!update || !update.version) return;

@@ -48,6 +48,7 @@ class ActionApprovalManager(
          */
         val TASK_ORDINARY = setOf(
             "open_app",
+            "play_youtube",
             "toggle_flashlight",
             "tap_ui_text",
             "tap_coordinates",
@@ -77,6 +78,7 @@ class ActionApprovalManager(
         val action: String,
         val summary: String,
         val args: JSONObject,
+        val taskId: String = "",
         val latch: CountDownLatch = CountDownLatch(1),
         @Volatile var approved: Boolean = false
     )
@@ -158,7 +160,7 @@ class ActionApprovalManager(
         }
 
         val id = UUID.randomUUID().toString().take(8)
-        val req = PendingRequest(id = id, action = "automation_task", summary = summary, args = JSONObject())
+        val req = PendingRequest(id = id, action = "automation_task", summary = summary, args = JSONObject(), taskId = taskId)
         pending[id] = req
 
         val payload = JSONObject().apply {
@@ -235,14 +237,15 @@ class ActionApprovalManager(
     fun requestApprovalBlocking(
         toolName: String,
         args: JSONObject,
-        timeoutSeconds: Long = ACTION_TIMEOUT_SECONDS
+        timeoutSeconds: Long = ACTION_TIMEOUT_SECONDS,
+        taskId: String = ""
     ): Boolean {
         if (!privacy.requireSensitiveActionApproval || !isSensitiveAction(toolName)) {
             return true
         }
         val id = UUID.randomUUID().toString().take(8)
         val summary = buildSummary(toolName, args)
-        val req = PendingRequest(id = id, action = toolName, summary = summary, args = args)
+        val req = PendingRequest(id = id, action = toolName, summary = summary, args = args, taskId = taskId)
         pending[id] = req
 
         val payload = JSONObject().apply {
@@ -250,6 +253,7 @@ class ActionApprovalManager(
             put("action", toolName)
             put("summary", summary)
             put("args", args)
+            if (taskId.isNotBlank()) put("taskId", taskId)
         }
         onRequestApproval(payload)
 
@@ -259,6 +263,37 @@ class ActionApprovalManager(
         } finally {
             pending.remove(id)
         }
+    }
+
+    /**
+     * Release every confirmation waiting on [taskId] as denied. Called when the
+     * user stops a request so a blocked tool call cannot keep the worker alive
+     * until the action timeout or act after the request was cancelled.
+     *
+     * @return the number of pending confirmations that were released.
+     */
+    fun cancelTaskRequests(taskId: String): Int {
+        if (taskId.isBlank()) return 0
+        var released = 0
+        pending.entries.filter { it.value.taskId == taskId }.forEach { (id, req) ->
+            req.approved = false
+            req.latch.countDown()
+            pending.remove(id)
+            released++
+        }
+        return released
+    }
+
+    /** Release all pending confirmations (used when the Activity is destroyed). */
+    fun cancelAllPending(): Int {
+        var released = 0
+        pending.entries.toList().forEach { (id, req) ->
+            req.approved = false
+            req.latch.countDown()
+            pending.remove(id)
+            released++
+        }
+        return released
     }
 
     fun resolveApproval(id: String, approved: Boolean): Boolean {

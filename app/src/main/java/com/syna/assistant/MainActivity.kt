@@ -43,6 +43,7 @@ import com.syna.assistant.intelligence.ProactiveScheduler
 import com.syna.assistant.intelligence.RecommendationEngine
 import com.syna.assistant.intelligence.RoutineEngine
 import com.syna.assistant.intelligence.StorageMonitor
+import com.syna.assistant.intelligence.WeatherService
 import com.syna.assistant.memory.CentralMemory
 import com.syna.assistant.memory.CloudMemorySync
 import com.syna.assistant.memory.MemoryManager
@@ -184,6 +185,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val promptBuilder = PromptBuilder(settings, memory, deviceIntelligence, routineEngine)
+        val weatherService = WeatherService(this)
         val toolRegistry = ToolRegistry(
             phone = phone,
             memory = memory,
@@ -191,6 +193,7 @@ class MainActivity : AppCompatActivity() {
             deviceIntelligence = deviceIntelligence,
             routineEngine = routineEngine,
             approvalManager = approvalManager,
+            weather = weatherService,
             diagnostics = diagnostics
         )
         val brain = CognitiveBrain(
@@ -331,6 +334,9 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
         }
         if (needed.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, needed.toTypedArray(), 101)

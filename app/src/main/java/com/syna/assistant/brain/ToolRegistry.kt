@@ -5,6 +5,7 @@ import com.syna.assistant.control.SynaAccessibilityService
 import com.syna.assistant.diagnostics.DiagnosticsManager
 import com.syna.assistant.intelligence.DeviceIntelligence
 import com.syna.assistant.intelligence.RoutineEngine
+import com.syna.assistant.intelligence.WeatherService
 import com.syna.assistant.memory.CentralMemory
 import com.syna.assistant.memory.CloudMemorySync
 import com.syna.assistant.security.ActionApprovalManager
@@ -21,12 +22,14 @@ class ToolRegistry(
     private val deviceIntelligence: DeviceIntelligence,
     private val routineEngine: RoutineEngine,
     private val approvalManager: ActionApprovalManager,
+    private val weather: WeatherService? = null,
     private val diagnostics: DiagnosticsManager? = null
 ) {
     fun getGeminiFunctionDeclarations(): JSONArray = JSONArray().apply {
         put(decl("open_app", "Open an installed Android app by name.", mapOf("app_name" to ("string" to "Display name of the app, e.g. WhatsApp, YouTube")), listOf("app_name")))
         put(decl("list_installed_apps", "List installed launcher apps on the phone.", emptyMap(), emptyList()))
         put(decl("get_device_status", "Get current time, battery, storage, network, and accessibility status.", emptyMap(), emptyList()))
+        put(decl("get_weather", "Get current observed weather for a city or, when location permission is available, the device's last known location. Never invent weather data.", mapOf("location" to ("string" to "Optional city or place name; omit to use device location")), emptyList()))
         put(decl("get_notifications_summary", "Get grouped notification counts and importance summary.", emptyMap(), emptyList()))
         put(decl("toggle_flashlight", "Turn the phone flashlight on or off.", mapOf("enable" to ("boolean" to "true to turn on, false to turn off")), listOf("enable")))
         put(decl("set_alarm", "Set an alarm on the phone.", mapOf("hour" to ("integer" to "24-hour format 0-23"), "minute" to ("integer" to "Minute 0-59"), "message" to ("string" to "Alarm label")), listOf("hour", "minute")))
@@ -40,6 +43,7 @@ class ToolRegistry(
         put(decl("type_text", "Type text into the currently focused input box (requires Accessibility & approval).", mapOf("text" to ("string" to "Text to type")), listOf("text")))
         put(decl("submit_search", "Submit the focused search field with its accessibility IME action or an actual accessible Search button; verify that the target app shows results.", mapOf("query" to ("string" to "Search query currently typed")), listOf("query")))
         put(decl("verify_media_playback", "On YouTube, inspect the current player and report playback only when accessible player controls show it.", emptyMap(), emptyList()))
+        put(decl("play_youtube", "Open YouTube search results for a query (or a YouTube URL/video id), select the first accessible video result, and report only the playback state observed from accessible player controls.", mapOf("query" to ("string" to "Search terms, YouTube URL, or 11-character video id")), listOf("query")))
         put(decl("swipe_screen", "Swipe the screen up, down, left, or right (requires Accessibility).", mapOf("direction" to ("string" to "up, down, left, or right")), listOf("direction")))
         put(decl("system_navigation", "Perform global Android navigation: back, home, recents, notifications, quick_settings.", mapOf("action" to ("string" to "Navigation action")), listOf("action")))
         put(decl("save_memory", "Save an important fact, preference, or note to Central Memory.", mapOf("category" to ("string" to "Category e.g. preference, contact, task"), "key" to ("string" to "Short unique key"), "value" to ("string" to "Fact details"), "importance" to ("integer" to "1 to 10")), listOf("category", "key", "value")))
@@ -75,11 +79,12 @@ class ToolRegistry(
         args: JSONObject,
         taskId: String? = null,
         taskSummary: String = "",
-        sourceUserText: String = ""
+        sourceUserText: String = "",
+        isCancelled: () -> Boolean = { false }
     ): JSONObject {
         // Consequential actions always require their own explicit confirmation.
         if (approvalManager.isSensitiveAction(name)) {
-            val approved = approvalManager.requestApprovalBlocking(name, args)
+            val approved = approvalManager.requestApprovalBlocking(name, args, taskId = taskId.orEmpty())
             if (!approved) {
                 return JSONObject()
                     .put("ok", false)
@@ -135,6 +140,9 @@ class ToolRegistry(
                 }
                 "list_installed_apps" -> JSONObject().put("ok", true).put("apps", phone.listInstalledApps())
                 "get_device_status" -> deviceIntelligence.getSnapshot().put("ok", true)
+                "get_weather" -> weather?.currentWeather(args.optString("location"))
+                    ?: JSONObject().put("ok", false).put("state", "unsupported")
+                        .put("error", "Weather retrieval is not configured in this build.")
                 "get_notifications_summary" -> deviceIntelligence.notifications.getSummaryJson().put("ok", true)
                 "toggle_flashlight" -> phone.toggleFlashlight(args.optBoolean("enable", true))
                 "set_alarm" -> phone.setAlarm(args.optInt("hour", 7), args.optInt("minute", 0), args.optString("message", "SYNA 3.1"))
@@ -142,14 +150,24 @@ class ToolRegistry(
                 "send_sms" -> phone.sendSms(args.optString("phone_number"), args.optString("message"))
                 "open_url" -> phone.openUrl(args.optString("url"))
                 "open_settings_panel" -> phone.openSettingsPanel(args.optString("panel", "general"))
-                "inspect_screen" -> withAccessibility(name, taskId) { it.dumpScreenElements() }
-                "tap_ui_text" -> withAccessibility(name, taskId) { it.clickByText(args.optString("text")) }
-                "tap_coordinates" -> withAccessibility(name, taskId) { it.tapCoordinates(args.optDouble("x").toFloat(), args.optDouble("y").toFloat(), args.optString("snapshot_id")) }
-                "type_text" -> withAccessibility(name, taskId) { it.typeText(args.optString("text")) }
-                "submit_search" -> withAccessibility(name, taskId) { it.submitSearch(args.optString("query")) }
-                "verify_media_playback" -> withAccessibility(name, taskId) { it.verifyMediaPlayback() }
-                "swipe_screen" -> withAccessibility(name, taskId) { it.swipe(args.optString("direction", "up")) }
-                "system_navigation" -> withAccessibility(name, taskId) { it.performSystemAction(args.optString("action", "home")) }
+                "inspect_screen" -> withAccessibility(name, taskId, isCancelled) { it.dumpScreenElements() }
+                "tap_ui_text" -> withAccessibility(name, taskId, isCancelled) { it.clickByText(args.optString("text")) }
+                "tap_coordinates" -> withAccessibility(name, taskId, isCancelled) { it.tapCoordinates(args.optDouble("x").toFloat(), args.optDouble("y").toFloat(), args.optString("snapshot_id")) }
+                "type_text" -> withAccessibility(name, taskId, isCancelled) { it.typeText(args.optString("text")) }
+                "submit_search" -> withAccessibility(name, taskId, isCancelled) { it.submitSearch(args.optString("query")) }
+                "verify_media_playback" -> withAccessibility(name, taskId, isCancelled) { it.verifyMediaPlayback() }
+                "play_youtube" -> withAccessibility(name, taskId, isCancelled) { svc ->
+                    val opened = phone.openYouTubeSearch(args.optString("query"))
+                    if (!opened.optBoolean("ok", false)) {
+                        opened
+                    } else {
+                        svc.setExpectedPackage("com.google.android.youtube")
+                        val verification = svc.playFirstYouTubeResult(args.optString("query"))
+                        verification.put("openedUrl", opened.optString("url", ""))
+                    }
+                }
+                "swipe_screen" -> withAccessibility(name, taskId, isCancelled) { it.swipe(args.optString("direction", "up")) }
+                "system_navigation" -> withAccessibility(name, taskId, isCancelled) { it.performSystemAction(args.optString("action", "home")) }
                 "save_memory" -> {
                     val explicitCorrection = com.syna.assistant.memory.MemoryConsolidationPolicy
                         .isExplicitCorrection(sourceUserText, args.optString("value"))
@@ -195,13 +213,30 @@ class ToolRegistry(
         }
     }
 
-    private inline fun withAccessibility(action: String, taskId: String?, block: (SynaAccessibilityService) -> JSONObject): JSONObject {
+    private inline fun withAccessibility(
+        action: String,
+        taskId: String?,
+        isCancelled: () -> Boolean = { false },
+        block: (SynaAccessibilityService) -> JSONObject
+    ): JSONObject {
         val svc = SynaAccessibilityService.instance
             ?: return JSONObject()
                 .put("ok", false)
                 .put("error", "Accessibility Service is not enabled. Ask user to enable 'SYNA 3.1 Device Control' in Accessibility Settings.")
+        svc.beginAction()
+        if (isCancelled()) {
+            svc.interruptActiveAction()
+            return JSONObject().put("ok", false).put("state", "cancelled")
+                .put("error", "The request was stopped by the user.")
+        }
         val started = System.nanoTime()
         val result = block(svc)
+        val cancelled = isCancelled() || result.optString("state") == "cancelled"
+        if (cancelled) {
+            svc.interruptActiveAction()
+            result.put("ok", false).put("accepted", false).put("verified", false).put("state", "cancelled")
+                .put("error", result.optString("error", "The request was stopped by the user."))
+        }
         val elapsedMs = (System.nanoTime() - started) / 1_000_000
         val verified = result.optBoolean("verified", result.optBoolean("ok", false))
         val ok = result.optBoolean("ok", false) && verified

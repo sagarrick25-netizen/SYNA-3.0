@@ -42,4 +42,31 @@ class QuotaManagerTest {
         assertFalse(restored.isEligible("gemini", "model-x", "gemini#primary"))
         assertTrue(restored.isEligible("gemini", "model-y", "gemini#primary"))
     }
+
+    @Test fun `Groq reset durations are parsed instead of guessed`() {
+        val now = 10_000L
+        assertEquals(now + 7_660L, QuotaManager.parseResetMillis("7.66s", now))
+        assertEquals(now + 62_400L, QuotaManager.parseResetMillis("1m2.4s", now))
+        assertEquals(now + 1_500L, QuotaManager.parseResetMillis("1.5", now))
+        assertEquals(now + 3_000L, QuotaManager.parseResetMillis("3", now))
+        assertEquals(1_700_000_000_000L, QuotaManager.parseResetMillis("1700000000000", now))
+    }
+
+    @Test fun `unknown reset values remain unknown`() {
+        assertEquals(null, QuotaManager.parseResetMillis("", 1_000L))
+        assertEquals(null, QuotaManager.parseResetMillis("soon", 1_000L))
+        assertEquals(null, QuotaManager.parseResetMillis("1m2s trailing", 1_000L))
+    }
+
+    @Test fun `header reset duration influences eligibility`() {
+        var now = 5_000L
+        val quota = QuotaManager(now = { now })
+        quota.observeHeaders("groq", "m", "groq#p", mapOf(
+            "x-ratelimit-remaining-requests" to "0",
+            "x-ratelimit-reset-requests" to "2.5s"
+        ))
+        assertFalse(quota.isEligible("groq", "m", "groq#p"))
+        now += 2_501L
+        assertTrue(quota.isEligible("groq", "m", "groq#p"))
+    }
 }

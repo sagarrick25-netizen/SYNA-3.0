@@ -12,6 +12,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -39,6 +40,31 @@ class SynaAccessibilityService : AccessibilityService() {
     private var expectedPackageSetAtMs: Long = 0L
     private data class ScreenSnapshot(val id: String, val packageName: String, val capturedAtMs: Long, val signature: String)
     @Volatile private var lastScreenSnapshot: ScreenSnapshot? = null
+
+    /**
+     * Stop signal for the currently executing accessibility action.
+     *
+     * Accessibility work is blocking and serialized, so a single global flag is
+     * sufficient. [beginAction] resets it for the next action; [interruptActiveAction]
+     * is called by the central Stop path.
+     */
+    @Volatile private var cancelRequested = false
+
+    fun beginAction() {
+        cancelRequested = false
+    }
+
+    fun interruptActiveAction() {
+        cancelRequested = true
+    }
+
+    private fun cancelledResult(): JSONObject = JSONObject()
+        .put("ok", false)
+        .put("accepted", false)
+        .put("verified", false)
+        .put("state", "cancelled")
+        .put("error", "The request was stopped by the user.")
+
 
     fun setExpectedPackage(pkg: String?) {
         synchronized(actionLock) {
@@ -75,6 +101,7 @@ class SynaAccessibilityService : AccessibilityService() {
         val deadline = SystemClock.uptimeMillis() + 4_000L
         var observedPackage: String? = null
         do {
+            if (cancelRequested) return RootResult(null, cancelledResult())
             val root = rootInActiveWindow
             val active = root?.packageName?.toString()
             if (active != null) observedPackage = active
@@ -123,7 +150,9 @@ class SynaAccessibilityService : AccessibilityService() {
     private fun verificationResult(accepted: Boolean, before: String, expectedText: String? = null): JSONObject {
         if (!accepted) return JSONObject().put("ok", false).put("accepted", false).put("verified", false)
             .put("state", "action_rejected").put("error", "Accessibility API rejected the action.")
+        if (cancelRequested) return cancelledResult()
         try { Thread.sleep(350L) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        if (cancelRequested) return cancelledResult()
         val fresh = acquireFreshRoot()
         if (fresh.error != null) return fresh.error.put("accepted", true).put("verified", false)
         val after = fresh.root ?: return JSONObject().put("ok", false).put("accepted", true).put("verified", false).put("state", "unverified")
@@ -243,16 +272,178 @@ class SynaAccessibilityService : AccessibilityService() {
         val pkg = root.packageName.toString()
         if (!pkg.contains("youtube", ignoreCase = true)) return JSONObject().put("ok", false).put("verified", false)
             .put("state", "wrong_target").put("activePackage", pkg).put("error", "Playback verification is supported only for a YouTube window.")
-        val pause = findNodeByText(root, "pause") ?: findNodeByText(root, "pause video")
-        val play = findNodeByText(root, "play") ?: findNodeByText(root, "play video")
-        when {
+        playbackState(root, pkg)
+    }
+
+    /** Observe only what YouTube's accessibility tree exposes about playback. */
+    private fun playbackState(root: AccessibilityNodeInfo, pkg: String): JSONObject {
+        val pause = findControlByLabel(root, listOf("pause", "pause video"))
+        val play = findControlByLabel(root, listOf("play", "play video", "resume"))
+        return when {
             pause != null -> JSONObject().put("ok", true).put("verified", true).put("state", "playback_active")
+                .put("activePackage", pkg)
                 .put("evidence", pause.contentDescription ?: pause.text ?: "Accessible Pause control")
             play != null -> JSONObject().put("ok", false).put("verified", true).put("state", "playback_paused")
+                .put("activePackage", pkg)
                 .put("evidence", play.contentDescription ?: play.text ?: "Accessible Play control")
                 .put("error", "The video player is present but reports a Play control; playback is not confirmed active.")
             else -> JSONObject().put("ok", false).put("verified", false).put("state", "not_observable")
+                .put("activePackage", pkg)
                 .put("error", "YouTube does not expose accessible play/pause controls in the current window.")
+        }
+    }
+
+    private fun findControlByLabel(root: AccessibilityNodeInfo?, labels: List<String>): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val text = root.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val desc = root.contentDescription?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (labels.any { it == text || it == desc }) return root
+        for (i in 0 until root.childCount) {
+            val found = findControlByLabel(root.getChild(i), labels)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    /**
+     * Select the first plausible video result on an already-open YouTube search
+     * screen and report the observed playback state.
+     *
+     * The heuristic is deliberately conservative: a result must expose a text or
+     * content description, must not be a known navigation label, and must sit
+     * below the top navigation area. If no result or player control is
+     * observable, the result says so instead of claiming playback.
+     */
+    fun playFirstYouTubeResult(query: String): JSONObject = synchronized(actionLock) {
+        if (cancelRequested) return cancelledResult()
+        val expected = "com.google.android.youtube"
+        val candidatesDeadline = SystemClock.uptimeMillis() + 8_000L
+        var candidates: List<AccessibilityNodeInfo> = emptyList()
+        var activePackage: String? = null
+        while (SystemClock.uptimeMillis() < candidatesDeadline) {
+            if (cancelRequested) return cancelledResult()
+            val fresh = acquireFreshRoot()
+            if (fresh.error != null) {
+                // A wrong-target error is final; transient window errors are retried.
+                if (fresh.error.optString("state") == "wrong_target") return fresh.error
+            } else {
+                val root = fresh.root
+                if (root != null) {
+                    activePackage = root.packageName.toString()
+                    if (!activePackage.contains("youtube", ignoreCase = true)) {
+                        return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
+                            .put("state", "youtube_not_foreground").put("activePackage", activePackage)
+                            .put("error", "The YouTube results URL opened, but another app is in the foreground.")
+                    }
+                    candidates = findVideoCandidates(root)
+                    if (candidates.isNotEmpty()) break
+                }
+            }
+            try { Thread.sleep(200L) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); return cancelledResult()
+            }
+        }
+        if (candidates.isEmpty()) {
+            return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
+                .put("state", "results_not_observable").put("activePackage", activePackage ?: JSONObject.NULL)
+                .put("error", "YouTube is open, but no accessible video result could be identified for '$query'.")
+        }
+
+        val result = candidates.first()
+        val label = (result.text ?: result.contentDescription)?.toString()?.trim().orEmpty()
+        var clickTarget: AccessibilityNodeInfo? = result
+        while (clickTarget != null && !clickTarget.isClickable) clickTarget = clickTarget.parent
+        var clicked = clickTarget?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+        if (!clicked) clicked = tapNodeCenter(result)
+        if (!clicked) {
+            return JSONObject().put("ok", false).put("accepted", false).put("verified", false)
+                .put("state", "result_click_rejected").put("candidate", label)
+                .put("error", "The video result was found but YouTube rejected the click.")
+        }
+
+        val playbackDeadline = SystemClock.uptimeMillis() + 12_000L
+        var lastState: JSONObject? = null
+        while (SystemClock.uptimeMillis() < playbackDeadline) {
+            if (cancelRequested) return cancelledResult()
+            val fresh = acquireFreshRoot()
+            if (fresh.error == null && fresh.root != null) {
+                val root = fresh.root
+                val pkg = root.packageName.toString()
+                if (!pkg.contains("youtube", ignoreCase = true)) {
+                    return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
+                        .put("state", "left_youtube").put("activePackage", pkg)
+                        .put("error", "YouTube left the foreground before playback could be observed.")
+                }
+                val state = playbackState(root, pkg)
+                lastState = state
+                if (state.optBoolean("verified", false)) {
+                    state.put("accepted", true).put("candidate", label).put("query", query)
+                    return state
+                }
+            }
+            try { Thread.sleep(250L) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); return cancelledResult()
+            }
+        }
+        return (lastState ?: JSONObject().put("ok", false).put("verified", false).put("state", "not_observable"))
+            .put("accepted", true).put("candidate", label).put("query", query)
+            .put("error", "The video result was clicked, but playback could not be confirmed from accessible player controls.")
+    }
+
+    private fun findVideoCandidates(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>(8)
+        val excluded = setOf(
+            "search", "home", "shorts", "subscriptions", "library", "create", "you",
+            "trending", "music", "gaming", "news", "sports", "filters", "cancel",
+            "back", "more", "share", "menu", "notifications", "explore", "history"
+        )
+        val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || out.size >= 8 || depth > 24) return
+            val label = (node.text ?: node.contentDescription)?.toString()?.trim().orEmpty()
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            val plausible = label.length in 6..140 &&
+                label.lowercase(Locale.ROOT) !in excluded &&
+                !bounds.isEmpty &&
+                bounds.top > screenHeight / 12 &&
+                bounds.height() in 40..(screenHeight / 2)
+            if (plausible) {
+                var clickable: AccessibilityNodeInfo? = node
+                while (clickable != null && !clickable.isClickable) clickable = clickable.parent
+                if (clickable != null) out.add(node)
+            }
+            for (i in 0 until node.childCount) visit(node.getChild(i), depth + 1)
+        }
+        visit(root, 0)
+        return out
+    }
+
+    private fun tapNodeCenter(node: AccessibilityNodeInfo): Boolean {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.isEmpty) return false
+        val path = Path().apply { moveTo(bounds.exactCenterX(), bounds.exactCenterY()) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 80L))
+            .build()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var accepted = false
+        val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                accepted = true
+                latch.countDown()
+            }
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                latch.countDown()
+            }
+        }, null)
+        if (!dispatched) return false
+        return try {
+            latch.await(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS) && accepted
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
         }
     }
 
@@ -291,6 +482,7 @@ class SynaAccessibilityService : AccessibilityService() {
         var active: AccessibilityNodeInfo? = null
         var resultVerified = false
         while (SystemClock.uptimeMillis() < deadline) {
+            if (cancelRequested) return cancelledResult()
             val result = acquireFreshRoot()
             if (result.error == null && result.root != null) {
                 active = result.root

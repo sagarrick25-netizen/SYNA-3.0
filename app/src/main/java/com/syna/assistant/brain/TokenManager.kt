@@ -48,10 +48,11 @@ class TokenManager {
         val availableInput = (limits.maxContextTokens - outputReservation - estimateTokens(systemPrompt) - 512)
             .coerceAtLeast(1024)
 
+        val sanitized = sanitizeHistory(history)
         val kept = mutableListOf<Pair<String, String>>()
         var used = 0
-        for (i in history.indices.reversed()) {
-            val item = history[i]
+        for (i in sanitized.indices.reversed()) {
+            val item = sanitized[i]
             val cost = estimateTokens(item.second) + 8
             if (used + cost > availableInput && kept.isNotEmpty()) {
                 break
@@ -59,7 +60,26 @@ class TokenManager {
             kept.add(0, item)
             used += cost
         }
-        return kept
+        // Trimming can cut a turn in half; never send a leading assistant message.
+        return sanitizeHistory(kept)
+    }
+
+    /**
+     * Normalize a stored conversation before it is sent to a provider.
+     *
+     * - unknown roles are treated as user, so legacy rows are never dropped
+     * - a leading assistant message is removed (some providers reject it)
+     * - empty text is dropped, preserving the original role order otherwise
+     */
+    fun sanitizeHistory(history: List<Pair<String, String>>): List<Pair<String, String>> {
+        val cleaned = history.mapNotNull { (role, text) ->
+            val content = text.trim()
+            if (content.isEmpty()) return@mapNotNull null
+            (if (role.equals("assistant", true)) "assistant" else "user") to content
+        }
+        val firstUser = cleaned.indexOfFirst { it.first == "user" }
+        if (firstUser < 0) return emptyList()
+        return cleaned.drop(firstUser)
     }
 
     fun recordUsage(promptTokens: Int, completionTokens: Int) {
