@@ -203,7 +203,8 @@ class MainActivity : AppCompatActivity() {
             tools = toolRegistry,
             router = router,
             tokenManager = tokenManager,
-            diagnostics = diagnostics
+            diagnostics = diagnostics,
+            weather = weatherService
         )
 
         val assetLoader = WebViewAssetLoader.Builder()

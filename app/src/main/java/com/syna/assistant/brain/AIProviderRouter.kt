@@ -126,6 +126,9 @@ class AIProviderRouter(
         TIMEOUT,
         CANCELLED,
 
+        /** No configured route passed cooldown/credential/capability checks. */
+        NO_ELIGIBLE_ROUTE,
+
         // --- Parsing / unknown ---
         MALFORMED_RESPONSE,
         UNKNOWN_ERROR
@@ -448,6 +451,27 @@ class AIProviderRouter(
     }
 
     /**
+     * Explain why no route is currently eligible, using only observable
+     * configuration and cooldown state (see [RouteDiagnosis]).
+     */
+    fun explainNoEligibleRoute(task: TaskSpec): String {
+        return RouteDiagnosis.explain(
+            RouteDiagnosis.Input(
+                catalog = settings.rootConfig.catalog,
+                task = task,
+                routerEnabled = settings.rootConfig.routerEnabled(),
+                credentialFor = { provider -> creds.credentialsFor(provider).firstOrNull() },
+                credentialCooldownMs = { credentialId -> creds.remainingCooldownMs(credentialId) },
+                providerCooldownMs = ::providerCooldownRemainingMs,
+                modelCooling = { provider, model -> selector.isModelCooling(provider, model) },
+                quotaCooldownMs = { provider, model, credentialId ->
+                    quotaManager.remainingCooldownMs(provider, model, credentialId)
+                }
+            )
+        )
+    }
+
+    /**
      * Record a target attempt outcome so later requests rotate away from a bad
      * credential/model. Credential errors cool only that credential; model
      * errors cool only that model. `kind == null` means success.
@@ -549,6 +573,18 @@ class AIProviderRouter(
 
     fun setProviderCooldown(provider: String, cooldownMs: Long) {
         providerCooldownUntil[provider.lowercase()] = System.currentTimeMillis() + cooldownMs
+    }
+
+    /** Remaining provider-wide cooldown for diagnostics, or 0. */
+    fun providerCooldownRemainingMs(provider: String): Long {
+        val id = provider.lowercase()
+        val until = providerCooldownUntil[id] ?: return 0L
+        val remaining = until - System.currentTimeMillis()
+        if (remaining <= 0L) {
+            providerCooldownUntil.remove(id, until)
+            return 0L
+        }
+        return remaining
     }
 
     /**

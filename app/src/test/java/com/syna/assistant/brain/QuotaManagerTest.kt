@@ -43,6 +43,19 @@ class QuotaManagerTest {
         assertTrue(restored.isEligible("gemini", "model-y", "gemini#primary"))
     }
 
+    @Test fun `remaining cooldown reports only the active route cooldown`() {
+        var now = 10_000L
+        val quota = QuotaManager(now = { now })
+        assertEquals(0L, quota.remainingCooldownMs("groq", "model-a", "groq#primary"))
+        quota.recordRateLimit("groq", "model-a", "groq#primary", retryAfterSeconds = 5)
+        assertEquals(5_000L, quota.remainingCooldownMs("groq", "model-a", "groq#primary"))
+        assertEquals(0L, quota.remainingCooldownMs("groq", "model-b", "groq#primary"))
+        now += 2_000L
+        assertEquals(3_000L, quota.remainingCooldownMs("groq", "model-a", "groq#primary"))
+        now += 4_000L
+        assertEquals(0L, quota.remainingCooldownMs("groq", "model-a", "groq#primary"))
+    }
+
     @Test fun `Groq reset durations are parsed instead of guessed`() {
         val now = 10_000L
         assertEquals(now + 7_660L, QuotaManager.parseResetMillis("7.66s", now))

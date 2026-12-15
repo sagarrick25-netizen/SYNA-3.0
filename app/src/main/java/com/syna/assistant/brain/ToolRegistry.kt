@@ -162,8 +162,17 @@ class ToolRegistry(
                         opened
                     } else {
                         svc.setExpectedPackage("com.google.android.youtube")
-                        val verification = svc.playFirstYouTubeResult(args.optString("query"))
-                        verification.put("openedUrl", opened.optString("url", ""))
+                        val url = opened.optString("url", "")
+                        // A URL or video id opens the video page directly. Searching
+                        // that page for a "first result" would click a related video.
+                        val directVideo = url.contains("/watch?") || url.contains("youtu.be/") ||
+                            url.contains("/shorts/")
+                        val verification = if (directVideo) {
+                            svc.waitForYouTubePlayback()
+                        } else {
+                            svc.playFirstYouTubeResult(args.optString("query"))
+                        }
+                        verification.put("openedUrl", url)
                     }
                 }
                 "swipe_screen" -> withAccessibility(name, taskId, isCancelled) { it.swipe(args.optString("direction", "up")) }

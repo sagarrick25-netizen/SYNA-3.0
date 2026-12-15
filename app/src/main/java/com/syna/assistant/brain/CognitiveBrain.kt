@@ -2,6 +2,7 @@ package com.syna.assistant.brain
 
 import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.intelligence.WeatherService
 import com.syna.assistant.memory.CentralMemory
 import org.json.JSONArray
 import org.json.JSONObject
@@ -40,8 +41,16 @@ class CognitiveBrain(
     private val tools: ToolRegistry,
     private val router: AIProviderRouter,
     private val tokenManager: TokenManager,
-    private val diagnostics: DiagnosticsManager? = null
+    private val diagnostics: DiagnosticsManager? = null,
+    private val weather: WeatherService? = null
 ) {
+    // Weather pending context must survive between two separate user messages.
+    // It is deliberately in-memory: it is short-lived conversational state, not
+    // a durable memory fact.
+    private val weatherLock = Any()
+    private var pendingWeatherLocation = false
+    private var lastWeatherLocation = ""
+
     fun processUserMessage(
         userText: String,
         onStatus: (String) -> Unit,
@@ -58,6 +67,54 @@ class CognitiveBrain(
             ))
         }
 
+        // Weather is a deterministic local capability. It is resolved before
+        // local intents, task classification and provider selection so a Groq
+        // rate limit or a missing route cannot break a weather answer.
+        val pendingWeather = synchronized(weatherLock) { pendingWeatherLocation }
+        val weatherIntent = WeatherIntentParser.resolve(userText, pendingWeather)
+        if (weatherIntent == null && pendingWeather) {
+            synchronized(weatherLock) { pendingWeatherLocation = false }
+            diagnostics?.recordEvent("EVENT", "INFO", "Weather", "WeatherLocationPromptAbandoned",
+                "The pending weather location question was cleared by an unrelated message",
+                sessionId = stableRequestId, correlationId = stableRequestId, outcome = "cleared")
+        }
+        if (weatherIntent is WeatherIntent.LocationFollowUp) {
+            return executeWeatherTurn(weatherIntent.location, userText, stableRequestId, onStatus)
+        }
+        var weatherBlock: String? = null
+        var weatherSucceeded = false
+        var effectiveUserText = userText
+        if (weatherIntent is WeatherIntent.Request) {
+            val requested = weatherIntent.location.ifBlank {
+                synchronized(weatherLock) { lastWeatherLocation }
+            }
+            if (weatherIntent.residual.isBlank()) {
+                return executeWeatherTurn(requested, userText, stableRequestId, onStatus)
+            }
+            // Combined request: run weather locally first, then send only the
+            // residual conversational part to a model. No model call is made
+            // just to format weather.
+            onStatus("Checking the weather...")
+            val result = fetchWeather(requested)
+            weatherBlock = WeatherReplyFormatter.format(result, requested)
+            weatherSucceeded = result.optBoolean("ok", false)
+            updateWeatherContext(result, requested)
+            effectiveUserText = weatherIntent.residual
+            diagnostics?.recordEvent("EVENT", "INFO", "Weather", "CombinedRequestSplit",
+                "Weather was handled locally and the conversational remainder was routed separately",
+                metadata = JSONObject().put("weatherOk", weatherSucceeded)
+                    .put("weatherState", result.optString("state", "unknown"))
+                    .put("residualChars", effectiveUserText.length)
+                    .put("usedProviderForWeather", false).toString(),
+                sessionId = stableRequestId, correlationId = stableRequestId,
+                outcome = if (weatherSucceeded) "weather_success" else "weather_failed")
+            if (router.isCancelled(stableRequestId)) {
+                return Result.failure(AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = stableRequestId
+                ))
+            }
+        }
+
         // Exact, locally supported commands go through the existing ToolRegistry
         // before task classification or provider selection.
         LocalIntentMatcher.match(userText)?.let { intent ->
@@ -67,8 +124,8 @@ class CognitiveBrain(
         // Classify first: task type drives both the reasoning bound and the
         // models the router is allowed to consider.
         val classificationStartedNanos = System.nanoTime()
-        val complexity = classifyComplexity(userText)
-        var taskSpec = TaskClassifier.classify(userText)
+        val complexity = classifyComplexity(effectiveUserText)
+        var taskSpec = TaskClassifier.classify(effectiveUserText)
         diagnostics?.recordEvent("EVENT", "INFO", "TaskClassifier", "TaskClassified",
             "Request routed by local task classification",
             metadata = JSONObject().put("role", taskSpec.primaryRole.name)
@@ -88,15 +145,15 @@ class CognitiveBrain(
                 sessionId = stableRequestId, correlationId = stableRequestId, outcome = "input_required")
             return Result.failure(error)
         }
-        val targetHint = inferTargetApp(userText)
+        val targetHint = inferTargetApp(effectiveUserText)
         val automationIntent = "tool_calling" in taskSpec.requiredCapabilities &&
-            !userText.trim().lowercase().startsWith("how to ")
+            !effectiveUserText.trim().lowercase().startsWith("how to ")
         var backgroundAutomationAllowed = false
 
         // One bounded task authorization per request. Ordinary automation actions
         // inside this request share it; it is revoked when the request ends.
         val taskId = "task_$stableRequestId"
-        val taskSummary = tools.buildTaskSummary(userText, targetHint)
+        val taskSummary = tools.buildTaskSummary(effectiveUserText, targetHint)
 
         // For automation requests, obtain the single task approval up front,
         // BEFORE any external application is launched. Asking later would bring
@@ -121,12 +178,12 @@ class CognitiveBrain(
         // Approval time is user wait time, not provider latency budget.
         val metrics = RequestMetrics(complexity.requestBudgetMs)
 
-        val systemPrompt = promptBuilder.buildSystemPrompt(userText)
+        val systemPrompt = promptBuilder.buildSystemPrompt(effectiveUserText)
         // Read prior turns before this request is persisted. The current utterance
         // is added in memory so it reaches the provider even if history storage is
         // full or the text is rejected by the secret filter.
         val rawHistory = memory.getRecentMessages(18)
-        val requestHistory = rawHistory + ("user" to userText)
+        val requestHistory = rawHistory + ("user" to effectiveUserText)
 
         var lastError: Throwable? = null
         var streamedOutputDelivered = false
@@ -146,8 +203,28 @@ class CognitiveBrain(
             )) router.resolveEmergencyTargets(taskSpec) else emptyList()
         val targets = normalTargets + emergencyTargets
         if (targets.isEmpty()) {
-            lastError = IllegalStateException("No eligible configured model/credential remains for the ${taskSpec.taskTier.id} task tier. Check that models.json has enabled candidates with the required verified capabilities and matching provider credentials.")
-            diagnostics?.recordThrowable("ProviderRouteUnavailable", lastError!!, "CognitiveBrain.resolveTargets", sessionId = stableRequestId)
+            val explanation = router.explainNoEligibleRoute(taskSpec)
+            lastError = AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.NO_ELIGIBLE_ROUTE,
+                explanation,
+                "local",
+                requestId = stableRequestId
+            )
+            // Stable message for duplicate grouping; the changing cooldown
+            // detail stays in metadata as evidence.
+            diagnostics?.recordError(
+                type = "ProviderRouteUnavailable",
+                message = "No eligible provider route remained after credential, capability and cooldown checks.",
+                source = "CognitiveBrain.resolveTargets",
+                metadata = JSONObject().put("role", taskSpec.primaryRole.name)
+                    .put("taskTier", taskSpec.taskTier.id)
+                    .put("requiredCapabilities", taskSpec.requiredCapabilities.sorted())
+                    .put("detail", explanation).toString(),
+                taskId = taskId, sessionId = stableRequestId, correlationId = stableRequestId,
+                outcome = "route_unavailable",
+                recoveryAction = "report_measured_route_state",
+                recoverySucceeded = false
+            )
             break@routeTierLoop
         }
         var nextTaskTier: TaskTier? = null
@@ -214,7 +291,7 @@ class CognitiveBrain(
                     onToolExecution = { toolExecutionStarted = true },
                     taskTier = taskSpec.taskTier,
                     mayEscalateTier = { taskSpec.primaryRole == com.syna.assistant.config.ModelRole.TASK && !toolExecutionStarted },
-                    sourceUserText = userText
+                    sourceUserText = effectiveUserText
                 )
                 else -> runOpenAiLoop(
                     target = target,
@@ -232,7 +309,7 @@ class CognitiveBrain(
                     onToolExecution = { toolExecutionStarted = true },
                     taskTier = taskSpec.taskTier,
                     mayEscalateTier = { taskSpec.primaryRole == com.syna.assistant.config.ModelRole.TASK && !toolExecutionStarted },
-                    sourceUserText = userText
+                    sourceUserText = effectiveUserText
                 )
             }
 
@@ -247,10 +324,25 @@ class CognitiveBrain(
                     ))
                 }
                 router.onTargetResult(target, null, requestId = stableRequestId)
-                persistTurn(userText, reply)
+                val finalReply = if (!weatherBlock.isNullOrBlank()) {
+                    // Partial success in the other direction: the model answered
+                    // even though the weather lookup failed, and the honest
+                    // weather question is still shown.
+                    WeatherReplyFormatter.combine(reply, weatherBlock!!)
+                } else reply
+                persistTurn(userText, finalReply)
+                if (!weatherBlock.isNullOrBlank()) {
+                    diagnostics?.recordEvent("EVENT", "INFO", "CognitiveBrain", "CombinedResponseComposed",
+                        "A combined weather/conversation answer was returned",
+                        metadata = JSONObject().put("weatherOk", weatherSucceeded)
+                            .put("conversationOk", true).put("provider", target.provider)
+                            .put("model", target.model).toString(),
+                        taskId = taskId, sessionId = stableRequestId, correlationId = stableRequestId,
+                        outcome = if (weatherSucceeded) "success" else "partial_success")
+                }
                 recordMetrics(metrics, complexity, "success", taskId = taskId, requestId = stableRequestId,
                     taskTier = taskSpec.taskTier)
-                return Result.success(reply)
+                return Result.success(finalReply)
             }
 
             val escalation = res.exceptionOrNull() as? TierEscalationRequired
@@ -323,8 +415,24 @@ class CognitiveBrain(
             diagnostics?.recordThrowable("CognitiveBrain", finalErr, "processUserMessage", taskId = taskId,
                 sessionId = stableRequestId, correlationId = stableRequestId)
         }
-        recordMetrics(metrics, complexity, if (router.isCancelled(stableRequestId)) "cancelled" else "failure",
+        recordMetrics(metrics, complexity, if (router.isCancelled(stableRequestId)) "cancelled"
+            else if (!weatherBlock.isNullOrBlank() && weatherSucceeded) "partial_success" else "failure",
             finalErr.message, taskId, stableRequestId, taskTier = taskSpec.taskTier)
+        // Partial success: the deterministic weather answer survives a provider
+        // failure instead of being erased by it.
+        if ((finalErr as? AIProviderRouter.ProviderException)?.kind != AIProviderRouter.ErrorKind.CANCELLED &&
+            weatherSucceeded && !weatherBlock.isNullOrBlank()
+        ) {
+            persistTurn(userText, weatherBlock!!)
+            diagnostics?.recordEvent("EVENT", "WARNING", "CognitiveBrain", "PartialSuccessPreserved",
+                "The weather answer was preserved after the conversational part failed",
+                metadata = JSONObject().put("failedPart", "conversation")
+                    .put("errorType", (finalErr as? AIProviderRouter.ProviderException)?.kind?.name ?: finalErr.javaClass.simpleName)
+                    .toString(),
+                taskId = taskId, sessionId = stableRequestId, correlationId = stableRequestId,
+                outcome = "partial_success")
+            return Result.success(weatherBlock!!)
+        }
         return Result.failure(finalErr)
     }
 
@@ -342,6 +450,79 @@ class CognitiveBrain(
         }
     }
 
+    /**
+     * Answer a weather request entirely from local state and Open-Meteo.
+     *
+     * A missing location is a successful conversational turn: SYNA asks for a
+     * city and remembers that it is waiting for one. No provider is contacted.
+     */
+    private fun executeWeatherTurn(
+        location: String,
+        userText: String,
+        requestId: String,
+        onStatus: (String) -> Unit
+    ): Result<String> {
+        onStatus("Checking the weather...")
+        val result = fetchWeather(location)
+        if (router.isCancelled(requestId)) {
+            return Result.failure(AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = requestId
+            ))
+        }
+        updateWeatherContext(result, location)
+        val reply = WeatherReplyFormatter.format(result, location)
+        val ok = result.optBoolean("ok", false)
+        diagnostics?.recordEvent(
+            category = if (ok) "EVENT" else "WARNING",
+            severity = if (ok) "INFO" else "WARNING",
+            component = "Weather",
+            eventType = "WeatherResolved",
+            message = if (ok) "Weather was retrieved from the deterministic local route"
+                else "Weather could not be retrieved; an honest follow-up was returned",
+            metadata = JSONObject().put("state", result.optString("state", "unknown"))
+                .put("verified", result.optBoolean("verified", false))
+                .put("hasLocation", location.isNotBlank())
+                .put("providerCall", false).toString(),
+            sessionId = requestId, correlationId = requestId,
+            outcome = if (ok) "success" else result.optString("state", "failed")
+        )
+        if (router.isCancelled(requestId)) {
+            return Result.failure(AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = requestId
+            ))
+        }
+        persistTurn(userText, reply)
+        onStatus(if (ok) "Weather ready." else "Waiting for a city...")
+        return Result.success(reply)
+    }
+
+    private fun fetchWeather(location: String): JSONObject = try {
+        weather?.currentWeather(location.trim())
+            ?: JSONObject().put("ok", false).put("state", "unsupported")
+                .put("error", "Weather retrieval is not configured in this build.")
+    } catch (error: Exception) {
+        diagnostics?.recordThrowable("Weather", error, "CognitiveBrain.fetchWeather")
+        JSONObject().put("ok", false).put("state", "weather_unavailable")
+            .put("error", "The weather service could not be reached.")
+    }
+
+    /**
+     * Keep the pending-location question and the last explicitly named city.
+     * Only a successful explicit request becomes reusable context; device
+     * location answers are not stored as if the user had named a city.
+     */
+    private fun updateWeatherContext(result: JSONObject, requestedLocation: String) {
+        val state = result.optString("state")
+        val needsLocation = result.optBoolean("needsLocation", false) ||
+            state in setOf("location_permission_required", "location_unavailable", "location_not_found")
+        synchronized(weatherLock) {
+            pendingWeatherLocation = needsLocation
+            if (result.optBoolean("ok", false) && requestedLocation.isNotBlank()) {
+                lastWeatherLocation = requestedLocation.trim()
+            }
+        }
+    }
+
     private fun executeLocalIntent(
         intent: LocalIntent,
         userText: String,
@@ -353,9 +534,10 @@ class CognitiveBrain(
         val (toolName, arguments, appScope) = when (intent) {
             is LocalIntent.ToggleTorch -> Triple("toggle_flashlight", JSONObject().put("enable", intent.enable), "")
             is LocalIntent.OpenApp -> Triple("open_app", JSONObject().put("app_name", intent.appName), intent.appName)
+            is LocalIntent.PlayYouTube -> Triple("play_youtube", JSONObject().put("query", intent.query), "YouTube")
         }
         val taskSummary = tools.buildTaskSummary(userText, appScope)
-        onStatus("Running the supported phone action...")
+        onStatus(if (intent is LocalIntent.PlayYouTube) "Opening YouTube search results..." else "Running the supported phone action...")
         if (router.isCancelled(requestId)) {
             tools.releaseTask(taskId)
             return Result.failure(AIProviderRouter.ProviderException(
@@ -376,6 +558,33 @@ class CognitiveBrain(
         return try {
             val result = tools.execute(toolName, arguments, taskId, taskSummary, userText,
                 isCancelled = { router.isCancelled(requestId) })
+            if (intent is LocalIntent.PlayYouTube) {
+                // A stage-specific observation ("results not observable",
+                // "playback paused") is an honest answer, not a transport
+                // failure. Only cancellation is treated as a failed request.
+                if (router.isCancelled(requestId) || result.optString("state") == "cancelled") {
+                    return Result.failure(AIProviderRouter.ProviderException(
+                        AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = requestId
+                    ))
+                }
+                val reply = youtubePlaybackReply(intent.query, result)
+                persistTurn(userText, reply)
+                diagnostics?.recordEvent(
+                    category = if (result.optBoolean("ok", false)) "EVENT" else "WARNING",
+                    severity = if (result.optBoolean("ok", false)) "INFO" else "WARNING",
+                    component = "YouTube",
+                    eventType = "YouTubePlaybackResolved",
+                    message = "YouTube playback result was reported from accessible UI state",
+                    metadata = JSONObject().put("state", result.optString("state", "unknown"))
+                        .put("verified", result.optBoolean("verified", false))
+                        .put("queryLength", intent.query.length)
+                        .put("candidateObserved", result.optString("candidate").isNotBlank()).toString(),
+                    taskId = taskId, sessionId = requestId, correlationId = requestId,
+                    outcome = result.optString("state", "failed")
+                )
+                onStatus("Action complete.")
+                return Result.success(reply)
+            }
             if (!result.optBoolean("ok", false)) {
                 val message = result.optString("error", "The phone action failed or could not be verified.")
                 diagnostics?.recordEvent("EVENT", "WARNING", "LocalIntent", "LocalActionFailed", "Supported local action did not succeed", metadata = JSONObject()
@@ -390,6 +599,7 @@ class CognitiveBrain(
                         if (active) "Opened ${result.optString("opened", intent.appName)} and verified that it is active."
                         else "The request to open ${intent.appName} was accepted, but the active app could not be verified."
                     }
+                    is LocalIntent.PlayYouTube -> youtubePlaybackReply(intent.query, result)
                 }
                 if (router.isCancelled(requestId)) {
                     return Result.failure(AIProviderRouter.ProviderException(
@@ -409,6 +619,51 @@ class CognitiveBrain(
             Result.failure(error)
         } finally {
             tools.releaseTask(taskId)
+        }
+    }
+
+    /**
+     * Truthful, stage-specific wording for a YouTube attempt. Playback is only
+     * claimed for `playback_active`, which comes from an accessible Pause
+     * control. Every other state names exactly what was observed.
+     */
+    private fun youtubePlaybackReply(query: String, result: JSONObject): String {
+        val state = result.optString("state", "failed")
+        val candidate = result.optString("candidate").trim().take(90)
+        val quotedQuery = "\"${query.take(90)}\""
+        if (result.optBoolean("ok", false) && result.optBoolean("verified", false) && state == "playback_active") {
+            return if (candidate.isNotBlank()) {
+                "YouTube is playing \"$candidate\". Playback is confirmed by the player's accessible pause control."
+            } else {
+                "YouTube is playing. Playback is confirmed by the player's accessible pause control."
+            }
+        }
+        return when (state) {
+            "results_not_observable" ->
+                "I opened YouTube search results for $quotedQuery, but no accessible video result could be identified. Nothing was played."
+            "youtube_not_foreground" ->
+                "YouTube opened, but another app stayed in the foreground, so I did not play anything."
+            "playback_paused" ->
+                "I opened a video for $quotedQuery, but the player shows a Play control, so playback is not confirmed."
+            "not_observable" ->
+                "I opened YouTube for $quotedQuery, but YouTube did not expose accessible play/pause controls, so playback is not confirmed."
+            "result_click_rejected" ->
+                "I found a result for $quotedQuery, but YouTube rejected the click, so nothing is playing."
+            "left_youtube" ->
+                "YouTube left the foreground before playback could be confirmed, so I cannot claim it is playing."
+            "launch_failed" ->
+                "I could not open YouTube: ${result.optString("error", "the launch was rejected.")}"
+            "cancelled" ->
+                "The YouTube request was stopped, so nothing is playing."
+            "wrong_target" ->
+                "The screen was not a YouTube window, so playback was not verified."
+            "window_unavailable" ->
+                "The YouTube window was not available, so playback was not verified."
+            else -> {
+                val detail = result.optString("error").trim()
+                if (detail.isNotEmpty()) "The YouTube request did not complete: $detail"
+                else "The YouTube request reached state '$state', but playback could not be verified."
+            }
         }
     }
 

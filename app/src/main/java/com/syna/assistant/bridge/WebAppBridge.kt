@@ -235,7 +235,7 @@ class WebAppBridge(
                         val friendly = userFacingProviderError(error)
                         emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
                         if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
-                        diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage", sessionId = requestId, correlationId = requestId)
+                        recordRequestFailure(error, requestId)
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -246,7 +246,7 @@ class WebAppBridge(
                     val friendly = userFacingProviderError(error)
                     emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
                     if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
-                    diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage", sessionId = requestId, correlationId = requestId)
+                    recordRequestFailure(error, requestId)
                 }
             } finally {
                 router.clearCancellation(requestId)
@@ -265,6 +265,37 @@ class WebAppBridge(
     private fun isCancellation(error: Throwable): Boolean =
         error is CancellationException ||
             (error as? AIProviderRouter.ProviderException)?.kind == AIProviderRouter.ErrorKind.CANCELLED
+
+    /**
+     * Record one stable request-failure summary.
+     *
+     * Provider attempts (kind, HTTP status, timing, retry/cooldown) are already
+     * recorded by AIProviderRouter, and route exhaustion is recorded by
+     * CognitiveBrain. This summary groups repeated user-visible failures while
+     * keeping the correlation id, so the timeline still points at one request.
+     */
+    private fun recordRequestFailure(error: Throwable, requestId: String) {
+        val provider = error as? AIProviderRouter.ProviderException
+        if (provider == null) {
+            diagnostics.recordThrowable("WebAppBridge.sendMessage", error, "sendMessage",
+                sessionId = requestId, correlationId = requestId)
+            return
+        }
+        if (provider.kind == AIProviderRouter.ErrorKind.NO_ELIGIBLE_ROUTE) return
+        diagnostics.recordError(
+            type = "RequestFailed:${provider.kind.name}",
+            message = "The request ended with ${provider.kind.name}.",
+            source = "WebAppBridge.sendMessage",
+            metadata = JSONObject().put("errorKind", provider.kind.name)
+                .put("provider", provider.provider)
+                .put("httpCode", provider.httpCode ?: JSONObject.NULL)
+                .put("retryAfterSeconds", provider.retryAfterSeconds)
+                .put("detail", provider.message.orEmpty().take(200)).toString(),
+            sessionId = requestId, correlationId = requestId, outcome = "failure",
+            recoveryAction = "user_notified_with_kind_specific_message",
+            recoverySucceeded = null
+        )
+    }
 
     private fun taskIdFor(requestId: String): String {
         val stable = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
@@ -303,12 +334,23 @@ class WebAppBridge(
             AIProviderRouter.ErrorKind.OFFLINE_DEVICE -> "This device is offline. Reconnect to the internet and try again."
             AIProviderRouter.ErrorKind.DNS_FAILURE -> "SYNA could not resolve the AI provider's network address. Check internet or DNS and retry."
             AIProviderRouter.ErrorKind.INVALID_API_KEY, AIProviderRouter.ErrorKind.HTTP_401_UNAUTHORIZED,
-            AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN -> "The configured provider rejected access. Check that provider's credential in the project .env file."
+            AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN -> "The configured provider rejected its credential. Check or replace that provider's API key."
             AIProviderRouter.ErrorKind.INVALID_MODEL, AIProviderRouter.ErrorKind.MODEL_NOT_AVAILABLE -> "The provider does not recognize this model. Check its exact ID and enabled status in models.json."
-            AIProviderRouter.ErrorKind.RATE_LIMITED, AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED -> "The provider is rate-limiting this request. Wait briefly or choose another configured provider."
+            AIProviderRouter.ErrorKind.RATE_LIMITED -> "The provider is temporarily rate-limiting requests. Wait for its short cooldown, or enable another free model."
+            AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED -> "The provider's free quota for today is exhausted. Enable another free model or retry after the quota resets."
+            AIProviderRouter.ErrorKind.PAYMENT_REQUIRED, AIProviderRouter.ErrorKind.INSUFFICIENT_CREDITS -> "The provider account has no remaining credit. SYNA will not switch to a paid model automatically; enable a free model instead."
+            AIProviderRouter.ErrorKind.PROVIDER_UNAVAILABLE, AIProviderRouter.ErrorKind.SERVER_ERROR -> "The provider is temporarily unavailable. Try again shortly or enable another configured model."
+            AIProviderRouter.ErrorKind.CONNECTION_FAILURE, AIProviderRouter.ErrorKind.CONNECTION_ERROR,
+            AIProviderRouter.ErrorKind.NETWORK_ERROR -> "The connection to the provider failed. Check the network and retry."
             AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT, AIProviderRouter.ErrorKind.READ_TIMEOUT,
-            AIProviderRouter.ErrorKind.CALL_TIMEOUT, AIProviderRouter.ErrorKind.TIMEOUT -> "The provider did not respond before SYNA's request time limit. Try again."
+            AIProviderRouter.ErrorKind.CALL_TIMEOUT, AIProviderRouter.ErrorKind.REQUEST_TIMEOUT,
+            AIProviderRouter.ErrorKind.TIMEOUT -> "The provider did not respond before SYNA's request time limit. Try again."
+            AIProviderRouter.ErrorKind.TOKEN_LIMIT_EXCEEDED -> "This request is larger than the selected model's context limit. Shorten it or use a long-context model."
             AIProviderRouter.ErrorKind.INVALID_REQUEST, AIProviderRouter.ErrorKind.HTTP_400_BAD_REQUEST -> "Provider configuration is invalid. Check the endpoint and model settings in models.json."
+            AIProviderRouter.ErrorKind.NO_ELIGIBLE_ROUTE ->
+                provider?.message?.takeIf { it.isNotBlank() }
+                    ?: "No configured model route is currently eligible. Check models.json, provider credentials and recent cooldowns."
+            AIProviderRouter.ErrorKind.CANCELLED -> "The request was cancelled."
             else -> "SYNA could not generate a response. ${provider?.message ?: "Please try again."}"
         }
     }

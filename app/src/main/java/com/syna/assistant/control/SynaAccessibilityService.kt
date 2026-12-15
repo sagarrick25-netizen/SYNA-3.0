@@ -275,6 +275,39 @@ class SynaAccessibilityService : AccessibilityService() {
         playbackState(root, pkg)
     }
 
+    /**
+     * Wait for a directly opened YouTube watch page to expose active playback.
+     *
+     * A URL or video-id request already names the video, so the watch page must
+     * not be searched for a "first result" (that would click a related video).
+     * Only an accessible Pause control counts as confirmed playback.
+     */
+    fun waitForYouTubePlayback(timeoutMs: Long = 12_000L): JSONObject = synchronized(actionLock) {
+        if (cancelRequested) return cancelledResult()
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        var last: JSONObject? = null
+        while (true) {
+            if (cancelRequested) return cancelledResult()
+            val fresh = acquireFreshRoot()
+            if (fresh.error == null && fresh.root != null) {
+                val root = fresh.root
+                val pkg = root.packageName.toString()
+                if (pkg.contains("youtube", ignoreCase = true)) {
+                    val state = playbackState(root, pkg)
+                    last = state
+                    if (state.optString("state") == "playback_active") return state
+                }
+            } else if (fresh.error != null && fresh.error.optString("state") == "wrong_target") {
+                last = fresh.error
+            }
+            if (SystemClock.uptimeMillis() >= deadline) break
+            try { Thread.sleep(250L) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); return cancelledResult()
+            }
+        }
+        last ?: JSONObject().put("ok", false).put("verified", false).put("state", "not_observable")
+    }
+
     /** Observe only what YouTube's accessibility tree exposes about playback. */
     private fun playbackState(root: AccessibilityNodeInfo, pkg: String): JSONObject {
         val pause = findControlByLabel(root, listOf("pause", "pause video"))
@@ -320,23 +353,25 @@ class SynaAccessibilityService : AccessibilityService() {
         val candidatesDeadline = SystemClock.uptimeMillis() + 8_000L
         var candidates: List<AccessibilityNodeInfo> = emptyList()
         var activePackage: String? = null
+        var sawYouTube = false
         while (SystemClock.uptimeMillis() < candidatesDeadline) {
             if (cancelRequested) return cancelledResult()
             val fresh = acquireFreshRoot()
             if (fresh.error != null) {
-                // A wrong-target error is final; transient window errors are retried.
-                if (fresh.error.optString("state") == "wrong_target") return fresh.error
+                // wrong_target is retried inside the deadline: the launch may
+                // still be settling. It is reported only if YouTube never shows.
+                if (fresh.error.optString("state") == "wrong_target" &&
+                    SystemClock.uptimeMillis() >= candidatesDeadline
+                ) return fresh.error
             } else {
                 val root = fresh.root
                 if (root != null) {
                     activePackage = root.packageName.toString()
-                    if (!activePackage.contains("youtube", ignoreCase = true)) {
-                        return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
-                            .put("state", "youtube_not_foreground").put("activePackage", activePackage)
-                            .put("error", "The YouTube results URL opened, but another app is in the foreground.")
+                    if (activePackage.contains("youtube", ignoreCase = true)) {
+                        sawYouTube = true
+                        candidates = findVideoCandidates(root)
+                        if (candidates.isNotEmpty()) break
                     }
-                    candidates = findVideoCandidates(root)
-                    if (candidates.isNotEmpty()) break
                 }
             }
             try { Thread.sleep(200L) } catch (_: InterruptedException) {
@@ -344,6 +379,11 @@ class SynaAccessibilityService : AccessibilityService() {
             }
         }
         if (candidates.isEmpty()) {
+            if (!sawYouTube) {
+                return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
+                    .put("state", "youtube_not_foreground").put("activePackage", activePackage ?: JSONObject.NULL)
+                    .put("error", "The YouTube results URL opened, but no YouTube window appeared in the foreground.")
+            }
             return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
                 .put("state", "results_not_observable").put("activePackage", activePackage ?: JSONObject.NULL)
                 .put("error", "YouTube is open, but no accessible video result could be identified for '$query'.")
@@ -363,6 +403,8 @@ class SynaAccessibilityService : AccessibilityService() {
 
         val playbackDeadline = SystemClock.uptimeMillis() + 12_000L
         var lastState: JSONObject? = null
+        var sawPlayer = false
+        var foreignPackage: String? = null
         while (SystemClock.uptimeMillis() < playbackDeadline) {
             if (cancelRequested) return cancelledResult()
             val fresh = acquireFreshRoot()
@@ -370,10 +412,16 @@ class SynaAccessibilityService : AccessibilityService() {
                 val root = fresh.root
                 val pkg = root.packageName.toString()
                 if (!pkg.contains("youtube", ignoreCase = true)) {
-                    return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
-                        .put("state", "left_youtube").put("activePackage", pkg)
-                        .put("error", "YouTube left the foreground before playback could be observed.")
+                    // A brief window transition during video load is not proof
+                    // that the user left YouTube; keep observing until the deadline.
+                    foreignPackage = pkg
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt(); return cancelledResult()
+                    }
+                    continue
                 }
+                foreignPackage = null
+                sawPlayer = true
                 val state = playbackState(root, pkg)
                 lastState = state
                 if (state.optBoolean("verified", false)) {
@@ -384,6 +432,11 @@ class SynaAccessibilityService : AccessibilityService() {
             try { Thread.sleep(250L) } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt(); return cancelledResult()
             }
+        }
+        if (!sawPlayer && foreignPackage != null) {
+            return JSONObject().put("ok", false).put("accepted", true).put("verified", false)
+                .put("state", "left_youtube").put("activePackage", foreignPackage)
+                .put("error", "YouTube left the foreground before playback could be observed.")
         }
         return (lastState ?: JSONObject().put("ok", false).put("verified", false).put("state", "not_observable"))
             .put("accepted", true).put("candidate", label).put("query", query)

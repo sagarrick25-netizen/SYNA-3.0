@@ -96,6 +96,21 @@ class QuotaManager(
         update(provider, model, credentialId) { it.copy(lastSuccessAtMs = now()) }
     }
 
+    /**
+     * Remaining cooldown after a rate limit or exhausted window, or 0 when this
+     * exact provider/model/credential route is currently usable.
+     */
+    fun remainingCooldownMs(provider: String, model: String, credentialId: String): Long {
+        val s = snapshot(provider, model, credentialId)
+        val current = now()
+        val deadlines = listOfNotNull(
+            s.cooldownUntilMs?.takeIf { it > current },
+            s.requestResetAtMs?.takeIf { it > current && (s.requestsPerMinuteRemaining == 0L || s.requestsPerDayRemaining == 0L) },
+            s.tokenResetAtMs?.takeIf { it > current && (s.tokensPerMinuteRemaining == 0L || s.tokensPerDayRemaining == 0L) }
+        )
+        return deadlines.maxOrNull()?.minus(current)?.coerceAtLeast(0L) ?: 0L
+    }
+
     fun recordRateLimit(provider: String, model: String, credentialId: String, retryAfterSeconds: Long) {
         val reset = now() + retryAfterSeconds.coerceIn(1, 86_400) * 1_000
         update(provider, model, credentialId) {
