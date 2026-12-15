@@ -38,7 +38,8 @@ class ActionApprovalManager(
             "delete_data",
             "purchase",
             "payment",
-            "change_security"
+            "change_security",
+            "instagram_like"
         )
 
         /**
@@ -57,7 +58,9 @@ class ActionApprovalManager(
             "verify_media_playback",
             "swipe_screen",
             "inspect_screen",
-            "system_navigation"
+            "system_navigation",
+            "read_gmail_screen",
+            "instagram_search"
         )
 
         /** Default timeout for an individual action confirmation. */

@@ -111,11 +111,42 @@ class QuotaManager(
         return deadlines.maxOrNull()?.minus(current)?.coerceAtLeast(0L) ?: 0L
     }
 
-    fun recordRateLimit(provider: String, model: String, credentialId: String, retryAfterSeconds: Long) {
-        val reset = now() + retryAfterSeconds.coerceIn(1, 86_400) * 1_000
-        update(provider, model, credentialId) {
-            it.copy(cooldownUntilMs = reset, lastRateLimitAtMs = now(), evidence = if (retryAfterSeconds > 0) Evidence.HEADER else it.evidence)
+    fun recordRateLimit(
+        provider: String,
+        model: String,
+        credentialId: String,
+        retryAfterSeconds: Long,
+        dailyExhausted: Boolean = false
+    ) {
+        val nowMs = now()
+        val waitSeconds = retryAfterSeconds.coerceIn(1, 86_400)
+        val proposedReset = nowMs + waitSeconds * 1_000
+        update(provider, model, credentialId) { old ->
+            // Never shorten an existing deadline; a repeated short Retry-After
+            // may extend it, but unrelated routes are never touched.
+            val mergedReset = maxOf(old.cooldownUntilMs ?: 0L, proposedReset)
+            val mergedDayReset = if (dailyExhausted) maxOf(old.requestResetAtMs ?: 0L, proposedReset) else old.requestResetAtMs
+            old.copy(
+                cooldownUntilMs = mergedReset,
+                lastRateLimitAtMs = nowMs,
+                evidence = if (retryAfterSeconds > 0) Evidence.HEADER else old.evidence,
+                requestsPerDayRemaining = if (dailyExhausted) 0L else old.requestsPerDayRemaining,
+                requestResetAtMs = mergedDayReset
+            )
         }
+    }
+
+    /** Drop expired route records so long-lived installs cannot grow forever. */
+    fun clearExpired() {
+        val current = now()
+        val stale = records.filterValues { snapshot ->
+            (snapshot.cooldownUntilMs ?: 0L) <= current &&
+                (snapshot.requestResetAtMs ?: 0L) <= current &&
+                (snapshot.tokenResetAtMs ?: 0L) <= current
+        }.keys
+        if (stale.isEmpty()) return
+        stale.forEach { records.remove(it) }
+        persist()
     }
 
     /** Parses only explicit provider headers; absent quota numbers remain unknown. */

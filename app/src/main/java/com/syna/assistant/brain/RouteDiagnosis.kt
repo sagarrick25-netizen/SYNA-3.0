@@ -67,8 +67,10 @@ internal object RouteDiagnosis {
                 disabled += ref
                 continue
             }
-            if (!OpenRouterFreeOnlyPolicy.isAllowed(provider, modelId, model)) {
-                excluded += "$ref (not verified free)"
+            if (FreeModelPolicy.hasHardAvailabilityFailure(model) ||
+                !FreeModelPolicy.isFreeEligible(provider, model, definition)
+            ) {
+                excluded += "$ref (not verified free or unavailable)"
                 continue
             }
             val credential = input.credentialFor(provider)

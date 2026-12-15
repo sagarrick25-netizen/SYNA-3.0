@@ -183,7 +183,10 @@ class VoiceEngine(
             WakeWordState.COMMAND_PROCESSING -> "processing"
             WakeWordState.SPEAKING -> "speaking"
             WakeWordState.RETURNING_TO_WAKE -> "idle"
-            WakeWordState.ERROR_RECOVERY -> "error:Voice processing failed"
+            WakeWordState.ERROR_RECOVERY -> {
+                val detail = lastVoiceError.trim().ifEmpty { "Voice error" }
+                "error:$detail"
+            }
         }
         onVoiceState(uiState)
     }

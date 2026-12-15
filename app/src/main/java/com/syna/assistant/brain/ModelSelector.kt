@@ -50,9 +50,11 @@ class ModelSelector(
      */
     fun selectModels(provider: String, task: String): List<ModelDefinition> {
         val p = provider.lowercase()
+        val definition = catalog.providers[p]
         val normalizedTask = task.trim().lowercase()
         val available = catalog.enabledModels(p)
-            .filter { OpenRouterFreeOnlyPolicy.isAllowed(it) }
+            .filter { FreeModelPolicy.isFreeEligible(p, it, definition) }
+            .filterNot { FreeModelPolicy.hasHardAvailabilityFailure(it) }
             .filterNot { isModelCooling(p, it.id) }
             .filter { catalogAvailability(p, it.id) != false }
             .filter { it.tasks.isEmpty() || normalizedTask in it.tasks }
@@ -94,6 +96,7 @@ class ModelSelector(
     /** Strict role/capability selection for the task-aware route path. */
     fun selectModels(provider: String, task: TaskSpec): List<ModelDefinition> {
         val p = provider.lowercase()
+        val definition = catalog.providers[p]
         val roleRefs = catalog.routing.roleCandidates[task.primaryRole].orEmpty()
         val configuredTierRefs = if (task.primaryRole == ModelRole.TASK) {
             catalog.routing.taskTierCandidates[task.taskTier.id]
@@ -108,7 +111,8 @@ class ModelSelector(
             catalog.routing.roleMinimumContext[task.primaryRole] ?: 0
         )
         return catalog.enabledModels(p)
-            .filter { OpenRouterFreeOnlyPolicy.isAllowed(it) }
+            .filter { FreeModelPolicy.isFreeEligible(p, it, definition) }
+            .filterNot { FreeModelPolicy.hasHardAvailabilityFailure(it) }
             .filterNot { isModelCooling(p, it.id) }
             .filter { catalogAvailability(p, it.id) != false }
             .filter { model ->

@@ -713,4 +713,360 @@ class SynaAccessibilityService : AccessibilityService() {
             .put("state", if (success) "unverified" else "action_rejected")
             .put("detail", if (success) "Global action was accepted but resulting screen was not verified." else "$action failed")
     }
+
+    /**
+     * Read the current Gmail screen and return structured information about
+     * inbox, message list, or open email state. Only returns text actually
+     * exposed through the accessibility tree.
+     */
+    fun readGmailScreen(): JSONObject = synchronized(actionLock) {
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable")
+            .put("error", "No active window")
+        val foregroundPackage = root.packageName.toString()
+        val nodes = collectScreenNodes(root)
+        val result = GmailScreenInterpreter.interpret(foregroundPackage, nodes)
+        return JSONObject().apply {
+            put("ok", result.hasReadableContent)
+            put("state", result.state.name.lowercase())
+            put("activePackage", foregroundPackage)
+            put("reason", result.reason)
+            if (!result.sender.isNullOrBlank()) put("sender", result.sender)
+            if (!result.subject.isNullOrBlank()) put("subject", result.subject)
+            if (!result.messageBody.isNullOrBlank()) put("messageBody", result.messageBody)
+            if (result.messageItems.isNotEmpty()) {
+                val items = JSONArray()
+                result.messageItems.forEach { items.put(it) }
+                put("messageItems", items)
+            }
+        }
+    }
+
+    /**
+     * Search for a query on Instagram. Opens the search interface, enters the
+     * query, submits it, and verifies results are shown.
+     */
+    fun instagramSearch(query: String): JSONObject = synchronized(actionLock) {
+        val clean = query.trim()
+        if (clean.isBlank()) return JSONObject().put("ok", false).put("state", "empty_query")
+            .put("error", "Search query cannot be empty.")
+
+        // Verify Instagram is in foreground
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable")
+        val foregroundPackage = root.packageName.toString()
+        if (!InstagramWorkflowInterpreter.isInstagramForeground(foregroundPackage)) {
+            return JSONObject().put("ok", false).put("state", "not_instagram_foreground")
+                .put("activePackage", foregroundPackage)
+                .put("error", "Instagram is not the foreground app. Cannot search.")
+        }
+
+        // Ensure we're on a screen with a search tab/button or editable field
+        val nodes = collectInstagramNodes(root)
+        val searchTab = InstagramWorkflowInterpreter.findSearchTabOrButton(nodes)
+        val searchField = InstagramWorkflowInterpreter.findSearchField(nodes)
+
+        var searchOpened = false
+        if (searchTab != null) {
+            // Click the search tab to open search interface
+            val clicked = tryClickInstagramNode(root, searchTab)
+            if (clicked) {
+                searchOpened = true
+                Thread.sleep(500) // Wait for search UI to appear
+            }
+        }
+
+        // Re-acquire root after potential navigation
+        val fresh2 = acquireFreshRoot()
+        if (fresh2.error != null) return fresh2.error
+        val root2 = fresh2.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable")
+        val nodes2 = collectInstagramNodes(root2)
+        val searchField2 = InstagramWorkflowInterpreter.findSearchField(nodes2)
+
+        if (searchField2 == null) {
+            return JSONObject().put("ok", false).put("state", "search_field_not_found")
+                .put("error", "Could not locate Instagram search field after opening search.")
+        }
+
+        // Find the actual accessibility node for the search field and type into it
+        val searchFieldNode = findRecyclableNode(root2, searchField2)
+        if (searchFieldNode == null) {
+            return JSONObject().put("ok", false).put("state", "search_field_not_accessible")
+                .put("error", "Search field was found but could not be accessed.")
+        }
+
+        val typeArgs = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, clean)
+        }
+        val typeSuccess = searchFieldNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, typeArgs)
+        if (!typeSuccess) {
+            return JSONObject().put("ok", false).put("state", "type_failed")
+                .put("error", "Failed to type query into search field.")
+        }
+        Thread.sleep(500) // Allow suggestions to populate
+
+        // Submit the search
+        val fresh3 = acquireFreshRoot()
+        if (fresh3.error != null) return fresh3.error
+        val root3 = fresh3.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable")
+        val editor = root3.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: searchFieldNode
+        val hasImeAction = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
+            editor.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id }
+        var submitted = false
+        if (hasImeAction) {
+            submitted = editor.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        if (!submitted) {
+            val submitBtn = findClickableByLabels(root3, listOf("search", "submit", "go", "enter"))
+            if (submitBtn != null) {
+                submitted = submitBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+        }
+        if (!submitted) {
+            return JSONObject().put("ok", false).put("state", "submit_failed")
+                .put("error", "Could not submit search query.")
+        }
+
+        // Wait for results to appear
+        val deadline = SystemClock.uptimeMillis() + 5_000L
+        var resultsVerified = false
+        var resultsPackage: String? = null
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (cancelRequested) return cancelledResult()
+            val resultFresh = acquireFreshRoot()
+            if (resultFresh.error == null && resultFresh.root != null) {
+                val resultRoot = resultFresh.root
+                val pkg = resultRoot.packageName.toString()
+                resultsPackage = pkg
+                val resultNodes = collectInstagramNodes(resultRoot)
+                val bestMatch = InstagramWorkflowInterpreter.findBestSearchResult(resultNodes, clean)
+                if (bestMatch != null) {
+                    resultsVerified = true
+                    break
+                }
+            }
+            try { Thread.sleep(250L) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); return cancelledResult()
+            }
+        }
+
+        return JSONObject().put("ok", resultsVerified)
+            .put("verified", resultsVerified)
+            .put("state", if (resultsVerified) "search_results_verified" else "search_results_not_verified")
+            .put("query", clean)
+            .put("activePackage", resultsPackage ?: JSONObject.NULL)
+            .put("error", if (resultsVerified) JSONObject.NULL else "Search submitted but results could not be verified.")
+    }
+
+    /**
+     * Like the currently visible Instagram post. Verifies the like state
+     * before and after clicking, and only claims success if verified.
+     */
+    fun instagramLike(): JSONObject = synchronized(actionLock) {
+        // Verify Instagram is in foreground
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null) return fresh.error
+        val root = fresh.root ?: return JSONObject().put("ok", false).put("state", "window_unavailable")
+        val foregroundPackage = root.packageName.toString()
+        if (!InstagramWorkflowInterpreter.isInstagramForeground(foregroundPackage)) {
+            return JSONObject().put("ok", false).put("state", "not_instagram_foreground")
+                .put("activePackage", foregroundPackage)
+                .put("error", "Instagram is not the foreground app. Cannot like.")
+        }
+
+        val nodes = collectInstagramNodes(root)
+        val likeButton = InstagramWorkflowInterpreter.findLikeButton(nodes)
+        if (likeButton == null) {
+            return JSONObject().put("ok", false).put("state", "like_button_not_found")
+                .put("error", "Could not find a Like/Unlike button on the current screen.")
+        }
+
+        // Check current like state
+        val beforeState = InstagramWorkflowInterpreter.likeStateOf(likeButton)
+        if (beforeState == InstagramWorkflowInterpreter.LikeState.ALREADY_LIKED) {
+            return JSONObject().put("ok", true).put("verified", true)
+                .put("state", "already_liked")
+                .put("activePackage", foregroundPackage)
+        }
+
+        val beforeSig = windowSignature(root)
+        val clicked = tryClickInstagramNode(root, likeButton)
+        if (!clicked) {
+            return JSONObject().put("ok", false).put("accepted", false).put("verified", false)
+                .put("state", "like_click_rejected")
+                .put("error", "Like button was found but click was rejected.")
+        }
+
+        // Wait and verify the like state changed
+        val deadline = SystemClock.uptimeMillis() + 4_000L
+        var verified = false
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (cancelRequested) return cancelledResult()
+            val verifyFresh = acquireFreshRoot()
+            if (verifyFresh.error == null && verifyFresh.root != null) {
+                val verifyRoot = verifyFresh.root
+                val pkg = verifyRoot.packageName.toString()
+                if (!InstagramWorkflowInterpreter.isInstagramForeground(pkg)) continue
+                val verifyNodes = collectInstagramNodes(verifyRoot)
+                val verifyBtn = InstagramWorkflowInterpreter.findLikeButton(verifyNodes)
+                val afterState = InstagramWorkflowInterpreter.likeStateOf(verifyBtn)
+                if (afterState == InstagramWorkflowInterpreter.LikeState.ALREADY_LIKED) {
+                    verified = true
+                    break
+                }
+            }
+            try { Thread.sleep(250L) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); return cancelledResult()
+            }
+        }
+
+        return JSONObject().put("ok", verified)
+            .put("verified", verified)
+            .put("state", if (verified) "liked_verified" else "like_not_verified")
+            .put("activePackage", foregroundPackage)
+            .put("error", if (verified) JSONObject.NULL else "Like action was performed but could not be verified.")
+    }
+
+    /**
+     * Collect screen nodes for interpreter consumption.
+     */
+    private fun collectScreenNodes(root: AccessibilityNodeInfo): List<GmailScreenInterpreter.ScreenNode> {
+        val out = mutableListOf<GmailScreenInterpreter.ScreenNode>()
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 30) return
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val viewId = node.viewIdResourceName?.toString()?.orEmpty() ?: ""
+            val className = node.className?.toString()?.orEmpty() ?: ""
+            if (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable || node.isEditable) {
+                out.add(GmailScreenInterpreter.ScreenNode(
+                    text = text,
+                    contentDescription = desc,
+                    viewId = viewId,
+                    className = className,
+                    clickable = node.isClickable
+                ))
+            }
+            for (i in 0 until node.childCount) visit(node.getChild(i), depth + 1)
+        }
+        visit(root, 0)
+        return out
+    }
+
+    /**
+     * Try to click a node, traversing up to find a clickable ancestor.
+     */
+    private fun tryClickNode(node: GmailScreenInterpreter.ScreenNode): Boolean {
+        // Find the actual AccessibilityNodeInfo by matching the collected properties
+        val fresh = acquireFreshRoot()
+        if (fresh.error != null || fresh.root == null) return false
+        return findAndClickNode(fresh.root!!, node)
+    }
+
+    private fun findAndClickNode(root: AccessibilityNodeInfo, target: GmailScreenInterpreter.ScreenNode): Boolean {
+        if (matchesNode(root, target) && root.isClickable) {
+            return root.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        for (i in 0 until root.childCount) {
+            val child = root.getChild(i)
+            if (child != null) {
+                if (findAndClickNode(child, target)) return true
+            }
+        }
+        return false
+    }
+
+    private fun matchesNode(node: AccessibilityNodeInfo, target: GmailScreenInterpreter.ScreenNode): Boolean {
+        val text = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val viewId = node.viewIdResourceName?.toString()?.orEmpty() ?: ""
+        val clickable = node.isClickable
+        return text == target.text &&
+            desc == target.contentDescription &&
+            viewId == target.viewId &&
+            clickable == target.clickable
+    }
+
+    /**
+     * Collect screen nodes for Instagram interpreter (reuses ScreenNode structure).
+     */
+    private fun collectInstagramNodes(root: AccessibilityNodeInfo): List<InstagramWorkflowInterpreter.UiNode> {
+        val out = mutableListOf<InstagramWorkflowInterpreter.UiNode>()
+        var idCounter = 0
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 30) return
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val viewId = node.viewIdResourceName?.toString()?.orEmpty() ?: ""
+            val className = node.className?.toString()?.orEmpty() ?: ""
+            if (text.isNotEmpty() || desc.isNotEmpty() || node.isClickable || node.isEditable) {
+                out.add(InstagramWorkflowInterpreter.UiNode(
+                    id = idCounter++,
+                    text = text,
+                    contentDescription = desc,
+                    viewId = viewId,
+                    className = className,
+                    clickable = node.isClickable,
+                    editable = node.isEditable,
+                    selected = node.isSelected
+                ))
+            }
+            for (i in 0 until node.childCount) visit(node.getChild(i), depth + 1)
+        }
+        visit(root, 0)
+        return out
+    }
+
+    /**
+     * Try to click a node identified by an Instagram UiNode.
+     */
+    private fun tryClickInstagramNode(root: AccessibilityNodeInfo, target: InstagramWorkflowInterpreter.UiNode): Boolean {
+        return findAndClickInstagramNode(root, target)
+    }
+
+    private fun findAndClickInstagramNode(root: AccessibilityNodeInfo, target: InstagramWorkflowInterpreter.UiNode): Boolean {
+        if (matchesInstagramNode(root, target)) {
+            // Try to find clickable ancestor
+            var current: AccessibilityNodeInfo? = root
+            while (current != null) {
+                if (current.isClickable) {
+                    return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+                current = current.parent
+            }
+            // If no clickable ancestor, try tapping the node center
+            return tapNodeCenter(root)
+        }
+        for (i in 0 until root.childCount) {
+            val child = root.getChild(i) ?: continue
+            if (findAndClickInstagramNode(child, target)) return true
+        }
+        return false
+    }
+
+    private fun matchesInstagramNode(node: AccessibilityNodeInfo, target: InstagramWorkflowInterpreter.UiNode): Boolean {
+        val text = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val viewId = node.viewIdResourceName?.toString()?.orEmpty() ?: ""
+        return text == target.text &&
+            desc == target.contentDescription &&
+            viewId == target.viewId
+    }
+
+    /**
+     * Find the actual AccessibilityNodeInfo for a UiNode identified by the interpreter.
+     */
+    private fun findRecyclableNode(root: AccessibilityNodeInfo, target: InstagramWorkflowInterpreter.UiNode): AccessibilityNodeInfo? {
+        if (matchesInstagramNode(root, target) && root.isEditable) {
+            return root
+        }
+        for (i in 0 until root.childCount) {
+            val child = root.getChild(i) ?: continue
+            val found = findRecyclableNode(child, target)
+            if (found != null) return found
+        }
+        return null
+    }
 }

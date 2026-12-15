@@ -53,7 +53,16 @@ data class ProviderDefinition(
     val adapter: String = id,
     val catalogEndpoint: String = "",
     val primaryCredentialRef: String = "${id.uppercase()}_API_KEY",
-    val emergencyCredentialRef: String = "${id.uppercase()}_EMERGENCY_API_KEY"
+    val emergencyCredentialRef: String = "${id.uppercase()}_EMERGENCY_API_KEY",
+    /**
+     * Provider-level billing declaration from `models.json`:
+     * `free_tier` (documented free plan, no paid billing path configured),
+     * `zero_price_only` (only explicitly verified zero-price models may run),
+     * `paid`, or `unknown`.
+     */
+    val billingModel: String = "unknown",
+    /** Legacy/defensive flag: this provider may only ever run verified free models. */
+    val freeOnly: Boolean = false
 )
 
 
@@ -256,7 +265,9 @@ class ModelsCatalog(
                 primaryCredentialRef = obj.optJSONObject("credentials")?.optString("primary")
                     ?.trim()?.takeIf(String::isNotEmpty) ?: "${id.uppercase()}_API_KEY",
                 emergencyCredentialRef = obj.optJSONObject("credentials")?.optString("emergency")
-                    ?.trim()?.takeIf(String::isNotEmpty) ?: "${id.uppercase()}_EMERGENCY_API_KEY"
+                    ?.trim()?.takeIf(String::isNotEmpty) ?: "${id.uppercase()}_EMERGENCY_API_KEY",
+                billingModel = obj.optString("billing_model", "").trim().lowercase(),
+                freeOnly = obj.optBoolean("free_only", false)
             )
         }
 

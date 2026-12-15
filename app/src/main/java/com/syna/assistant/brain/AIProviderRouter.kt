@@ -126,6 +126,9 @@ class AIProviderRouter(
         TIMEOUT,
         CANCELLED,
 
+        /** The route was rejected by the zero-price policy before any call. */
+        FREE_POLICY_BLOCKED,
+
         /** No configured route passed cooldown/credential/capability checks. */
         NO_ELIGIBLE_ROUTE,
 
@@ -191,8 +194,50 @@ class AIProviderRouter(
             ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR
         )
 
+        /**
+         * A rate-limited route must never be retried inside the same request:
+         * the correct recovery is an immediate switch to another eligible
+         * route. Only transient transport/service failures are retried on the
+         * same target, and always under the bounded retry limit.
+         */
+        internal fun shouldRetrySameTarget(kind: ErrorKind): Boolean =
+            isRetryable(kind) &&
+                kind != ErrorKind.RATE_LIMITED &&
+                kind != ErrorKind.DAILY_QUOTA_EXHAUSTED
+
+        /** True when the failure means "this route cannot serve this request now". */
+        internal fun isRateLimitLike(kind: ErrorKind): Boolean =
+            kind == ErrorKind.RATE_LIMITED || kind == ErrorKind.DAILY_QUOTA_EXHAUSTED
+
+        /**
+         * Route-scoped cooldown after a failure. `retryAfterSeconds` is honoured
+         * exactly; only when the provider gives no window do we use a small
+         * conservative default. Zero means "do not cool this route".
+         */
+        internal fun routeCooldownMs(kind: ErrorKind, retryAfterSeconds: Long): Long = when (kind) {
+            ErrorKind.RATE_LIMITED, ErrorKind.DAILY_QUOTA_EXHAUSTED ->
+                if (retryAfterSeconds in 1..86_400) retryAfterSeconds * 1_000L else 20_000L
+            ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR -> 15_000L
+            ErrorKind.DNS_FAILURE, ErrorKind.CONNECTION_FAILURE, ErrorKind.CONNECTION_ERROR,
+            ErrorKind.CONNECTION_TIMEOUT, ErrorKind.READ_TIMEOUT, ErrorKind.CALL_TIMEOUT,
+            ErrorKind.REQUEST_TIMEOUT, ErrorKind.TIMEOUT, ErrorKind.NETWORK_ERROR -> 8_000L
+            else -> 0L
+        }
+
+        /**
+         * Provider-wide cooldown is reserved for evidence that the whole
+         * provider endpoint is unhealthy. A 429 or a single model failure must
+         * never disable unrelated models or credentials on that provider.
+         */
+        internal fun providerCooldownMs(kind: ErrorKind, retryAfterSeconds: Long): Long =
+            when (kind) {
+                ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR ->
+                    if (retryAfterSeconds in 1..300) retryAfterSeconds * 1_000L else 15_000L
+                else -> 0L
+            }
+
         internal fun canRetryStreamFailure(hasVisibleText: Boolean, kind: ErrorKind): Boolean =
-            !hasVisibleText && isRetryable(kind)
+            !hasVisibleText && shouldRetrySameTarget(kind)
 
         internal fun classifyStreamFailureKind(status: Int?, code: String?, type: String?, message: String): ErrorKind {
             val signature = "${code.orEmpty()} ${type.orEmpty()} $message".lowercase()
@@ -423,10 +468,17 @@ class AIProviderRouter(
         val credentialMap = catalog.enabledProviderIds().associateWith { provider ->
             creds.eligibleCredentials(provider).take(1)
         }
-        val targets = ConfiguredRoutePlanner.plan(catalog, primaryProvider, credentialMap) { provider ->
+        val primaryTargets = ConfiguredRoutePlanner.plan(catalog, primaryProvider, credentialMap) { provider ->
             selector.selectModels(provider, task)
         }.filter { quotaManager.isEligible(it.provider, it.model, it.credential.id) }
             .map { ProviderTarget(it.provider, it.model, it.credential.apiKey, it.credential.id) }
+        val widened = RouteWidening.widen(task)?.let { widenedTask ->
+            ConfiguredRoutePlanner.plan(catalog, primaryProvider, credentialMap) { provider ->
+                selector.selectModels(provider, widenedTask)
+            }.filter { quotaManager.isEligible(it.provider, it.model, it.credential.id) }
+                .map { ProviderTarget(it.provider, it.model, it.credential.apiKey, it.credential.id) }
+        }.orEmpty()
+        val targets = (primaryTargets + widened).distinctBy { targetKey(it) }
         runCatching {
             diagnostics?.recordEvent("EVENT", "INFO", "AIProviderRouter", "RouteCandidatesResolved",
                 "Configured role candidates resolved", metadata = JSONObject().put("role", task.primaryRole.name)
@@ -490,7 +542,13 @@ class AIProviderRouter(
             return
         }
         if (kind == ErrorKind.RATE_LIMITED || kind == ErrorKind.DAILY_QUOTA_EXHAUSTED) {
-            quotaManager.recordRateLimit(target.provider, target.model, target.credentialId, retryAfterSeconds)
+            quotaManager.recordRateLimit(
+                target.provider,
+                target.model,
+                target.credentialId,
+                retryAfterSeconds,
+                dailyExhausted = (kind == ErrorKind.DAILY_QUOTA_EXHAUSTED)
+            )
             runCatching {
                 diagnostics?.recordEvent("EVENT", "WARNING", "QuotaManager", "ProviderQuotaCooldown",
                     "A model and credential route entered quota cooldown",
@@ -500,25 +558,22 @@ class AIProviderRouter(
                     sessionId = requestId, correlationId = requestId, outcome = "cooldown")
             }
         }
-        if (kind in setOf(ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR)) {
-            setProviderCooldown(target.provider, if (retryAfterSeconds in 1..300) retryAfterSeconds * 1_000L else 15_000L)
+        val providerCooldown = providerCooldownMs(kind, retryAfterSeconds)
+        if (providerCooldown > 0L) {
+            setProviderCooldown(target.provider, providerCooldown)
         }
         when (kind) {
             ErrorKind.INVALID_MODEL, ErrorKind.MODEL_NOT_AVAILABLE ->
                 selector.markModelFailed(target.provider, target.model)
             ErrorKind.INVALID_API_KEY, ErrorKind.HTTP_401_UNAUTHORIZED,
-            ErrorKind.HTTP_403_FORBIDDEN, ErrorKind.PAYMENT_REQUIRED,
-            ErrorKind.DAILY_QUOTA_EXHAUSTED -> creds.markFailure(target.credentialId, kind, retryAfterSeconds)
+            ErrorKind.HTTP_403_FORBIDDEN, ErrorKind.PAYMENT_REQUIRED ->
+                creds.markFailure(target.credentialId, kind, retryAfterSeconds)
             else -> {
-                val duration = when (kind) {
-                    ErrorKind.RATE_LIMITED -> if (retryAfterSeconds in 1..120) retryAfterSeconds * 1_000L else 20_000L
-                    ErrorKind.PROVIDER_UNAVAILABLE, ErrorKind.SERVER_ERROR -> 15_000L
-                    ErrorKind.DNS_FAILURE, ErrorKind.CONNECTION_FAILURE, ErrorKind.CONNECTION_ERROR,
-                    ErrorKind.CONNECTION_TIMEOUT, ErrorKind.READ_TIMEOUT, ErrorKind.CALL_TIMEOUT,
-                    ErrorKind.REQUEST_TIMEOUT, ErrorKind.TIMEOUT, ErrorKind.NETWORK_ERROR -> 8_000L
-                    else -> 0L
+                val duration = routeCooldownMs(kind, retryAfterSeconds)
+                if (duration > 0L) {
+                    val proposed = System.currentTimeMillis() + duration
+                    targetCooldownUntil[targetKey] = maxOf(targetCooldownUntil[targetKey] ?: 0L, proposed)
                 }
-                if (duration > 0L) targetCooldownUntil[targetKey] = System.currentTimeMillis() + duration
                 if (duration > 0L) runCatching {
                     diagnostics?.recordEvent(
                         "EVENT", "WARNING", "AIProviderRouter", "ProviderTargetCooldown",
@@ -533,6 +588,8 @@ class AIProviderRouter(
 
     /** Re-check cooldowns immediately before each attempt; route lists can be stale. */
     fun isTargetEligible(target: ProviderTarget): Boolean {
+        val definition = settings.rootConfig.catalog.providers[target.provider.lowercase()]
+        if (!FreeModelPolicy.isFreeEligible(target.provider, target.model, definition)) return false
         if (isProviderOnCooldown(target.provider) || creds.isOnCooldown(target.credentialId) || selector.isModelCooling(target.provider, target.model) ||
             !quotaManager.isEligible(target.provider, target.model, target.credentialId)) return false
         val until = targetCooldownUntil[targetKey(target)] ?: return true
@@ -572,7 +629,9 @@ class AIProviderRouter(
     }
 
     fun setProviderCooldown(provider: String, cooldownMs: Long) {
-        providerCooldownUntil[provider.lowercase()] = System.currentTimeMillis() + cooldownMs
+        val id = provider.lowercase()
+        val proposed = System.currentTimeMillis() + cooldownMs
+        providerCooldownUntil[id] = maxOf(providerCooldownUntil[id] ?: 0L, proposed)
     }
 
     /** Remaining provider-wide cooldown for diagnostics, or 0. */
@@ -640,34 +699,37 @@ class AIProviderRouter(
         val requestModel = payload.optString("model").ifBlank {
             if (provider.equals("gemini", true)) url.substringAfter("/models/", "").substringBefore(':') else ""
         }
-        if (provider.equals("openrouter", true)) {
-            val definition = settings.rootConfig.catalog.providers["openrouter"]
-                ?.models?.firstOrNull { it.id == requestModel }
-            if (!OpenRouterFreeOnlyPolicy.isAllowed(provider, requestModel, definition)) {
-                runCatching {
-                    diagnostics?.recordEvent(
-                        "EVENT", "WARNING", "AIProviderRouter", "OpenRouterModelBlocked",
-                        "OpenRouter request rejected by the free-only policy",
-                        metadata = JSONObject().put("provider", "openrouter")
-                            .put("model", requestModel.ifBlank { "missing" })
-                            .put("reason", "model is not in the verified zero-price allowlist").toString(),
-                        sessionId = requestId, correlationId = requestId
-                    )
-                }
-                return Result.failure(ProviderException(
-                    ErrorKind.INVALID_REQUEST,
-                    "OpenRouter free-only policy blocked this model because its exact identity and zero pricing are not verified.",
-                    provider, requestId = requestId
-                ))
+        // Final boundary free-only enforcement: every provider goes through the
+        // same check, so a stale route list cannot bypass the policy.
+        val definition = settings.rootConfig.catalog.providers[provider.lowercase()]
+        if (!FreeModelPolicy.isFreeEligible(provider, requestModel, definition)) {
+            runCatching {
+                diagnostics?.recordEvent(
+                    "EVENT", "WARNING", "AIProviderRouter", "ModelBlockedByFreePolicy",
+                    "${provider.replaceFirstChar { it.uppercaseChar() }} request rejected by the free-only policy",
+                    metadata = JSONObject().put("provider", provider.lowercase())
+                        .put("model", requestModel.ifBlank { "missing" })
+                        .put("reason", "model is not eligible under the free-only policy").toString(),
+                    sessionId = requestId, correlationId = requestId
+                )
             }
+            return Result.failure(ProviderException(
+                ErrorKind.FREE_POLICY_BLOCKED,
+                "${provider.replaceFirstChar { it.uppercaseChar() }} free-only policy blocked this model because its exact identity and zero pricing are not verified.",
+                provider, requestId = requestId
+            ))
         }
         if (requestModel.isNotBlank() && credentialId.isNotBlank() &&
             !quotaManager.isEligible(provider, requestModel, credentialId)) {
+            val remainingMs = quotaManager.remainingCooldownMs(provider, requestModel, credentialId)
+            val remainingSeconds = ((remainingMs + 999L) / 1000L).coerceAtLeast(1L)
             return Result.failure(
                 ProviderException(
-                    ErrorKind.DAILY_QUOTA_EXHAUSTED,
-                    "Configured quota state says this $provider model and credential are cooling down.",
+                    ErrorKind.RATE_LIMITED,
+                    "Configured quota state says this $provider model and credential are cooling down for ${remainingSeconds}s.",
                     provider,
+                    retryAfterSeconds = remainingSeconds,
+                    httpCode = 429,
                     requestId = requestId
                 )
             )
