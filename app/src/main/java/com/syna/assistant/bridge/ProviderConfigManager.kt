@@ -82,6 +82,8 @@ class ProviderConfigManager(
             secrets.delete(primaryKey(provider.id))
             secrets.delete(emergencyKey(provider.id))
         }
+        secrets.delete("cloud_google_drive_client_id")
+        secrets.delete("cloud_pcloud_client_id")
         state.fileName = ""
         state.importedAt = 0L
         state.locked = false

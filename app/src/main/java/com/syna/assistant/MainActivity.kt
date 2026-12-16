@@ -3,6 +3,8 @@ package com.syna.assistant
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.accounts.Account
+import android.accounts.AccountManager
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
@@ -17,6 +19,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.IntentSenderRequest
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -47,12 +50,19 @@ import com.syna.assistant.intelligence.WeatherService
 import com.syna.assistant.memory.CentralMemory
 import com.syna.assistant.memory.CloudMemorySync
 import com.syna.assistant.memory.MemoryManager
+import com.syna.assistant.memory.MemoryBackupManager
+import com.syna.assistant.memory.PrivateModeManager
+import com.syna.assistant.memory.CloudAccountManager
 import com.syna.assistant.notifications.SynaNotificationListener
 import com.syna.assistant.scheduler.RoutineScheduler
 import com.syna.assistant.security.ActionApprovalManager
 import com.syna.assistant.security.PrivacyController
 import com.syna.assistant.voice.VoiceEngine
 import com.syna.assistant.voice.SynaQuickLaunchNotification
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -77,6 +87,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var diagnostics: DiagnosticsManager
     private lateinit var settingsStore: SettingsStore
     private lateinit var providerCatalogManager: ProviderCatalogManager
+    private lateinit var centralMemory: CentralMemory
+    private lateinit var privateModeManager: PrivateModeManager
+    private lateinit var cloudAccountManager: CloudAccountManager
+    private var pendingBackupPassphrase: CharArray? = null
+    private var pendingRestorePassphrase: CharArray? = null
+    private val driveRefreshInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    private var pendingDriveAccount = 1
+    private var pendingDriveAccountName = ""
     @Volatile private var webPageReady = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val providerEnvPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -96,20 +114,22 @@ class MainActivity : AppCompatActivity() {
                 }
                 out.toByteArray()
             }
-            val text = String(bytes, Charsets.UTF_8)
-            require(text.contains('=')) { "Selected file does not look like a .env configuration file." }
-            // Resolve a human-readable filename for the status panel.
-            val fileName = runCatching {
-                contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { cursor ->
-                        if (cursor.moveToFirst()) cursor.getString(0) else null
+            try {
+                val text = String(bytes, Charsets.UTF_8)
+                require(text.contains('=')) { "Selected file does not look like a .env configuration file." }
+                // Resolve a human-readable filename for the status panel.
+                val fileName = runCatching {
+                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { cursor ->
+                            if (cursor.moveToFirst()) cursor.getString(0) else null
+                        }
+                }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+                settingsStore.importProviderEnvironment(text, fileName).also { importedSlots ->
+                    if (importedSlots > 0 && ::providerCatalogManager.isInitialized) {
+                        providerCatalogManager.refreshAsync(force = true)
                     }
-            }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/').orEmpty()
-            settingsStore.importProviderEnvironment(text, fileName).also { importedSlots ->
-                if (importedSlots > 0 && ::providerCatalogManager.isInitialized) {
-                    providerCatalogManager.refreshAsync(force = true)
                 }
-            }
+            } finally { bytes.fill(0) }
         }
         val payload = result.fold(
             { JSONObject().put("ok", true).put("credentialSlots", it) },
@@ -121,6 +141,91 @@ class MainActivity : AppCompatActivity() {
         if (!payload.optBoolean("ok")) diagnostics.recordEvent("EVENT", "WARNING", "ProviderConfigImport", "ImportFailed", "Provider configuration import failed", metadata = JSONObject().put("failureType", "invalid_or_unreadable_file").toString())
         else diagnostics.recordEvent("EVENT", "INFO", "ProviderConfigImport", "ImportCompleted", "Provider credential slots imported into encrypted device storage", metadata = JSONObject().put("credentialSlots", payload.optInt("credentialSlots")).toString())
         emitToJs("onProviderConfigImported", payload.toString())
+    }
+
+    private val datasetPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null || !::bridge.isInitialized) return@registerForActivityResult
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val name = displayName(uri)
+                val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+                val bytes = readBounded(uri, 32 * 1024 * 1024)
+                try { bridge.importWorkingDataset(name, mime, bytes) } finally { bytes.fill(0) }
+            }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Dataset could not be imported") }
+            emitToJs("onDatasetImported", result.toString())
+        }
+    }
+
+    private val backupExportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.syna.memory-backup")) { uri: Uri? ->
+        val passphrase = pendingBackupPassphrase; pendingBackupPassphrase = null
+        if (uri == null || !::bridge.isInitialized) { passphrase?.fill(0.toChar()); return@registerForActivityResult }
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val output = contentResolver.openOutputStream(uri) ?: error("Backup file destination could not be opened")
+                val report = output.use { bridge.exportMemoryBackup(it, passphrase) }
+                val size = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+                } ?: -1L
+                if (size >= 0L) report.put("fileSizeBytes", size)
+                report
+            }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup export failed") }
+            passphrase?.fill(0.toChar())
+            emitToJs("onMemoryBackupExport", result.toString())
+        }
+    }
+
+    private val backupImportPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        val passphrase = pendingRestorePassphrase; pendingRestorePassphrase = null
+        if (uri == null || !::bridge.isInitialized) { passphrase?.fill(0.toChar()); return@registerForActivityResult }
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val bytes = readBounded(uri, 192 * 1024 * 1024)
+                try { bridge.prepareMemoryBackup(bytes, passphrase).also { if (it.optBoolean("ok")) it.put("fileSizeBytes", bytes.size) } } finally { bytes.fill(0) }
+            }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup validation failed") }
+            passphrase?.fill(0.toChar())
+            emitToJs("onMemoryBackupPreview", result.toString())
+        }
+    }
+
+    private val privateAuthentication = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (::bridge.isInitialized && result.resultCode == RESULT_OK) bridge.setPrivateMode(true, authenticated = true)
+        else emitToJs("onPrivateModeChanged", JSONObject().put("active", false).put("error", "Device authentication was cancelled.").toString())
+    }
+
+    private val driveAuthorizationResult = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        driveRefreshInFlight.remove(pendingDriveAccount)
+        val data = result.data
+        if (result.resultCode != RESULT_OK || data == null) {
+            emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google Drive authorization was cancelled or returned no result.").toString())
+            return@registerForActivityResult
+        }
+        runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data) }
+            .onSuccess { saveDriveAuthorization(it, pendingDriveAccount, pendingDriveAccountName) }
+            .onFailure { emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google Drive authorization could not be verified.").toString()) }
+    }
+
+    private val driveAccountPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val data = result.data
+        val name = data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME).orEmpty()
+        val type = data?.getStringExtra(AccountManager.KEY_ACCOUNT_TYPE).orEmpty()
+        if (result.resultCode != RESULT_OK || name.isBlank() || type != "com.google") {
+            emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google account selection was cancelled.").toString())
+        } else authorizeDrive(pendingDriveAccount, name)
+    }
+
+    private fun displayName(uri: Uri): String = runCatching {
+        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/').orEmpty().ifBlank { "Imported dataset" }
+
+    private fun readBounded(uri: Uri, maximumBytes: Int): ByteArray {
+        val input = contentResolver.openInputStream(uri) ?: error("Selected file could not be opened")
+        return input.use { stream ->
+            val out = ByteArrayOutputStream(); val buffer = ByteArray(8192); var total = 0
+            while (true) { val count = stream.read(buffer); if (count < 0) break; total += count; require(total <= maximumBytes) { "Selected file exceeds the supported size" }; out.write(buffer, 0, count) }
+            out.toByteArray()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -141,6 +246,9 @@ class MainActivity : AppCompatActivity() {
         settingsStore = settings
         val privacy = PrivacyController(this)
         val memory = CentralMemory(this, diagnostics)
+        centralMemory = memory
+        privateModeManager = PrivateModeManager(this)
+        cloudAccountManager = CloudAccountManager(this, settings.secureStorage)
         val cloudSync = CloudMemorySync(settings, memory, privacy, diagnostics)
         val memoryManager = MemoryManager(memory, cloudSync)
 
@@ -274,7 +382,13 @@ class MainActivity : AppCompatActivity() {
             scope = scope,
             emitEvent = ::emitToJs,
             onImportProviderConfig = { runOnUiThread { providerEnvPicker.launch(arrayOf("text/plain", "application/octet-stream", "*/*")) } },
-            onRefreshProviderCatalog = { providerCatalogManager.refreshAsync(force = true) }
+            onRefreshProviderCatalog = { providerCatalogManager.refreshAsync(force = true) },
+            privateMode = privateModeManager,
+            onRequestPrivateMode = { runOnUiThread { requestPrivateModeAuthentication() } },
+            onRequestWorkingDatasetImport = { runOnUiThread { datasetPicker.launch(arrayOf("*/*")) } },
+            onRequestBackupExport = { phrase -> runOnUiThread { pendingBackupPassphrase = phrase; backupExportPicker.launch("SYNA_Memory_Backup.syna") } },
+            onRequestBackupImport = { phrase -> runOnUiThread { pendingRestorePassphrase = phrase; backupImportPicker.launch(arrayOf("application/vnd.syna.memory-backup", "application/octet-stream", "*/*")) } },
+            onRequestCloudAuthorization = { provider, account -> runOnUiThread { startCloudAuthorization(provider, account) } }
         )
 
         webView.addJavascriptInterface(bridge, "SynaBridge")
@@ -326,6 +440,110 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestPrivateModeAuthentication() {
+        if (!::bridge.isInitialized || !::privateModeManager.isInitialized) return
+        val keyguard = getSystemService(KEYGUARD_SERVICE) as android.app.KeyguardManager
+        if (!keyguard.isDeviceSecure) {
+            bridge.setPrivateMode(true, authenticated = false)
+            emitToJs("onPrivateModeChanged", JSONObject().put("active", privateModeManager.isActive()).put("deviceAuthentication", "not_configured").toString())
+            return
+        }
+        val intent = keyguard.createConfirmDeviceCredentialIntent("Unlock Private Mode", "Authenticate to open the encrypted private vault")
+        if (intent == null) {
+            emitToJs("onPrivateModeChanged", JSONObject().put("active", false).put("error", "Device authentication is unavailable.").toString())
+            return
+        }
+        privateAuthentication.launch(intent)
+    }
+
+    private fun startCloudAuthorization(provider: String, account: Int) {
+        if (provider == "google_drive") {
+            pendingDriveAccount = account.coerceIn(1, 2)
+            runCatching {
+                val chooser = AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"), "Choose Google Drive archive account", null, null, null)
+                driveAccountPicker.launch(chooser)
+            }.onFailure { emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google account picker could not open.").toString()) }
+            return
+        }
+        runCatching {
+            val url = cloudAccountManager.authorizationUrl(provider, account)
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure { error ->
+            emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", provider).put("error", error.message ?: "Cloud authorization could not start").toString())
+        }
+    }
+
+    private fun authorizeDrive(slot: Int, accountName: String) {
+        val accountSlot = slot.coerceIn(1, 2)
+        if (!driveRefreshInFlight.add(accountSlot)) return
+        val request = AuthorizationRequest.builder().setRequestedScopes(listOf(
+            Scope("https://www.googleapis.com/auth/drive.file"),
+            Scope("https://www.googleapis.com/auth/drive.metadata.readonly")
+        )).setAccount(Account(accountName, "com.google")).build()
+        runCatching { Identity.getAuthorizationClient(this).authorize(request) }
+            .onSuccess { task ->
+                task.addOnSuccessListener { authorization ->
+                    if (authorization.hasResolution()) {
+                        val pending = authorization.pendingIntent
+                        if (pending != null) {
+                            pendingDriveAccount = accountSlot
+                            pendingDriveAccountName = accountName
+                            runCatching { driveAuthorizationResult.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
+                                .onFailure {
+                                    driveRefreshInFlight.remove(accountSlot)
+                                    emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google authorization screen could not be opened.").toString())
+                                }
+                        }
+                    } else {
+                        driveRefreshInFlight.remove(accountSlot)
+                        saveDriveAuthorization(authorization, accountSlot, accountName)
+                    }
+                }.addOnFailureListener {
+                    driveRefreshInFlight.remove(accountSlot)
+                    emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google Drive authorization failed. Check Google Play services and account consent.").toString())
+                }
+            }
+            .onFailure {
+                driveRefreshInFlight.remove(accountSlot)
+                emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google Identity Services are unavailable on this device.").toString())
+            }
+    }
+
+    private fun saveDriveAuthorization(result: AuthorizationResult, slot: Int, selectedAccount: String) {
+        val token = result.accessToken.orEmpty()
+        @Suppress("DEPRECATION")
+        val accountName = result.toGoogleSignInAccount()?.email ?: selectedAccount
+        if (token.isBlank() || accountName.isBlank()) {
+            emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google did not return an authorized account token.").toString())
+            return
+        }
+        runCatching { cloudAccountManager.storeDriveAccess(slot, token, accountName) }
+            .onSuccess {
+                com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this)
+                emitToJs("onCloudAuthorization", JSONObject().put("ok", true).put("provider", "google_drive").put("status", cloudAccountManager.status()).toString())
+            }
+            .onFailure { emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google access token could not be stored securely.").toString()) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val callback = intent.data ?: return
+        if (!::cloudAccountManager.isInitialized) return
+        scope.launch(Dispatchers.IO) {
+            val complete = runCatching { cloudAccountManager.completeAuthorization(callback) }.getOrDefault(false)
+            val status = runCatching { cloudAccountManager.status() }.getOrElse { JSONObject() }
+            scope.launch {
+                if (complete) {
+                    com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this@MainActivity)
+                    emitToJs("onCloudAuthorization", JSONObject().put("ok", true).put("status", status).toString())
+                } else {
+                    emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("error", "Cloud authorization could not be verified. Check the redirect state and try again.").toString())
+                }
+            }
+        }
+    }
+
     private fun requestRuntimePermissions() {
         val needed = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -361,6 +579,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this)
+        if (::cloudAccountManager.isInitialized) {
+            (1..2).mapNotNull { slot -> cloudAccountManager.driveAccountName(slot)?.let { slot to it } }.forEach { (slot, accountName) -> authorizeDrive(slot, accountName) }
+        }
         // The Activity is the only foreground-session authority. VoiceEngine is
         // Application-scoped for bridge continuity, but cannot capture in background.
         (application as? SynaApplication)?.voiceUiCallback = { fn, json -> emitToJs(fn, json) }

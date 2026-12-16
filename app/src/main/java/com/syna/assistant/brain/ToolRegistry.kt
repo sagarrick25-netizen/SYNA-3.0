@@ -44,9 +44,6 @@ class ToolRegistry(
         put(decl("submit_search", "Submit the focused search field with its accessibility IME action or an actual accessible Search button; verify that the target app shows results.", mapOf("query" to ("string" to "Search query currently typed")), listOf("query")))
         put(decl("verify_media_playback", "On YouTube, inspect the current player and report playback only when accessible player controls show it.", emptyMap(), emptyList()))
         put(decl("play_youtube", "Open YouTube search results for a query (or a YouTube URL/video id), select the first accessible video result, and report only the playback state observed from accessible player controls.", mapOf("query" to ("string" to "Search terms, YouTube URL, or 11-character video id")), listOf("query")))
-        put(decl("read_gmail_screen", "Read the current Gmail screen and report the inbox, message list, or open email state. Returns only text actually exposed in the accessibility tree; never invents email content.", emptyMap(), emptyList()))
-        put(decl("instagram_search", "Search Instagram for a query. Opens the search interface, enters the query, submits it, and verifies results are shown.", mapOf("query" to ("string" to "Search terms")), listOf("query")))
-        put(decl("instagram_like", "Like the currently visible Instagram post. Verifies the like state before and after clicking; returns already_liked without clicking if the post is already liked.", emptyMap(), emptyList()))
         put(decl("swipe_screen", "Swipe the screen up, down, left, or right (requires Accessibility).", mapOf("direction" to ("string" to "up, down, left, or right")), listOf("direction")))
         put(decl("system_navigation", "Perform global Android navigation: back, home, recents, notifications, quick_settings.", mapOf("action" to ("string" to "Navigation action")), listOf("action")))
         put(decl("save_memory", "Save an important fact, preference, or note to Central Memory.", mapOf("category" to ("string" to "Category e.g. preference, contact, task"), "key" to ("string" to "Short unique key"), "value" to ("string" to "Fact details"), "importance" to ("integer" to "1 to 10")), listOf("category", "key", "value")))
@@ -178,31 +175,16 @@ class ToolRegistry(
                         verification.put("openedUrl", url)
                     }
                 }
-                "read_gmail_screen" -> withAccessibility(name, taskId, isCancelled) { svc ->
-                    svc.readGmailScreen()
-                }
-                "instagram_search" -> withAccessibility(name, taskId, isCancelled) { svc ->
-                    svc.instagramSearch(args.optString("query"))
-                }
-                "instagram_like" -> withAccessibility(name, taskId, isCancelled) { svc ->
-                    svc.instagramLike()
-                }
                 "swipe_screen" -> withAccessibility(name, taskId, isCancelled) { it.swipe(args.optString("direction", "up")) }
                 "system_navigation" -> withAccessibility(name, taskId, isCancelled) { it.performSystemAction(args.optString("action", "home")) }
                 "save_memory" -> {
-                    val explicitCorrection = com.syna.assistant.memory.MemoryConsolidationPolicy
-                        .isExplicitCorrection(sourceUserText, args.optString("value"))
-                    val saved = memory.saveFact(
-                        args.optString("category", "general"),
-                        args.optString("key"),
-                        args.optString("value"),
-                        args.optInt("importance", 5),
-                        sourceType = if (explicitCorrection) "explicit_correction" else "assistant_extracted",
-                        sourceRef = taskId.orEmpty(),
-                        confidence = if (explicitCorrection) 0.95 else 0.65
+                    val explicitCorrection = com.syna.assistant.memory.MemoryConsolidationPolicy.isExplicitCorrection(sourceUserText, args.optString("value"))
+                    val id = memory.enqueueLearningReview(
+                        args.optString("category", "general"), args.optString("key"), args.optString("value"), taskId.orEmpty(),
+                        if (explicitCorrection) 0.95 else 0.65, args.optInt("importance", 5)
                     )
-                    JSONObject().put("ok", saved).put("saved", if (saved) args.optString("key") else "")
-                        .put("error", if (saved) "" else "Memory not saved; check storage budget and ensure the item is a user-provided fact.")
+                    JSONObject().put("ok", id != null).put("reviewId", id ?: "").put("state", if (id != null) "awaiting_user_review" else "rejected")
+                        .put("error", if (id != null) "" else "Memory candidate was rejected or could not be queued.")
                 }
                 "search_memory" -> JSONObject().put("ok", true).put("facts", memory.searchFacts(args.optString("query")))
                 "sync_cloud_memory" -> {

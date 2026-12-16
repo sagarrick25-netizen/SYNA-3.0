@@ -6,7 +6,7 @@ internal object MemoryConsolidationPolicy {
 
     private fun rank(source: String): Int = when (source.lowercase()) {
         "explicit_correction" -> 4
-        "explicit_user" -> 3
+        "explicit_user", "user_approved_ai", "user_approved_cloud" -> 3
         "assistant_extracted" -> 2
         "imported_unverified" -> 1
         "legacy_unknown", "unverified" -> 0

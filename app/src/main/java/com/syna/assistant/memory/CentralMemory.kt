@@ -18,7 +18,7 @@ import java.util.UUID
 class CentralMemory(
     private val appContext: Context,
     private val diagnostics: DiagnosticsManager? = null
-) : SQLiteOpenHelper(appContext, "syna_central_memory.db", null, 3) {
+) : SQLiteOpenHelper(appContext, "syna_central_memory.db", null, 5) {
 
     private val retrievalOrder = "pinned DESC, CASE source_type WHEN 'explicit_correction' THEN 0 WHEN 'explicit_user' THEN 1 WHEN 'assistant_extracted' THEN 2 ELSE 3 END ASC, confidence DESC, importance DESC, updated_at DESC"
 
@@ -44,6 +44,8 @@ class CentralMemory(
         createRevisionsTable(db)
         createMemoryIndexes(db)
         createFts(db)
+        createPhase3Tables(db)
+        upgradeUnifiedLearning(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -64,6 +66,40 @@ class CentralMemory(
             createMemoryIndexes(db)
             createFts(db)
         }
+        if (oldVersion < 4) createPhase3Tables(db)
+        if (oldVersion < 5) upgradeUnifiedLearning(db)
+    }
+
+    private fun createPhase3Tables(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS memory_vectors (stable_id TEXT PRIMARY KEY, vector BLOB NOT NULL, dimensions INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS learning_review (stable_id TEXT PRIMARY KEY, category TEXT NOT NULL, mem_key TEXT NOT NULL, mem_value TEXT NOT NULL, source_type TEXT NOT NULL, source_ref TEXT NOT NULL, confidence REAL NOT NULL, importance INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, reviewed_at INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_learning_review_status ON learning_review(status, created_at)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS working_datasets (stable_id TEXT PRIMARY KEY, name TEXT NOT NULL, mime_type TEXT NOT NULL, content BLOB NOT NULL, sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, archive_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL, destination TEXT NOT NULL DEFAULT 'google_drive', remote_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}')")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_datasets_due ON working_datasets(status, expires_at)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS retrieval_cache (cache_key TEXT PRIMARY KEY, payload BLOB NOT NULL, source_dataset TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_accessed_at INTEGER NOT NULL DEFAULT 0, access_count INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_retrieval_cache_expiry ON retrieval_cache(expires_at)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS archive_history (stable_id TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL, remote_id TEXT NOT NULL, content_sha256 TEXT NOT NULL, archived_at INTEGER NOT NULL, verified INTEGER NOT NULL)")
+    }
+
+    private fun upgradeUnifiedLearning(db: SQLiteDatabase) {
+        addColumnIfMissing(db, "memories", "dataset_id", "TEXT NOT NULL DEFAULT ''")
+        addColumnIfMissing(db, "memories", "verification_status", "TEXT NOT NULL DEFAULT 'unknown'")
+        addColumnIfMissing(db, "memories", "tags", "TEXT NOT NULL DEFAULT '[]'")
+        addColumnIfMissing(db, "learning_review", "candidate_type", "TEXT NOT NULL DEFAULT 'fact'")
+        addColumnIfMissing(db, "learning_review", "verification_status", "TEXT NOT NULL DEFAULT 'user_review_required'")
+        addColumnIfMissing(db, "learning_review", "dataset_id", "TEXT NOT NULL DEFAULT ''")
+        addColumnIfMissing(db, "learning_review", "tags", "TEXT NOT NULL DEFAULT '[]'")
+        addColumnIfMissing(db, "learning_review", "content_hash", "TEXT NOT NULL DEFAULT ''")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_learning_review_source_hash ON learning_review(source_type,source_ref,content_hash) WHERE content_hash <> ''")
+        db.execSQL("CREATE TABLE IF NOT EXISTS learning_history (operation_id TEXT PRIMARY KEY, source_type TEXT NOT NULL, source_ref TEXT NOT NULL, status TEXT NOT NULL, candidate_count INTEGER NOT NULL DEFAULT 0, skipped_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, detail_code TEXT NOT NULL DEFAULT '')")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_learning_history_updated ON learning_history(updated_at)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS learning_config (config_key TEXT PRIMARY KEY, config_value TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS knowledge_relationships (stable_id TEXT PRIMARY KEY, from_id TEXT NOT NULL, to_id TEXT NOT NULL, relation_type TEXT NOT NULL, source_ref TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE(from_id,to_id,relation_type))")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_knowledge_relationship_from ON knowledge_relationships(from_id)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS temporary_memories (stable_id TEXT PRIMARY KEY, mem_key TEXT NOT NULL, mem_value TEXT NOT NULL, source_ref TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, content_hash TEXT NOT NULL UNIQUE)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_temporary_memories_expiry ON temporary_memories(expires_at)")
+        db.execSQL("INSERT OR IGNORE INTO learning_config(config_key,config_value,updated_at) VALUES ('engine_version','1',?)", arrayOf(System.currentTimeMillis()))
+        db.execSQL("INSERT OR IGNORE INTO learning_config(config_key,config_value,updated_at) VALUES ('temporary_ttl_days','30',?)", arrayOf(System.currentTimeMillis()))
     }
 
     private fun createMemoriesTable(db: SQLiteDatabase) {
@@ -166,7 +202,10 @@ class CentralMemory(
         pinned: Boolean = false,
         sourceType: String = "explicit_user",
         sourceRef: String = "",
-        confidence: Double = 1.0
+        confidence: Double = 1.0,
+        datasetId: String = "",
+        verificationStatus: String = "verified",
+        tags: String = "[]"
     ): Boolean {
         val cleanKey = key.trim()
         val cleanVal = value.trim()
@@ -236,10 +275,18 @@ class CentralMemory(
                         put("source_type", sourceType.trim().ifEmpty { "unverified" }.take(40))
                         put("source_ref", sourceRef.trim().take(200))
                         put("confidence", confidence.coerceIn(0.0, 1.0))
+                        put("dataset_id", datasetId.take(120))
+                        put("verification_status", verificationStatus.take(40))
+                        put("tags", tags.take(2_000))
                     }
                     if (hasBudget) {
                         if (existingId == null) db.insertOrThrow("memories", null, values)
                         else db.update("memories", values, "mem_key = ?", arrayOf(cleanKey))
+                        val actualStableId = values.getAsString("stable_id")
+                        val vector = LocalVectorIndex.encode("$cleanKey $cleanVal ${category.trim()}")
+                        db.insertWithOnConflict("memory_vectors", null, ContentValues().apply {
+                            put("stable_id", actualStableId); put("vector", vector); put("dimensions", LocalVectorIndex.DIMENSIONS); put("updated_at", now)
+                        }, SQLiteDatabase.CONFLICT_REPLACE)
                         if (durableStorageBytes() <= storageBudgetBytes) {
                             db.setTransactionSuccessful()
                             committed = true
@@ -248,6 +295,7 @@ class CentralMemory(
                 } finally {
                     db.endTransaction()
                 }
+                if (committed) runCatching { db.delete("retrieval_cache", null, null) }
                 if (!committed) reportMemoryIssue("MemoryBudgetReached", "Memory write was not committed because the local storage budget would be exceeded.")
                 committed
             }
@@ -307,8 +355,58 @@ class CentralMemory(
             reportMemoryIssue("MemorySearchFailed", "Memory search failed (${e.javaClass.simpleName}); fallback to bounded text search.")
             if (useFts) return searchFactsLike(db, query, max)
         }
-        return result
+        return if (query.isBlank()) result else mergeVectorMatches(db, query, result, max)
     }
+
+    private fun mergeVectorMatches(db: SQLiteDatabase, query: String, lexical: JSONArray, limit: Int): JSONArray {
+        return runCatching {
+            rebuildMissingVectorIndex()
+            val queryVector = LocalVectorIndex.encode(query)
+            val seen = mutableSetOf<String>()
+            val scored = mutableListOf<Pair<Double, JSONObject>>()
+            for (i in 0 until lexical.length()) {
+                val item = lexical.getJSONObject(i)
+                seen += item.optString("stableId")
+                scored += (1.0 + item.optDouble("confidence", 0.5) * 0.05) to item
+            }
+            db.rawQuery("SELECT m.id,m.stable_id,m.category,m.mem_key,m.mem_value,m.importance,m.pinned,m.updated_at,m.created_at,m.last_accessed_at,m.source_type,m.source_ref,m.confidence,v.vector FROM memories m JOIN memory_vectors v ON v.stable_id=m.stable_id LIMIT 2000", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val stableId = cursor.getString(1)
+                    if (stableId in seen) continue
+                    val vector = cursor.getBlob(13) ?: continue
+                    val similarity = LocalVectorIndex.cosine(queryVector, vector)
+                    if (similarity < 0.12) continue
+                    val item = JSONObject().apply {
+                        put("id", cursor.getLong(0)); put("stableId", stableId); put("category", cursor.getString(2))
+                        put("key", cursor.getString(3)); put("value", cursor.getString(4)); put("importance", cursor.getInt(5))
+                        put("pinned", cursor.getInt(6) == 1); put("updatedAt", cursor.getLong(7)); put("createdAt", cursor.getLong(8))
+                        put("lastAccessedAt", cursor.getLong(9)); put("sourceType", cursor.getString(10)); put("sourceRef", cursor.getString(11))
+                        put("confidence", cursor.getDouble(12)); put("retrievalSimilarity", similarity)
+                    }
+                    scored += similarity to item
+                }
+            }
+            JSONArray().also { out -> scored.sortedByDescending { it.first }.take(limit).forEach { out.put(it.second) } }
+        }.getOrElse { lexical }
+    }
+
+    /** Rebuildable index: embeddings can always be reconstructed from the permanent source rows. */
+    fun rebuildMissingVectorIndex(): Int = runCatching {
+        val db = writableDatabase
+        var indexed = 0
+        db.beginTransaction()
+        try {
+            db.rawQuery("SELECT m.stable_id,m.mem_key,m.mem_value,m.category FROM memories m LEFT JOIN memory_vectors v ON v.stable_id=m.stable_id WHERE v.stable_id IS NULL OR v.dimensions<>? LIMIT 5000", arrayOf(LocalVectorIndex.DIMENSIONS.toString())).use { c ->
+                val rows = mutableListOf<Array<String>>()
+                while (c.moveToNext()) rows += arrayOf(c.getString(0), c.getString(1), c.getString(2), c.getString(3))
+                rows.forEach { row -> db.insertWithOnConflict("memory_vectors", null, ContentValues().apply {
+                    put("stable_id", row[0]); put("vector", LocalVectorIndex.encode("${row[1]} ${row[2]} ${row[3]}")); put("dimensions", LocalVectorIndex.DIMENSIONS); put("updated_at", System.currentTimeMillis())
+                }, SQLiteDatabase.CONFLICT_REPLACE); indexed++ }
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        indexed
+    }.onFailure { reportMemoryIssue("VectorIndexRebuildFailed", "Local vector index rebuild failed (${it.javaClass.simpleName}).") }.getOrDefault(0)
 
     private fun searchFactsLike(db: SQLiteDatabase, query: String, limit: Int): JSONArray = JSONArray().also { result ->
         val like = "%${query.trim()}%"
@@ -328,6 +426,276 @@ class CentralMemory(
     private fun tableExists(db: SQLiteDatabase, table: String): Boolean = runCatching {
         db.rawQuery("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?", arrayOf(table)).use { it.moveToFirst() }
     }.getOrDefault(false)
+
+    fun enqueueLearningReview(
+        category: String, key: String, value: String, sourceRef: String, confidence: Double, importance: Int,
+        sourceType: String = "assistant_extracted", candidateType: String = "fact",
+        verificationStatus: String = "user_review_required", tags: String = "[]", datasetId: String = "",
+        stableId: String = ""
+    ): String? {
+        val cleanKey = key.trim().take(120); val cleanValue = value.trim().take(8_000)
+        if (cleanKey.isBlank() || cleanValue.isBlank() || MemoryStoragePolicy.appearsToContainSecret("$cleanKey\n$cleanValue")) return null
+        return runCatching {
+            val db = writableDatabase
+            val candidateId = stableId.ifBlank { UUID.randomUUID().toString() }
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest("${sourceType}|${sourceRef}|${category}|${cleanKey}|${cleanValue}".toByteArray()).joinToString("") { "%02x".format(it) }
+            val inserted = db.insertWithOnConflict("learning_review", null, ContentValues().apply {
+                put("stable_id", candidateId); put("category", category.trim().ifBlank { "general" }.take(50)); put("mem_key", cleanKey)
+                put("mem_value", cleanValue); put("source_type", sourceType.take(40)); put("source_ref", sourceRef.take(500))
+                put("confidence", confidence.coerceIn(0.0, 1.0)); put("importance", importance.coerceIn(1, 10)); put("status", "pending")
+                put("created_at", System.currentTimeMillis()); put("reviewed_at", 0L)
+                put("candidate_type", candidateType.take(60)); put("verification_status", verificationStatus.take(40))
+                put("dataset_id", datasetId.take(120)); put("tags", tags.take(2_000)); put("content_hash", digest)
+            }, SQLiteDatabase.CONFLICT_IGNORE)
+            if (inserted != -1L) candidateId else db.rawQuery(
+                "SELECT stable_id FROM learning_review WHERE source_type=? AND source_ref=? AND content_hash=? LIMIT 1",
+                arrayOf(sourceType.take(40), sourceRef.take(500), digest)
+            ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.onFailure { reportMemoryIssue("MemoryReviewQueueFailed", "A learning review candidate could not be queued (${it.javaClass.simpleName}).") }.getOrNull()
+    }
+
+    fun getLearningReviewQueue(limit: Int = 100): JSONArray = JSONArray().also { out -> runCatching {
+        readableDatabase.rawQuery("SELECT stable_id,category,mem_key,mem_value,source_type,source_ref,confidence,importance,status,created_at,candidate_type,verification_status,dataset_id,tags FROM learning_review WHERE status='pending' ORDER BY created_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
+            while (c.moveToNext()) out.put(JSONObject().apply {
+                put("stableId", c.getString(0)); put("category", c.getString(1)); put("key", c.getString(2)); put("value", c.getString(3))
+                put("sourceType", c.getString(4)); put("sourceRef", c.getString(5)); put("confidence", c.getDouble(6)); put("importance", c.getInt(7))
+                put("status", c.getString(8)); put("createdAt", c.getLong(9)); put("candidateType", c.getString(10))
+                put("verificationStatus", c.getString(11)); put("datasetId", c.getString(12)); put("tags", c.getString(13))
+            })
+        }
+    }.onFailure { reportMemoryIssue("MemoryReviewReadFailed", "Learning review queue could not be read (${it.javaClass.simpleName}).") } }
+
+    fun hasLearningOperation(operationId: String): Boolean = runCatching {
+        readableDatabase.rawQuery("SELECT 1 FROM learning_history WHERE operation_id=? AND status='completed'", arrayOf(operationId)).use { it.moveToFirst() }
+    }.getOrDefault(false)
+
+    fun recordLearningOperation(operationId: String, sourceType: String, sourceRef: String, status: String, candidateCount: Int, skippedCount: Int, detailCode: String = ""): Boolean = runCatching {
+        writableDatabase.insertWithOnConflict("learning_history", null, ContentValues().apply {
+            put("operation_id", operationId.take(240)); put("source_type", sourceType.take(40)); put("source_ref", sourceRef.take(500))
+            put("status", status.take(40)); put("candidate_count", candidateCount.coerceAtLeast(0)); put("skipped_count", skippedCount.coerceAtLeast(0))
+            put("updated_at", System.currentTimeMillis()); put("detail_code", detailCode.take(80))
+        }, SQLiteDatabase.CONFLICT_REPLACE) != -1L
+    }.onFailure { reportMemoryIssue("LearningHistoryWriteFailed", "Learning state could not be saved (${it.javaClass.simpleName}).") }.getOrDefault(false)
+
+    fun getLearningHistory(limit: Int = 250): JSONArray = JSONArray().also { out -> runCatching {
+        readableDatabase.rawQuery("SELECT operation_id,source_type,source_ref,status,candidate_count,skipped_count,updated_at,detail_code FROM learning_history ORDER BY updated_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 2_000).toString())).use { c ->
+            while (c.moveToNext()) out.put(JSONObject().put("operationId", c.getString(0)).put("sourceType", c.getString(1)).put("sourceRef", c.getString(2)).put("status", c.getString(3)).put("candidateCount", c.getInt(4)).put("skippedCount", c.getInt(5)).put("updatedAt", c.getLong(6)).put("detailCode", c.getString(7)))
+        }
+    }.onFailure { reportMemoryIssue("LearningHistoryReadFailed", "Learning history could not be read (${it.javaClass.simpleName}).") } }
+
+    fun setLearningConfig(key: String, value: String): Boolean {
+        if (key.isBlank() || key.length > 100 || value.length > 8_000 || MemoryStoragePolicy.appearsToContainSecret(value)) return false
+        return runCatching { writableDatabase.insertWithOnConflict("learning_config", null, ContentValues().apply {
+            put("config_key", key); put("config_value", value); put("updated_at", System.currentTimeMillis())
+        }, SQLiteDatabase.CONFLICT_REPLACE) != -1L }.getOrDefault(false)
+    }
+
+    fun getLearningConfig(): JSONObject = JSONObject().also { out -> runCatching {
+        readableDatabase.rawQuery("SELECT config_key,config_value FROM learning_config ORDER BY config_key", null).use { c -> while (c.moveToNext()) out.put(c.getString(0), c.getString(1)) }
+    } }
+
+    fun getLearningSystemStatus(): JSONObject = runCatching {
+        val db = readableDatabase
+        fun count(sql: String, args: Array<String>? = null): Long = db.rawQuery(sql, args).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+        val latest = getLearningHistory(1).optJSONObject(0)
+        JSONObject().put("state", "available")
+            .put("description", "Local knowledge learning and retrieval; it does not train external model weights.")
+            .put("permanentRecords", count("SELECT COUNT(*) FROM memories"))
+            .put("pendingReviewCandidates", count("SELECT COUNT(*) FROM learning_review WHERE status='pending'"))
+            .put("learningOperations", count("SELECT COUNT(*) FROM learning_history"))
+            .put("temporaryMemories", count("SELECT COUNT(*) FROM temporary_memories WHERE expires_at>?", arrayOf(System.currentTimeMillis().toString())))
+            .put("datasets", count("SELECT COUNT(*) FROM working_datasets"))
+            .put("indexedRecords", count("SELECT COUNT(*) FROM memory_vectors"))
+            .put("lastOperation", latest ?: JSONObject.NULL)
+            .put("sources", JSONObject().put("userConversationCandidates", "enabled_review_required")
+                .put("aiResponseCandidates", "enabled_unverified_review_required")
+                .put("userImportedTextDatasets", "enabled_permanent_memory")
+                .put("authorizedDriveArchives", "available_on_verified_retrieval")
+                .put("privateMode", "isolated_excluded"))
+    }.getOrElse { error ->
+        reportMemoryIssue("LearningStatusFailed", "Learning system status could not be read (${error.javaClass.simpleName}).")
+        JSONObject().put("state", "unknown")
+    }
+
+    fun currentSchemaVersion(): Int = runCatching { readableDatabase.version }.getOrDefault(0)
+
+    fun saveKnowledgeRelationship(fromId: String, toId: String, relationType: String, sourceRef: String = ""): Boolean {
+        if (fromId.isBlank() || toId.isBlank() || fromId == toId) return false
+        val id = java.security.MessageDigest.getInstance("SHA-256").digest("$fromId|$toId|$relationType".toByteArray()).joinToString("") { "%02x".format(it) }
+        return runCatching { writableDatabase.insertWithOnConflict("knowledge_relationships", null, ContentValues().apply {
+            put("stable_id", id); put("from_id", fromId.take(160)); put("to_id", toId.take(160)); put("relation_type", relationType.take(60)); put("source_ref", sourceRef.take(500)); put("created_at", System.currentTimeMillis())
+        }, SQLiteDatabase.CONFLICT_IGNORE) != -1L }.getOrDefault(false)
+    }
+
+    fun stableIdForMemoryKey(key: String): String? = runCatching {
+        readableDatabase.rawQuery("SELECT stable_id FROM memories WHERE mem_key=?", arrayOf(key)).use { if (it.moveToFirst()) it.getString(0) else null }
+    }.getOrNull()
+
+    fun saveTemporaryMemory(key: String, value: String, sourceRef: String, ttlMs: Long = MemoryLifecyclePolicy.TEMPORARY_MEMORY_TTL_MS): String? {
+        val cleanKey = key.trim().take(120); val cleanValue = value.trim().take(8_000)
+        if (cleanKey.isBlank() || cleanValue.isBlank() || MemoryStoragePolicy.appearsToContainSecret("$cleanKey\n$cleanValue")) return null
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest("${cleanKey.lowercase()}|${cleanValue.lowercase()}".toByteArray()).joinToString("") { "%02x".format(it) }
+        return runCatching {
+            val now = System.currentTimeMillis(); val id = digest.take(40)
+            writableDatabase.insertWithOnConflict("temporary_memories", null, ContentValues().apply {
+                put("stable_id", id); put("mem_key", cleanKey); put("mem_value", cleanValue); put("source_ref", sourceRef.take(500))
+                put("created_at", now); put("expires_at", now + ttlMs.coerceIn(MemoryLifecyclePolicy.DAY_MS, 365L * MemoryLifecyclePolicy.DAY_MS)); put("content_hash", digest)
+            }, SQLiteDatabase.CONFLICT_REPLACE)
+            id
+        }.onFailure { reportMemoryIssue("TemporaryMemoryWriteFailed", "Temporary memory was not saved (${it.javaClass.simpleName}).") }.getOrNull()
+    }
+
+    fun findTemporaryMemories(query: String = "", limit: Int = 10, now: Long = System.currentTimeMillis()): JSONArray = JSONArray().also { out -> runCatching {
+        writableDatabase.delete("temporary_memories", "expires_at<=?", arrayOf(now.toString()))
+        val terms = query.trim().split(Regex("\\s+")).filter(String::isNotBlank).take(12)
+        val where = if (terms.isEmpty()) " WHERE expires_at>?" else " WHERE expires_at>? AND (mem_key LIKE ? OR mem_value LIKE ?)"
+        val args = if (terms.isEmpty()) arrayOf(now.toString(), limit.coerceIn(1, 50).toString()) else arrayOf(now.toString(), "%${terms.joinToString("%")}%", "%${terms.joinToString("%")}%", limit.coerceIn(1, 50).toString())
+        readableDatabase.rawQuery("SELECT stable_id,mem_key,mem_value,source_ref,created_at,expires_at FROM temporary_memories$where ORDER BY created_at DESC LIMIT ?", args).use { c ->
+            while (c.moveToNext()) out.put(JSONObject().put("stableId", c.getString(0)).put("key", c.getString(1)).put("value", c.getString(2)).put("sourceRef", c.getString(3)).put("createdAt", c.getLong(4)).put("expiresAt", c.getLong(5)))
+        }
+    }.onFailure { reportMemoryIssue("TemporaryMemoryReadFailed", "Temporary memory retrieval failed (${it.javaClass.simpleName}).") } }
+
+    fun deleteTemporaryMemory(id: String): Boolean = runCatching { writableDatabase.delete("temporary_memories", "stable_id=?", arrayOf(id)) == 1 }.getOrDefault(false)
+
+    fun reviewLearningCandidate(id: String, decision: String, editedCategory: String? = null, editedKey: String? = null, editedValue: String? = null): Boolean = runCatching {
+        synchronized(writeLock) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                val item = db.rawQuery("SELECT category,mem_key,mem_value,source_type,source_ref,confidence,importance,status,dataset_id,tags,candidate_type FROM learning_review WHERE stable_id=?", arrayOf(id)).use { c ->
+                    if (!c.moveToFirst()) null else JSONObject().put("category", c.getString(0)).put("key", c.getString(1)).put("value", c.getString(2))
+                        .put("sourceType", c.getString(3)).put("sourceRef", c.getString(4)).put("confidence", c.getDouble(5)).put("importance", c.getInt(6)).put("status", c.getString(7))
+                        .put("datasetId", c.getString(8)).put("tags", c.getString(9)).put("candidateType", c.getString(10))
+                } ?: return@synchronized false
+                val status = when (decision.lowercase()) { "approve" -> "approved"; "reject" -> "rejected"; "delete" -> "deleted"; else -> return@synchronized false }
+                if (item.optString("status") != "pending") return@synchronized false
+                if (status == "approved") {
+                    val key = (editedKey ?: item.optString("key")).trim()
+                    val value = (editedValue ?: item.optString("value")).trim()
+                    if (key.isBlank() || value.isBlank() || MemoryStoragePolicy.appearsToContainSecret("$key\n$value")) return@synchronized false
+                    val sourceType = when (item.optString("sourceType")) {
+                        "ai_response_unverified" -> "user_approved_ai"
+                        "cloud_dataset_unverified" -> "user_approved_cloud"
+                        else -> "explicit_user"
+                    }
+                    if (!saveFact(editedCategory ?: item.optString("category"), key, value, item.optInt("importance"),
+                            sourceType = sourceType, sourceRef = item.optString("sourceRef"),
+                            confidence = item.optDouble("confidence").coerceAtLeast(0.75), datasetId = item.optString("datasetId"),
+                            verificationStatus = "user_verified", tags = item.optString("tags", "[]"))) return@synchronized false
+                }
+                val reviewedAt = System.currentTimeMillis()
+                val changed = db.update("learning_review", ContentValues().apply {
+                    put("status", status); put("reviewed_at", reviewedAt)
+                    if (status == "approved") put("verification_status", "user_verified")
+                }, "stable_id=? AND status='pending'", arrayOf(id)) == 1
+                if (changed) {
+                    db.insertWithOnConflict("learning_history", null, ContentValues().apply {
+                        put("operation_id", "review:$id:$status"); put("source_type", "learning_review"); put("source_ref", id)
+                        put("status", "completed"); put("candidate_count", if (status == "approved") 1 else 0); put("skipped_count", 0)
+                        put("updated_at", reviewedAt); put("detail_code", status)
+                    }, SQLiteDatabase.CONFLICT_REPLACE)
+                    db.setTransactionSuccessful()
+                }
+                changed
+            } finally { db.endTransaction() }
+        }
+    }.onFailure { reportMemoryIssue("MemoryReviewWriteFailed", "Learning review action failed (${it.javaClass.simpleName}).") }.getOrDefault(false)
+
+    fun persistWorkingDataset(name: String, mimeType: String, content: ByteArray, metadata: JSONObject = JSONObject()): String? {
+        if (name.isBlank() || content.isEmpty() || content.size > 32 * 1024 * 1024) return null
+        return runCatching { synchronized(writeLock) {
+            val db = writableDatabase; val id = UUID.randomUUID().toString(); val now = System.currentTimeMillis()
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(content).joinToString("") { "%02x".format(it) }
+            db.beginTransaction()
+            try {
+                db.insertOrThrow("working_datasets", null, ContentValues().apply {
+                    put("stable_id", id); put("name", name.take(240)); put("mime_type", mimeType.take(160)); put("content", content)
+                    put("sha256", hash); put("created_at", now); put("archive_at", MemoryLifecyclePolicy.datasetExpiry(now)); put("expires_at", MemoryLifecyclePolicy.datasetExpiry(now))
+                    put("status", "pending_archive"); put("destination", "google_drive"); put("metadata", metadata.toString())
+                })
+                if (durableStorageBytes() > storageBudgetBytes) return@runCatching null
+                db.setTransactionSuccessful(); id
+            } finally { db.endTransaction() }
+        } }.onFailure { reportMemoryIssue("DatasetPersistFailed", "Imported dataset was not persisted (${it.javaClass.simpleName}).") }.getOrNull()
+    }
+
+    fun listWorkingDatasets(limit: Int = 200): JSONArray = JSONArray().also { out -> runCatching {
+        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata,length(content) FROM working_datasets ORDER BY created_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
+            while (c.moveToNext()) out.put(JSONObject().apply {
+                put("id", c.getString(0)); put("name", c.getString(1)); put("mimeType", c.getString(2)); put("sha256", c.getString(3)); put("createdAt", c.getLong(4))
+                put("archiveAt", c.getLong(5)); put("expiresAt", c.getLong(6)); put("status", c.getString(7)); put("destination", c.getString(8)); put("remoteId", c.getString(9))
+                put("attempts", c.getInt(10)); put("lastError", c.getString(11)); put("metadata", c.getString(12)); put("sizeBytes", c.getLong(13))
+                put("remainingDays", MemoryLifecyclePolicy.remainingDays(c.getLong(6), System.currentTimeMillis()))
+            })
+        }
+    }.onFailure { reportMemoryIssue("DatasetListFailed", "Dataset status could not be read (${it.javaClass.simpleName}).") } }
+
+    data class DatasetToArchive(val id: String, val name: String, val mimeType: String, val content: ByteArray, val sha256: String, val destination: String, val createdAt: Long)
+    fun dueDatasets(now: Long = System.currentTimeMillis(), limit: Int = 10): List<DatasetToArchive> = runCatching {
+        buildList {
+            readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE status IN ('pending_archive','retry') AND archive_at<=? ORDER BY archive_at LIMIT ?", arrayOf(now.toString(), limit.coerceIn(1, 25).toString())).use { c ->
+                while (c.moveToNext()) add(DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getString(5), c.getLong(6)))
+            }
+        }
+    }.getOrElse { reportMemoryIssue("DatasetDueReadFailed", "Due archive records could not be read (${it.javaClass.simpleName})."); emptyList() }
+
+    fun markDatasetArchiveVerified(id: String, remoteId: String, verifiedSha256: String): Boolean = runCatching { synchronized(writeLock) {
+        val db = writableDatabase; db.beginTransaction()
+        try {
+            val expected = db.rawQuery("SELECT name,sha256,destination FROM working_datasets WHERE stable_id=? AND status IN ('pending_archive','retry')", arrayOf(id)).use { c -> if (c.moveToFirst()) Triple(c.getString(0), c.getString(1), c.getString(2)) else null } ?: return@synchronized false
+            if (remoteId.isBlank() || !expected.second.equals(verifiedSha256, true)) return@synchronized false
+            val now = System.currentTimeMillis()
+            db.insertOrThrow("archive_history", null, ContentValues().apply { put("stable_id", id); put("name", expected.first); put("destination", expected.third); put("remote_id", remoteId); put("content_sha256", verifiedSha256); put("archived_at", now); put("verified", 1) })
+            val updated = db.update("working_datasets", ContentValues().apply { put("status", "archived"); put("remote_id", remoteId); put("content", byteArrayOf()); put("last_error", "") }, "stable_id=? AND sha256=?", arrayOf(id, verifiedSha256)) == 1
+            if (updated) db.setTransactionSuccessful()
+            updated
+        } finally { db.endTransaction() }
+    } }.onFailure { reportMemoryIssue("DatasetArchiveCommitFailed", "Verified archive could not be committed (${it.javaClass.simpleName}).") }.getOrDefault(false)
+
+    fun recordDatasetArchiveFailure(id: String, reason: String): Boolean = runCatching {
+        writableDatabase.execSQL("UPDATE working_datasets SET status='retry',attempts=attempts+1,last_error=? WHERE stable_id=?", arrayOf(reason.take(300), id)); true
+    }.getOrDefault(false)
+
+    fun putRetrievalCache(key: String, payload: ByteArray, sourceDataset: String = ""): Boolean {
+        if (key.isBlank() || payload.size > 8 * 1024 * 1024) return false
+        val now = System.currentTimeMillis()
+        return runCatching { writableDatabase.insertWithOnConflict("retrieval_cache", null, ContentValues().apply {
+            put("cache_key", key.take(240)); put("payload", payload); put("source_dataset", sourceDataset.take(120)); put("created_at", now)
+            put("expires_at", MemoryLifecyclePolicy.cacheExpiry(now)); put("last_accessed_at", now); put("access_count", 0)
+        }, SQLiteDatabase.CONFLICT_REPLACE) != -1L }.getOrDefault(false)
+    }
+
+    fun getRetrievalCache(key: String, now: Long = System.currentTimeMillis()): ByteArray? {
+        deleteExpiredRetrievalCache(now)
+        return runCatching {
+            writableDatabase.rawQuery("SELECT payload FROM retrieval_cache WHERE cache_key=? AND expires_at>?", arrayOf(key, now.toString())).use { c ->
+                if (!c.moveToFirst()) null else c.getBlob(0).also { writableDatabase.execSQL("UPDATE retrieval_cache SET last_accessed_at=?,access_count=access_count+1 WHERE cache_key=?", arrayOf(now, key)) }
+            }
+        }.getOrNull()
+    }
+
+    fun getRetrievalCacheCount(): Long = runCatching { countRows(readableDatabase, "retrieval_cache") }.getOrDefault(0L)
+
+    fun listRetrievalCacheStatus(limit: Int = 200): JSONArray = JSONArray().also { out ->
+        deleteExpiredRetrievalCache()
+        runCatching {
+            readableDatabase.rawQuery("SELECT cache_key,source_dataset,created_at,expires_at,last_accessed_at,access_count,length(payload) FROM retrieval_cache ORDER BY expires_at LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
+                while (c.moveToNext()) out.put(JSONObject().put("key", c.getString(0)).put("sourceDataset", c.getString(1)).put("createdAt", c.getLong(2)).put("expiresAt", c.getLong(3)).put("lastAccessedAt", c.getLong(4)).put("accessCount", c.getInt(5)).put("sizeBytes", c.getLong(6)).put("remainingDays", MemoryLifecyclePolicy.remainingDays(c.getLong(3), System.currentTimeMillis())))
+            }
+        }.onFailure { reportMemoryIssue("RetrievalCacheListFailed", "Retrieval cache status could not be read (${it.javaClass.simpleName}).") }
+    }
+
+    fun deleteExpiredRetrievalCache(now: Long = System.currentTimeMillis()): Int = runCatching {
+        writableDatabase.delete("retrieval_cache", "expires_at<=?", arrayOf(now.toString())).also { removed ->
+            if (removed > 0) runCatching { diagnostics?.recordEvent("EVENT", "INFO", "CentralMemory", "RetrievalCacheExpired", "Expired local retrieval cache entries were removed; source archives were preserved", metadata = JSONObject().put("removed", removed).put("deletedAt", now).put("reason", "three_day_expiry").toString()) }
+        }
+    }.onFailure { reportMemoryIssue("RetrievalCacheCleanupFailed", "Expired retrieval cache cleanup failed (${it.javaClass.simpleName}).") }.getOrDefault(0)
+
+    fun getArchiveHistory(limit: Int = 100): JSONArray = JSONArray().also { out -> runCatching {
+        readableDatabase.rawQuery("SELECT stable_id,name,destination,remote_id,content_sha256,archived_at,verified FROM archive_history ORDER BY archived_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
+            while (c.moveToNext()) out.put(JSONObject().put("id", c.getString(0)).put("name", c.getString(1)).put("destination", c.getString(2)).put("remoteId", c.getString(3)).put("sha256", c.getString(4)).put("archivedAt", c.getLong(5)).put("verified", c.getInt(6) == 1))
+        }
+    } }
 
     /** Durable DB plus SQLite sidecars; private speech/chat contents are never returned. */
     private fun databaseStorageBytes(): Long {
@@ -451,6 +819,8 @@ class CentralMemory(
                 val deleted = try {
                     val count = db.delete("memories", "mem_key = ?", arrayOf(key.trim()))
                     db.delete("memory_revisions", "mem_key = ?", arrayOf(key.trim()))
+                    db.delete("memory_vectors", "stable_id NOT IN (SELECT stable_id FROM memories)", null)
+                    db.delete("retrieval_cache", null, null)
                     db.setTransactionSuccessful()
                     count
                 } finally { db.endTransaction() }
@@ -534,6 +904,255 @@ class CentralMemory(
         put("exportedAt", System.currentTimeMillis())
         put("facts", searchFacts("", 5_000))
     }
+
+    /** Complete local, non-private backup payload. Cloud file contents are referenced, not copied. */
+    fun exportCompleteSnapshot(includeWorkingDatasetContent: Boolean = true): JSONObject {
+        val result = JSONObject().put("schemaVersion", 1).put("databaseSchemaVersion", readableDatabase.version)
+            .put("exportedAt", System.currentTimeMillis()).put("learningEngineVersion", 1)
+            .put("facts", exportAllFacts()).put("learningConfig", exportLearningConfig())
+            .put("learningHistory", exportLearningHistory())
+        var omittedSensitive = 0
+        var omittedDatasetContent = 0
+        val messages = JSONArray()
+        readableDatabase.rawQuery("SELECT role,content,timestamp FROM messages ORDER BY id", null).use { c ->
+            while (c.moveToNext()) {
+                val role = c.getString(0); val content = c.getString(1); val timestamp = c.getLong(2)
+                if (MemoryStoragePolicy.appearsToContainSecret(content)) { omittedSensitive++; continue }
+                val stable = java.security.MessageDigest.getInstance("SHA-256").digest("$role\u0000$timestamp\u0000$content".toByteArray()).joinToString("") { "%02x".format(it) }
+                messages.put(JSONObject().put("stableId", stable).put("role", role).put("content", content).put("timestamp", timestamp))
+            }
+        }
+        result.put("messages", messages)
+        val datasets = JSONArray()
+        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata FROM working_datasets ORDER BY created_at", null).use { c ->
+            while (c.moveToNext()) datasets.put(JSONObject().apply {
+                put("id", c.getString(0)); put("name", c.getString(1)); put("mimeType", c.getString(2))
+                val bytes = c.getBlob(3)
+                if (includeWorkingDatasetContent && bytes.isNotEmpty()) {
+                    val textCandidate = runCatching { String(bytes, Charsets.UTF_8) }.getOrDefault("")
+                    if (!MemoryStoragePolicy.appearsToContainSecret(textCandidate)) put("contentBase64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+                    else { put("contentOmittedReason", "sensitive_material_detected"); omittedDatasetContent++ }
+                }
+                put("sha256", c.getString(4)); put("createdAt", c.getLong(5)); put("archiveAt", c.getLong(6)); put("expiresAt", c.getLong(7)); put("status", c.getString(8))
+                put("destination", c.getString(9)); put("remoteId", c.getString(10)); put("attempts", c.getInt(11))
+                val error = c.getString(12); put("lastError", if (MemoryStoragePolicy.appearsToContainSecret(error)) "sensitive_error_redacted" else error)
+                val metadata = c.getString(13); put("metadata", if (MemoryStoragePolicy.appearsToContainSecret(metadata)) "{}" else metadata)
+            })
+        }
+        val archives = JSONArray()
+        readableDatabase.rawQuery("SELECT stable_id,name,destination,remote_id,content_sha256,archived_at,verified FROM archive_history ORDER BY archived_at", null).use { c ->
+            while (c.moveToNext()) archives.put(JSONObject().put("id", c.getString(0)).put("name", c.getString(1)).put("destination", c.getString(2))
+                .put("remoteId", c.getString(3)).put("sha256", c.getString(4)).put("archivedAt", c.getLong(5)).put("verified", c.getInt(6) == 1))
+        }
+        result.put("workingDatasets", datasets).put("archiveReferences", archives)
+            .put("retrievalCacheCount", countRows(readableDatabase, "retrieval_cache"))
+            .put("learningReview", getLearningReviewRecords())
+            .put("temporaryMemories", exportTemporaryMemories())
+            .put("memoryRevisions", exportMemoryRevisions())
+            .put("knowledgeRelationships", exportKnowledgeRelationships())
+            .put("omittedSensitiveRecords", omittedSensitive).put("omittedSensitiveDatasetPayloads", omittedDatasetContent)
+        return result
+    }
+
+    private fun exportAllFacts(): JSONArray = JSONArray().also { out ->
+        readableDatabase.rawQuery("SELECT id,stable_id,category,mem_key,mem_value,importance,pinned,updated_at,created_at,last_accessed_at,source_type,source_ref,confidence,dataset_id,verification_status,tags FROM memories ORDER BY id", null).use { c ->
+            while (c.moveToNext()) {
+                if (MemoryStoragePolicy.appearsToContainSecret("${c.getString(3)}\n${c.getString(4)}")) continue
+                out.put(JSONObject().apply { put("id", c.getLong(0)); put("stableId", c.getString(1)); put("category", c.getString(2)); put("key", c.getString(3)); put("value", c.getString(4))
+                put("importance", c.getInt(5)); put("pinned", c.getInt(6) == 1); put("updatedAt", c.getLong(7)); put("createdAt", c.getLong(8))
+                put("lastAccessedAt", c.getLong(9)); put("sourceType", c.getString(10)); put("sourceRef", safeExportReference(c.getString(11))); put("confidence", c.getDouble(12))
+                put("datasetId", c.getString(13)); put("verificationStatus", c.getString(14)); put("tags", c.getString(15))
+                })
+            }
+        }
+    }
+
+    private fun exportLearningHistory(): JSONArray = JSONArray().also { out ->
+        readableDatabase.rawQuery("SELECT operation_id,source_type,source_ref,status,candidate_count,skipped_count,updated_at,detail_code FROM learning_history ORDER BY updated_at", null).use { c ->
+            while (c.moveToNext()) out.put(JSONObject().put("operationId", c.getString(0)).put("sourceType", c.getString(1)).put("sourceRef", safeExportReference(c.getString(2))).put("status", c.getString(3)).put("candidateCount", c.getInt(4)).put("skippedCount", c.getInt(5)).put("updatedAt", c.getLong(6)).put("detailCode", safeExportReference(c.getString(7))))
+        }
+    }
+
+    private fun exportLearningConfig(): JSONObject = JSONObject().also { out ->
+        val config = getLearningConfig()
+        config.keys().forEach { key ->
+            val value = config.optString(key)
+            if (!Regex("(?i)(api.?key|token|password|secret|credential|authorization)").containsMatchIn(key) &&
+                !MemoryStoragePolicy.appearsToContainSecret(value)) out.put(key, value)
+        }
+    }
+
+    private fun safeExportReference(value: String): String =
+        if (MemoryStoragePolicy.appearsToContainSecret(value)) "sensitive_reference_redacted" else value
+
+    private fun getLearningReviewRecords(): JSONArray = JSONArray().also { out ->
+        readableDatabase.rawQuery("SELECT stable_id,category,mem_key,mem_value,source_type,source_ref,confidence,importance,status,created_at,reviewed_at,candidate_type,verification_status,dataset_id,tags,content_hash FROM learning_review ORDER BY created_at DESC", null).use { c ->
+            while (c.moveToNext()) {
+                if (MemoryStoragePolicy.appearsToContainSecret("${c.getString(2)}\n${c.getString(3)}")) continue
+                out.put(JSONObject().put("stableId", c.getString(0)).put("category", c.getString(1)).put("key", c.getString(2)).put("value", c.getString(3)).put("sourceType", c.getString(4)).put("sourceRef", safeExportReference(c.getString(5))).put("confidence", c.getDouble(6)).put("importance", c.getInt(7)).put("status", c.getString(8)).put("createdAt", c.getLong(9)).put("reviewedAt", c.getLong(10)).put("candidateType", c.getString(11)).put("verificationStatus", c.getString(12)).put("datasetId", c.getString(13)).put("tags", c.getString(14)).put("contentHash", c.getString(15)))
+            }
+        }
+    }
+
+    private fun exportTemporaryMemories(): JSONArray = JSONArray().also { out ->
+        val now = System.currentTimeMillis()
+        readableDatabase.rawQuery("SELECT stable_id,mem_key,mem_value,source_ref,created_at,expires_at,content_hash FROM temporary_memories WHERE expires_at>? ORDER BY created_at", arrayOf(now.toString())).use { c ->
+            while (c.moveToNext()) {
+                if (MemoryStoragePolicy.appearsToContainSecret("${c.getString(1)}\n${c.getString(2)}")) continue
+                out.put(JSONObject().put("stableId", c.getString(0)).put("key", c.getString(1)).put("value", c.getString(2)).put("sourceRef", safeExportReference(c.getString(3))).put("createdAt", c.getLong(4)).put("expiresAt", c.getLong(5)).put("contentHash", c.getString(6)))
+            }
+        }
+    }
+
+    private fun exportMemoryRevisions(): JSONArray = JSONArray().also { out ->
+        readableDatabase.rawQuery("SELECT revision_id,stable_id,mem_key,old_value,old_source_type,old_confidence,changed_at FROM memory_revisions ORDER BY revision_id", null).use { c ->
+            while (c.moveToNext()) {
+                if (MemoryStoragePolicy.appearsToContainSecret("${c.getString(2)}\n${c.getString(3)}")) continue
+                out.put(JSONObject().put("revisionId", c.getLong(0)).put("stableId", c.getString(1)).put("key", c.getString(2)).put("oldValue", c.getString(3)).put("oldSourceType", c.getString(4)).put("oldConfidence", c.getDouble(5)).put("changedAt", c.getLong(6)))
+            }
+        }
+    }
+
+    private fun exportKnowledgeRelationships(): JSONArray = JSONArray().also { out ->
+        readableDatabase.rawQuery("SELECT stable_id,from_id,to_id,relation_type,source_ref,created_at FROM knowledge_relationships ORDER BY created_at", null).use { c ->
+            while (c.moveToNext()) out.put(JSONObject().put("stableId", c.getString(0)).put("fromId", c.getString(1)).put("toId", c.getString(2)).put("relationType", c.getString(3)).put("sourceRef", safeExportReference(c.getString(4))).put("createdAt", c.getLong(5)))
+        }
+    }
+
+    /** Transactional merge/replacement of personal, non-secret local data. */
+    fun restoreCompleteSnapshot(snapshot: JSONObject, replace: Boolean): JSONObject = runCatching {
+        require(snapshot.optInt("schemaVersion", -1) == 1) { "Unsupported backup schema version" }
+        val facts = snapshot.optJSONArray("facts") ?: JSONArray()
+        val messages = snapshot.optJSONArray("messages") ?: JSONArray()
+        val reviews = snapshot.optJSONArray("learningReview") ?: JSONArray()
+        val datasets = snapshot.optJSONArray("workingDatasets") ?: JSONArray()
+        val temporary = snapshot.optJSONArray("temporaryMemories") ?: JSONArray()
+        val history = snapshot.optJSONArray("learningHistory") ?: JSONArray()
+        val relations = snapshot.optJSONArray("knowledgeRelationships") ?: JSONArray()
+        val revisions = snapshot.optJSONArray("memoryRevisions") ?: JSONArray()
+        val config = snapshot.optJSONObject("learningConfig") ?: JSONObject()
+        synchronized(writeLock) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                if (replace) {
+                    listOf("memories", "memory_revisions", "memory_vectors", "messages", "learning_review", "working_datasets", "retrieval_cache", "archive_history", "learning_history", "knowledge_relationships", "temporary_memories", "learning_config").forEach { db.delete(it, null, null) }
+                }
+                var factCount = 0
+                for (i in 0 until facts.length()) {
+                    val item = facts.getJSONObject(i); val key = item.optString("key").trim(); val value = item.optString("value").trim()
+                    if (key.isBlank() || value.isBlank() || MemoryStoragePolicy.appearsToContainSecret("$key\n$value")) continue
+                    val stable = item.optString("stableId").ifBlank { UUID.randomUUID().toString() }
+                    if (db.rawQuery("SELECT 1 FROM memories WHERE stable_id=? OR mem_key=?", arrayOf(stable, key)).use { it.moveToFirst() }) continue
+                    val now = item.optLong("updatedAt", System.currentTimeMillis())
+                    db.insertOrThrow("memories", null, ContentValues().apply {
+                        put("stable_id", stable); put("category", item.optString("category", "general")); put("mem_key", key); put("mem_value", value)
+                        put("importance", item.optInt("importance", 5).coerceIn(1, 10)); put("pinned", if (item.optBoolean("pinned")) 1 else 0)
+                        put("updated_at", now); put("created_at", item.optLong("createdAt", now)); put("last_accessed_at", item.optLong("lastAccessedAt", now))
+                        put("source_type", item.optString("sourceType", "imported_unverified")); put("source_ref", safeExportReference(item.optString("sourceRef", ""))); put("confidence", item.optDouble("confidence", 0.5).coerceIn(0.0, 1.0))
+                        put("dataset_id", item.optString("datasetId", "")); put("verification_status", item.optString("verificationStatus", "unknown")); put("tags", item.optString("tags", "[]"))
+                    })
+                    db.insertOrThrow("memory_vectors", null, ContentValues().apply { put("stable_id", stable); put("vector", LocalVectorIndex.encode("$key $value ${item.optString("category")}")); put("dimensions", LocalVectorIndex.DIMENSIONS); put("updated_at", now) })
+                    factCount++
+                }
+                for (i in 0 until messages.length()) {
+                    val item = messages.getJSONObject(i); val content = item.optString("content")
+                    if (content.isBlank() || MemoryStoragePolicy.appearsToContainSecret(content)) continue
+                    val role = item.optString("role", "user").take(20); val timestamp = item.optLong("timestamp", System.currentTimeMillis())
+                    val exists = db.rawQuery("SELECT 1 FROM messages WHERE role=? AND content=? AND timestamp=? LIMIT 1", arrayOf(role, content, timestamp.toString())).use { it.moveToFirst() }
+                    if (!exists) db.insertOrThrow("messages", null, ContentValues().apply { put("role", role); put("content", content); put("timestamp", timestamp) })
+                }
+                for (i in 0 until reviews.length()) {
+                    val item = reviews.getJSONObject(i); val id = item.optString("stableId"); val value = item.optString("value"); val key = item.optString("key")
+                    if (id.isBlank() || key.isBlank() || value.isBlank() || MemoryStoragePolicy.appearsToContainSecret("$key\n$value")) continue
+                    db.insertWithOnConflict("learning_review", null, ContentValues().apply {
+                        put("stable_id", id); put("category", item.optString("category", "general")); put("mem_key", key); put("mem_value", value)
+                        put("source_type", item.optString("sourceType", "assistant_extracted")); put("source_ref", safeExportReference(item.optString("sourceRef", ""))); put("confidence", item.optDouble("confidence", 0.5))
+                        put("importance", item.optInt("importance", 5)); put("status", item.optString("status", "pending")); put("created_at", item.optLong("createdAt")); put("reviewed_at", item.optLong("reviewedAt"))
+                        put("candidate_type", item.optString("candidateType", "fact")); put("verification_status", item.optString("verificationStatus", "user_review_required"))
+                        put("dataset_id", item.optString("datasetId", "")); put("tags", item.optString("tags", "[]")); put("content_hash", item.optString("contentHash", ""))
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+                for (i in 0 until datasets.length()) {
+                    val item = datasets.getJSONObject(i)
+                    val encoded = item.optString("contentBase64")
+                    val content = if (encoded.isBlank()) byteArrayOf() else android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+                    if (content.isNotEmpty()) {
+                        val textCandidate = runCatching { String(content, Charsets.UTF_8) }.getOrDefault("")
+                        require(!MemoryStoragePolicy.appearsToContainSecret(textCandidate)) { "Backup dataset payload contains secret-shaped content" }
+                        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(content).joinToString("") { "%02x".format(it) }
+                        require(digest.equals(item.optString("sha256"), true)) { "Dataset integrity check failed" }
+                    }
+                    val id = item.optString("id").ifBlank { UUID.randomUUID().toString() }
+                    db.insertWithOnConflict("working_datasets", null, ContentValues().apply {
+                        put("stable_id", id); put("name", item.optString("name")); put("mime_type", item.optString("mimeType", "application/octet-stream")); put("content", content)
+                        put("sha256", item.optString("sha256")); put("created_at", item.optLong("createdAt")); put("archive_at", item.optLong("archiveAt")); put("expires_at", item.optLong("expiresAt"))
+                        put("status", if (content.isEmpty() && item.optString("status") != "archived") "restore_content_missing" else item.optString("status", "pending_archive"))
+                        put("destination", item.optString("destination", "google_drive")); put("remote_id", safeExportReference(item.optString("remoteId"))); put("attempts", item.optInt("attempts"))
+                        put("last_error", safeExportReference(item.optString("lastError")))
+                        put("metadata", safeExportReference(item.optString("metadata", "{}")).let { if (it == "sensitive_reference_redacted") "{}" else it })
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+                val archives = snapshot.optJSONArray("archiveReferences") ?: JSONArray()
+                for (i in 0 until archives.length()) {
+                    val item = archives.optJSONObject(i) ?: continue
+                    val id = item.optString("id"); val remote = item.optString("remoteId"); val hash = item.optString("sha256")
+                    if (id.isBlank() || remote.isBlank() || hash.isBlank() || !item.optBoolean("verified")) continue
+                    db.insertWithOnConflict("archive_history", null, ContentValues().apply {
+                        put("stable_id", id); put("name", item.optString("name")); put("destination", item.optString("destination"))
+                        put("remote_id", remote); put("content_sha256", hash); put("archived_at", item.optLong("archivedAt")); put("verified", 1)
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+                for (i in 0 until temporary.length()) {
+                    val item = temporary.optJSONObject(i) ?: continue
+                    val id = item.optString("stableId"); val key = item.optString("key"); val value = item.optString("value")
+                    if (id.isBlank() || key.isBlank() || value.isBlank() || MemoryStoragePolicy.appearsToContainSecret("$key\n$value")) continue
+                    if (item.optLong("expiresAt") <= System.currentTimeMillis()) continue
+                    db.insertWithOnConflict("temporary_memories", null, ContentValues().apply {
+                        put("stable_id", id); put("mem_key", key); put("mem_value", value); put("source_ref", safeExportReference(item.optString("sourceRef")))
+                        put("created_at", item.optLong("createdAt")); put("expires_at", item.optLong("expiresAt")); put("content_hash", item.optString("contentHash"))
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+                for (i in 0 until history.length()) {
+                    val item = history.optJSONObject(i) ?: continue
+                    val operationId = item.optString("operationId"); if (operationId.isBlank()) continue
+                    db.insertWithOnConflict("learning_history", null, ContentValues().apply {
+                        put("operation_id", operationId); put("source_type", item.optString("sourceType")); put("source_ref", safeExportReference(item.optString("sourceRef")))
+                        put("status", item.optString("status")); put("candidate_count", item.optInt("candidateCount")); put("skipped_count", item.optInt("skippedCount"))
+                        put("updated_at", item.optLong("updatedAt")); put("detail_code", safeExportReference(item.optString("detailCode")))
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+                for (i in 0 until relations.length()) {
+                    val item = relations.optJSONObject(i) ?: continue
+                    if (item.optString("stableId").isBlank() || item.optString("fromId").isBlank() || item.optString("toId").isBlank()) continue
+                    db.insertWithOnConflict("knowledge_relationships", null, ContentValues().apply {
+                        put("stable_id", item.optString("stableId")); put("from_id", item.optString("fromId")); put("to_id", item.optString("toId"))
+                        put("relation_type", item.optString("relationType")); put("source_ref", safeExportReference(item.optString("sourceRef"))); put("created_at", item.optLong("createdAt"))
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+                for (i in 0 until revisions.length()) {
+                    val item = revisions.optJSONObject(i) ?: continue
+                    db.insertWithOnConflict("memory_revisions", null, ContentValues().apply {
+                        put("revision_id", item.optLong("revisionId")); put("stable_id", item.optString("stableId")); put("mem_key", item.optString("key"))
+                        put("old_value", item.optString("oldValue")); put("old_source_type", item.optString("oldSourceType")); put("old_confidence", item.optDouble("oldConfidence")); put("changed_at", item.optLong("changedAt"))
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+                for (i in 0 until config.length()) {
+                    val key = config.names()?.optString(i).orEmpty(); if (key.isBlank()) continue
+                    val value = config.optString(key)
+                    if (Regex("(?i)(api.?key|token|password|secret|credential|authorization)").containsMatchIn(key) ||
+                        MemoryStoragePolicy.appearsToContainSecret(value)) continue
+                    db.insertWithOnConflict("learning_config", null, ContentValues().apply {
+                        put("config_key", key); put("config_value", value); put("updated_at", System.currentTimeMillis())
+                    }, SQLiteDatabase.CONFLICT_REPLACE)
+                }
+                require(durableStorageBytes() <= storageBudgetBytes) { "Restore exceeds configured memory storage budget" }
+                db.setTransactionSuccessful()
+                JSONObject().put("ok", true).put("factsRestored", factCount).put("messagesRestored", messages.length()).put("workingDatasets", datasets.length()).put("reviewRecords", reviews.length())
+                    .put("learningHistory", history.length()).put("temporaryMemories", temporary.length()).put("relationships", relations.length()).put("mode", if (replace) "replace" else "merge")
+            } finally { db.endTransaction() }
+        }
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Restore failed").put("rolledBack", true) }
 
     fun importSnapshot(snapshot: JSONObject): Int {
         val facts = snapshot.optJSONArray("facts") ?: return 0

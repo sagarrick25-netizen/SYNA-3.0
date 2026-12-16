@@ -20,6 +20,10 @@ import com.syna.assistant.intelligence.DeviceIntelligence
 import com.syna.assistant.intelligence.RecommendationEngine
 import com.syna.assistant.intelligence.RoutineEngine
 import com.syna.assistant.memory.MemoryManager
+import com.syna.assistant.memory.MemoryBackupManager
+import com.syna.assistant.memory.PrivateModeManager
+import com.syna.assistant.memory.CloudAccountManager
+import com.syna.assistant.memory.CloudArchiveService
 import com.syna.assistant.notifications.SynaNotificationListener
 import com.syna.assistant.security.ActionApprovalManager
 import com.syna.assistant.security.PrivacyController
@@ -27,6 +31,7 @@ import com.syna.assistant.voice.VoiceEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -55,12 +60,21 @@ class WebAppBridge(
     private val scope: CoroutineScope,
     private val emitEvent: (String, String) -> Unit,
     private val onImportProviderConfig: () -> Unit = {},
-    private val onRefreshProviderCatalog: () -> Unit = {}
+    private val onRefreshProviderCatalog: () -> Unit = {},
+    private val privateMode: PrivateModeManager? = null,
+    private val onRequestPrivateMode: () -> Unit = {},
+    private val onRequestWorkingDatasetImport: () -> Unit = {},
+    private val onRequestBackupExport: (CharArray?) -> Unit = {},
+    private val onRequestBackupImport: (CharArray?) -> Unit = {},
+    private val onRequestCloudAuthorization: (String, Int) -> Unit = { _, _ -> }
 ) {
     private val activeRequests = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val voiceRequestIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val backgroundAutomationRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val requestStates = RequestCancellationRegistry()
+    private val backupManager = MemoryBackupManager(context, memoryManager.central)
+    private val cloudAccounts = CloudAccountManager(context, settings.secureStorage)
+    @Volatile private var pendingRestorePreview: MemoryBackupManager.Preview? = null
 
     @JavascriptInterface
     fun getSettings(): String = settings.toJson().toString()
@@ -179,6 +193,24 @@ class WebAppBridge(
                 emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "delta").put("text", delta).toString())
             }
             try {
+                if (privateMode?.isActive() == true) {
+                    privateMode.appendPrivateChat("user", clean)
+                    val reply = processPrivateMessage(clean)
+                    privateMode.appendPrivateChat("assistant", reply)
+                    currentCoroutineContext().ensureActive()
+                    emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).put("privateMode", true).toString())
+                    // Keep private answers on screen only; do not read personal vault content aloud.
+                    return@launch
+                }
+                val temporaryId = memoryManager.saveTemporaryRequest(clean, requestId)
+                if (temporaryId != null) {
+                    val reply = "I’ll keep that temporarily for ${memoryManager.temporaryMemoryTtlDays()} days. You can ask me about it before it expires."
+                    memoryManager.central.appendMessage("user", clean)
+                    memoryManager.central.appendMessage("assistant", reply)
+                    emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).toString())
+                    if (isVoice) voice.speak(reply, requestId) else voice.speak(reply)
+                    return@launch
+                }
                 val result = brain.processUserMessage(clean, onStatus = { status ->
                     emitEvent("onBrainStatus", JSONObject().put("requestId", requestId).put("status", status).toString())
                 }, requestId = requestId, onRequestPolicy = { continueWhileBackgrounded ->
@@ -198,16 +230,17 @@ class WebAppBridge(
                         "SYNA could not generate a response. Please try again." else reply
                     emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", safeReply).toString())
                     if (isVoice) voice.speak(safeReply, requestId) else voice.speak(safeReply)
-                    // Durable extraction and any retention work run after the response on a
-                    // background dispatcher. Only explicit user wording is considered by the
-                    // deterministic consolidator; assistant output is never promoted to fact.
+                    val route = brain.consumeSuccessfulRoute(requestId)
+                    // User facts and provider responses enter one attributed, review-only
+                    // pipeline after the visible answer; no generated claim is auto-approved.
                     scope.launch(Dispatchers.IO) {
                         runCatching {
-                            val saved = memoryManager.consolidateUserTurn(clean, requestId)
-                            if (saved > 0) diagnostics.recordEvent(
-                                "EVENT", "INFO", "CentralMemory", "MemoryConsolidationCompleted",
-                                "Explicit durable information was consolidated",
-                                metadata = JSONObject().put("savedFacts", saved).toString(),
+                            val intake = memoryManager.learnConversation(clean, safeReply, requestId,
+                                route?.first ?: "local_or_unknown", route?.second ?: "not_available")
+                            if (intake.candidates > 0) diagnostics.recordEvent(
+                                "EVENT", "INFO", "UnifiedLearningEngine", "LearningCandidatesQueued",
+                                "Attributed learning candidates were added for review",
+                                metadata = JSONObject().put("candidateCount", intake.candidates).put("permanentRecords", intake.permanentRecords).put("skipped", intake.skipped).toString(),
                                 sessionId = requestId, correlationId = requestId
                             )
                             val storage = memoryManager.central.getStorageSnapshot()
@@ -265,6 +298,54 @@ class WebAppBridge(
     private fun isCancellation(error: Throwable): Boolean =
         error is CancellationException ||
             (error as? AIProviderRouter.ProviderException)?.kind == AIProviderRouter.ErrorKind.CANCELLED
+
+    /** Private Mode never calls the AI router or permanent memory. Only locally decrypted matches are returned. */
+    private suspend fun processPrivateMessage(text: String): String {
+        val match = Regex("(?i)^(?:please\\s+)?remember(?:\\s+this)?[: ,]*", RegexOption.IGNORE_CASE).find(text)
+        if (match != null) {
+            val note = text.substring(match.range.last + 1).trim()
+            if (note.isBlank()) return "Private Mode is active. Tell me the private information you want stored."
+            val id = privateMode?.rememberPrivate(note) ?: return "Private encrypted storage is unavailable right now. No private data was sent to an AI provider."
+            val record = privateMode.pendingEncryptedArchives(20).firstOrNull { it.id == id }
+            if (record != null) {
+                val remote = try {
+                    if (cloudAccounts.pcloudToken() == null) null
+                    else runCatching { withContext(Dispatchers.IO) { CloudArchiveService(cloudAccounts).archivePrivate(record, cloudAccounts) } }.getOrNull()
+                } finally { record.ciphertext.fill(0) }
+                if (!remote.isNullOrBlank() && privateMode.markPrivateArchiveUploaded(id, remote, record.ciphertextSha256)) {
+                    return "Your private note was encrypted on this device, uploaded to pCloud, and verified. It was not added to Normal Mode memory or sent to an AI provider."
+                }
+            }
+            return "Your private note is encrypted in a separate app-private retry store. pCloud is not connected or the encrypted upload could not be verified, so the local encrypted copy was retained."
+        }
+        val manager = privateMode
+        val matches = manager?.retrievePrivate(text)?.takeIf { it.length() > 0 } ?: run {
+            val remoteMatches = org.json.JSONArray()
+            if (manager?.isActive() == true && cloudAccounts.pcloudToken() != null) {
+                val terms = Regex("[\\p{L}\\p{N}]{2,}").findAll(text.lowercase()).map { it.value }.toSet()
+                for (ref in manager.privateArchiveReferences(100)) {
+                    if (!manager.isActive()) break
+                    val encrypted = runCatching { CloudArchiveService(cloudAccounts).downloadPrivate(ref.remoteId, cloudAccounts) }.getOrNull() ?: continue
+                    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(encrypted).joinToString("") { "%02x".format(it) }
+                    if (!hash.equals(ref.ciphertextSha256, true)) { encrypted.fill(0); continue }
+                    val plain = manager.decryptArchived(encrypted)
+                    encrypted.fill(0)
+                    val score = plain?.let { value -> terms.count { it in value.lowercase() } } ?: 0
+                    if (plain != null && (text.isBlank() || score > 0)) remoteMatches.put(JSONObject().put("text", plain).put("createdAt", ref.createdAt))
+                    if (remoteMatches.length() >= 8) break
+                }
+            }
+            remoteMatches.takeIf { it.length() > 0 }
+        }
+        if (matches == null || matches.length() == 0) return "I could not find a matching private note in the encrypted local archive. Nothing was sent to an AI provider."
+        return buildString {
+            append("From your encrypted private archive:")
+            for (i in 0 until matches.length()) {
+                val row = matches.optJSONObject(i) ?: continue
+                append("\n• ").append(row.optString("text"))
+            }
+        }
+    }
 
     /**
      * Record one stable request-failure summary.
@@ -423,6 +504,121 @@ class WebAppBridge(
 
     @JavascriptInterface
     fun getMemoryStorageStatus(): String = memoryManager.central.getStorageSnapshot().toString()
+
+    @JavascriptInterface fun getLearningReviewQueue(): String = memoryManager.reviewQueue().toString()
+    @JavascriptInterface fun getWorkingDatasets(): String = memoryManager.central.listWorkingDatasets().toString()
+    @JavascriptInterface fun getMemoryArchiveHistory(): String = memoryManager.central.getArchiveHistory().toString()
+    @JavascriptInterface fun getLearningHistory(): String = memoryManager.central.getLearningHistory().toString()
+    @JavascriptInterface fun getLearningConfiguration(): String = memoryManager.central.getLearningConfig().toString()
+    @JavascriptInterface fun getTemporaryMemories(): String = memoryManager.central.findTemporaryMemories().toString()
+    @JavascriptInterface fun getLearningEngineStatus(): String = memoryManager.central.getLearningSystemStatus().toString()
+    @JavascriptInterface fun deleteTemporaryMemory(id: String): Boolean = memoryManager.central.deleteTemporaryMemory(id)
+    @JavascriptInterface fun getRetrievalCacheStatus(): String = JSONObject().put("entries", memoryManager.central.getRetrievalCacheCount()).toString()
+    @JavascriptInterface fun getRetrievalCacheEntries(): String = memoryManager.central.listRetrievalCacheStatus().toString()
+    @JavascriptInterface fun reviewMemoryCandidate(json: String): String = runCatching {
+        val item = JSONObject(json); memoryManager.reviewCandidate(item.optString("stableId"), item.optString("action"), item.optString("category").takeIf(String::isNotBlank), item.optString("key").takeIf(String::isNotBlank), item.optString("value").takeIf(String::isNotBlank)).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", "Invalid review action").toString() }
+    @JavascriptInterface fun requestWorkingDatasetImport(): String = runCatching { onRequestWorkingDatasetImport(); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", "Dataset picker could not open").toString() }
+    @JavascriptInterface fun requestMemoryBackupExport(passphrase: String): String = runCatching { onRequestBackupExport(passphrase.takeIf(String::isNotEmpty)?.toCharArray()); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup export could not start").toString() }
+    @JavascriptInterface fun requestMemoryBackupImport(passphrase: String): String = runCatching { onRequestBackupImport(passphrase.takeIf(String::isNotEmpty)?.toCharArray()); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup restore could not start").toString() }
+    @JavascriptInterface fun getCloudConnectionStatus(): String = cloudAccounts.status().toString()
+    @JavascriptInterface fun connectCloudAccount(provider: String, account: Int): String = runCatching { onRequestCloudAuthorization(provider, account); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Cloud authorization could not start").toString() }
+
+    fun importWorkingDataset(name: String, mimeType: String, bytes: ByteArray): JSONObject {
+        val id = memoryManager.central.persistWorkingDataset(name, mimeType, bytes)
+        if (id == null) return JSONObject().put("ok", false).put("error", "Dataset was not saved; check its size and local memory budget.")
+        val intake = memoryManager.ingestUserDataset(id, name, mimeType, bytes)
+        com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(context)
+        return JSONObject().put("ok", true).put("id", id).put("createdAt", System.currentTimeMillis()).put("expiresAt", System.currentTimeMillis() + 7L * 24 * 60 * 60 * 1000)
+            .put("learning", JSONObject().put("permanentRecords", intake.permanentRecords).put("skipped", intake.skipped))
+    }
+
+    fun ingestRetrievedCloudDataset(datasetId: String, sourceReference: String, text: String): JSONObject {
+        val result = memoryManager.ingestRetrievedCloudDataset(datasetId, sourceReference, text)
+        return JSONObject().put("ok", true).put("queuedCandidates", result.candidates).put("skipped", result.skipped)
+    }
+
+    @JavascriptInterface fun learnVerifiedDriveArchive(remoteReference: String): String {
+        if (!remoteReference.startsWith("drive:")) return JSONObject().put("ok", false).put("error", "Only verified Normal Mode Drive archives can enter learning.").toString()
+        scope.launch(Dispatchers.IO) {
+            val status = runCatching {
+                val retrieved = CloudArchiveService(cloudAccounts).retrieveDriveArchive(remoteReference)
+                    ?: error("Drive archive could not be retrieved or its integrity check failed.")
+                try {
+                    val mime = retrieved.mimeType.lowercase()
+                    if (!(mime.startsWith("text/") || mime.contains("json") || mime.contains("xml"))) {
+                        JSONObject().put("ok", false).put("error", "This archive is not a supported text dataset.")
+                    } else {
+                        val text = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                            .decode(java.nio.ByteBuffer.wrap(retrieved.content)).toString()
+                        val result = memoryManager.ingestRetrievedCloudDataset(retrieved.datasetId, retrieved.sourceReference, text)
+                        JSONObject().put("ok", true).put("queuedCandidates", result.candidates).put("skipped", result.skipped)
+                    }
+                } finally { retrieved.content.fill(0) }
+            }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Cloud knowledge could not be processed") }
+            emitEvent("onCloudLearningResult", status.toString())
+        }
+        return JSONObject().put("ok", true).put("state", "verification_started").toString()
+    }
+
+    fun prepareMemoryBackup(bytes: ByteArray, passphrase: CharArray?): JSONObject {
+        val preview = backupManager.preview(bytes.inputStream(), passphrase)
+        pendingRestorePreview = preview.takeIf { it.valid }
+        return if (preview.valid) JSONObject().put("ok", true).put("manifest", preview.manifest)
+            else JSONObject().put("ok", false).put("error", preview.error)
+    }
+
+    fun restoreMemoryBackup(replace: Boolean): JSONObject {
+        val preview = pendingRestorePreview ?: return JSONObject().put("ok", false).put("error", "No validated backup is ready to restore.")
+        val result = backupManager.restore(preview, replace)
+        if (result.optBoolean("ok")) {
+            val preferences = preview.snapshot?.optJSONObject("nonSecretPreferences")
+            if (preferences != null) runCatching {
+                settings.updateFromJson(preferences)
+                if (preferences.has("memoryBudgetBytes")) memoryManager.central.storageBudgetBytes = preferences.optLong("memoryBudgetBytes")
+                preferences.optJSONObject("privacy")?.let(privacy::updateFromJson)
+            }
+        }
+        if (result.optBoolean("ok")) pendingRestorePreview = null
+        return result
+    }
+
+    fun exportMemoryBackup(output: java.io.OutputStream, passphrase: CharArray?): JSONObject = runCatching {
+        val snapshot = completeBackupSnapshot()
+        backupManager.exportSnapshotTo(output, snapshot, passphrase)
+        JSONObject().put("ok", true).put("createdAt", System.currentTimeMillis()).put("facts", snapshot.optJSONArray("facts")?.length() ?: 0)
+            .put("messages", snapshot.optJSONArray("messages")?.length() ?: 0).put("datasets", snapshot.optJSONArray("workingDatasets")?.length() ?: 0)
+            .put("learningReview", snapshot.optJSONArray("learningReview")?.length() ?: 0)
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup export failed") }
+
+    private fun completeBackupSnapshot(): JSONObject {
+        val snapshot = memoryManager.central.exportCompleteSnapshot(includeWorkingDatasetContent = true)
+        val current = settings.toJson()
+        val safeKeys = listOf("userName", "preferredLanguage", "voiceLanguage", "autoSpeak", "reducedMotion", "soundEffects", "vibrationFeedback", "behaviorMode", "quietHoursStart", "quietHoursEnd")
+        val preferences = JSONObject()
+        safeKeys.forEach { key -> if (current.has(key)) preferences.put(key, current.opt(key)) }
+        preferences.put("memoryBudgetBytes", memoryManager.central.storageBudgetBytes)
+        preferences.put("privacy", privacy.toJson())
+        snapshot.put("nonSecretPreferences", preferences)
+        return snapshot
+    }
+
+    private fun beginPrivateModeAuth(): String { onRequestPrivateMode(); return JSONObject().put("ok", true).put("state", "authentication_requested").toString() }
+    fun setPrivateMode(enabled: Boolean, authenticated: Boolean = false): String {
+        val manager = privateMode ?: return JSONObject().put("ok", false).put("error", "Private Mode is unavailable").toString()
+        if (enabled) {
+            val ok = manager.enable(authenticated)
+            if (ok) emitEvent("onPrivateModeChanged", manager.privateStatus().toString())
+            return JSONObject().put("ok", ok).put("status", manager.privateStatus()).toString()
+        }
+        manager.disableAndClearChat()
+        emitEvent("onPrivateModeChanged", manager.privateStatus().toString())
+        return JSONObject().put("ok", true).put("status", manager.privateStatus()).toString()
+    }
+    @JavascriptInterface fun getPrivateModeStatus(): String = privateMode?.privateStatus()?.toString() ?: JSONObject().put("active", false).toString()
+    @JavascriptInterface fun requestPrivateMode(): String = beginPrivateModeAuth()
+    @JavascriptInterface fun leavePrivateMode(): String = setPrivateMode(false)
+    @JavascriptInterface fun confirmRestoreMemoryBackup(replace: Boolean): String = restoreMemoryBackup(replace).toString()
 
     @JavascriptInterface
     fun setMemoryStorageBudgetMb(megabytes: Int): String {

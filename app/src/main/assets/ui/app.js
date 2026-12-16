@@ -178,6 +178,11 @@ function bindEvents() {
 
   $("settings-btn").onclick = () => settingsCtrl.open();
   $("close-settings").onclick = () => settingsCtrl.close();
+  $("private-mode-btn").onclick = () => {
+    const privateActive = document.body.classList.contains("private-mode");
+    if (privateActive) SynaBridge.leavePrivateMode();
+    else SynaBridge.requestPrivateMode();
+  };
 
   $("memory-btn").onclick = () => openMemoryModal();
   $("close-memory").onclick = () => $("memory-modal").classList.add("hidden");
@@ -234,6 +239,33 @@ window.onProviderConfigImported = (payload) => {
   // Re-render the ENV CONFIGURATION panel from actual native state
   // (on failure this shows the preserved previous configuration).
   settingsCtrl.applyProviderConfigStatus(payload && payload.status);
+};
+window.onPrivateModeChanged = (status) => {
+  const active = !!(status && status.active);
+  document.body.classList.toggle("private-mode", active);
+  const button = $("private-mode-btn");
+  if (button) button.textContent = active ? "Leave Private" : "Private";
+  if (active) {
+    $("chat-list").replaceChildren();
+    $("msg-input").placeholder = "Private Mode: local encrypted notes only";
+    setStatus("Private Mode · local vault only", "idle");
+  } else if (document.body.classList.contains("private-mode") || status?.error) {
+    document.body.classList.remove("private-mode");
+    $("msg-input").placeholder = "Ask SYNA or give a command...";
+    if (!status?.error) loadHistory();
+    if (status?.error && settingsCtrl) settingsCtrl.showToast(status.error);
+    setStatus("Ready", "idle");
+  }
+};
+window.onMemoryBackupPreview = (payload) => settingsCtrl?.showBackupPreview(payload);
+window.onMemoryBackupExport = (payload) => settingsCtrl?.showBackupExport(payload);
+window.onDatasetImported = (payload) => settingsCtrl?.showToast(payload?.ok ? `Dataset saved · ${Number(payload.learning?.permanentRecords || 0)} permanent knowledge record(s) indexed · 7-day archive timer started` : (payload?.error || "Dataset import failed"));
+window.onCloudLearningResult = (payload) => settingsCtrl?.showToast(payload?.ok ? `${Number(payload.queuedCandidates || 0)} cloud knowledge candidate(s) queued for review` : (payload?.error || "Cloud archive learning failed"));
+window.onCloudAuthorization = (payload) => {
+  if (settingsCtrl) {
+    settingsCtrl.showToast(payload?.ok ? "Cloud account authorization completed" : (payload?.error || "Cloud authorization failed"));
+    if (payload?.ok && settingsCtrl.activeSection === "cloud") settingsCtrl.showSection("cloud");
+  }
 };
 window.onBrainReply = (payload) => {
   const reply = payload && typeof payload === "object" ? payload.reply : payload;

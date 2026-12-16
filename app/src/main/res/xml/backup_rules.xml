@@ -2,4 +2,5 @@
 <full-backup-content>
     <exclude domain="sharedpref" path="syna_secure_prefs.xml" />
     <exclude domain="sharedpref" path="syna_3_settings.xml" />
+    <exclude domain="database" path="syna_private_vault.db" />
 </full-backup-content>

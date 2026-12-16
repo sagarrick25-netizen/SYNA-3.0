@@ -392,6 +392,8 @@ class RootConfig(
             env[provider.emergencyCredentialRef]?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let { out["provider_${provider.id}_emergency"] = it }
         }
+        env["PCLOUD_CLIENT_ID"]?.trim()?.takeIf(String::isNotEmpty)
+            ?.let { out["cloud_pcloud_client_id"] = it }
         return out
     }
 

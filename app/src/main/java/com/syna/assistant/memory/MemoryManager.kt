@@ -10,27 +10,67 @@ class MemoryManager(
     val central: CentralMemory,
     val cloudSync: CloudMemorySync
 ) {
-    /**
-     * Background-safe consolidation of a user's turn. Only explicit fact-shaped statements are
-     * promoted; assistant prose and uncertain conversation remain ordinary chat history.
-     */
+    private val learningEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { UnifiedLearningEngine(central) }
+
+    /** Candidate extraction is deliberately review-only; permanent memory changes require approval. */
     fun consolidateUserTurn(userText: String, sourceRef: String): Int {
-        val result = MemoryConsolidationPipeline(
-            save = { fact, ref -> central.saveFact(
-                    category = fact.category,
-                    key = fact.key,
-                    value = fact.value,
-                    importance = fact.importance,
-                    sourceType = fact.sourceType,
-                    sourceRef = ref,
-                    confidence = fact.confidence
-                ) },
-            onFailure = { central.recordConsolidationFailure(it) }
-        ).run(userText, sourceRef)
-        return result.saved
+        return learningEngine.processConversation(userText, "", sourceRef).candidates
     }
 
-    fun listFacts(query: String = "", limit: Int = 60): JSONArray = central.searchFacts(query, limit)
+    fun learnConversation(userText: String, assistantText: String, sourceRef: String, provider: String, model: String): UnifiedLearningEngine.IntakeResult =
+        learningEngine.processConversation(userText, assistantText, sourceRef, provider, model)
+
+    fun ingestUserDataset(datasetId: String, name: String, mimeType: String, bytes: ByteArray): UnifiedLearningEngine.IntakeResult =
+        learningEngine.ingestUserDataset(datasetId, name, mimeType, bytes)
+
+    fun ingestRetrievedCloudDataset(datasetId: String, sourceReference: String, text: String): UnifiedLearningEngine.IntakeResult =
+        learningEngine.processCloudDataset(datasetId, sourceReference, text)
+
+    /** Local only: explicit temporary-remember wording never goes to a provider as memory content. */
+    fun saveTemporaryRequest(text: String, sourceRef: String): String? = learningEngine.saveTemporaryRequest(text, sourceRef)
+    fun temporaryMemoryTtlDays(): Int = central.getLearningConfig().optString("temporary_ttl_days", "30").toIntOrNull()?.coerceIn(1, 365) ?: 30
+
+    fun listFacts(query: String = "", limit: Int = 60): JSONArray {
+        val boundedLimit = limit.coerceIn(1, 80)
+        val normalized = query.trim().lowercase().take(500)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$normalized|$boundedLimit".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val cacheKey = "facts:$digest"
+        val cached = central.getRetrievalCache(cacheKey)
+        if (cached != null) {
+            try { return mergeTemporary(JSONArray(String(cached, Charsets.UTF_8)), query) }
+            catch (_: Exception) { /* Rebuild malformed cache entries from the source records. */ }
+            finally { cached.fill(0) }
+        }
+        val facts = central.searchFacts(query, boundedLimit)
+        val payload = facts.toString().toByteArray(Charsets.UTF_8)
+        try { central.putRetrievalCache(cacheKey, payload, "permanent_learning_memory") }
+        finally { payload.fill(0) }
+        return mergeTemporary(facts, query)
+    }
+
+    private fun mergeTemporary(permanent: JSONArray, query: String): JSONArray {
+        val combined = JSONArray()
+        for (i in 0 until permanent.length()) permanent.optJSONObject(i)?.let(combined::put)
+        central.findTemporaryMemories(query, 10).let { temporary ->
+            for (i in 0 until temporary.length()) {
+                temporary.optJSONObject(i)?.let { item ->
+                    item.put("category", "temporary").put("temporary", true)
+                    combined.put(item)
+                }
+            }
+        }
+        return combined
+    }
+
+    fun reviewQueue(limit: Int = 100): JSONArray = central.getLearningReviewQueue(limit)
+
+    fun reviewCandidate(id: String, action: String, category: String? = null, key: String? = null, value: String? = null): JSONObject {
+        val ok = central.reviewLearningCandidate(id, action, category, key, value)
+        return JSONObject().put("ok", ok).put("id", id).put("action", action)
+            .put("error", if (ok) "" else "The review item was not changed; it may be stale or invalid.")
+    }
 
     fun saveOrUpdateFact(
         category: String,

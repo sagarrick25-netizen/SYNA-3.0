@@ -7,6 +7,7 @@ import com.syna.assistant.memory.CentralMemory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
 
 /**
@@ -44,6 +45,10 @@ class CognitiveBrain(
     private val diagnostics: DiagnosticsManager? = null,
     private val weather: WeatherService? = null
 ) {
+    private val completedRoutes = ConcurrentHashMap<String, Pair<String, String>>()
+
+    /** Returns and consumes the successful provider/model attribution for one request. */
+    fun consumeSuccessfulRoute(requestId: String): Pair<String, String>? = completedRoutes.remove(requestId)
     // Weather pending context must survive between two separate user messages.
     // It is deliberately in-memory: it is short-lived conversational state, not
     // a durable memory fact.
@@ -61,6 +66,7 @@ class CognitiveBrain(
     ): Result<String> {
         val stableRequestId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
             .ifBlank { UUID.randomUUID().toString() }
+        completedRoutes.remove(stableRequestId)
         if (router.isCancelled(stableRequestId)) {
             return Result.failure(AIProviderRouter.ProviderException(
                 AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = stableRequestId
@@ -324,6 +330,7 @@ class CognitiveBrain(
                     ))
                 }
                 router.onTargetResult(target, null, requestId = stableRequestId)
+                completedRoutes[stableRequestId] = target.provider to target.model
                 val finalReply = if (!weatherBlock.isNullOrBlank()) {
                     // Partial success in the other direction: the model answered
                     // even though the weather lookup failed, and the honest

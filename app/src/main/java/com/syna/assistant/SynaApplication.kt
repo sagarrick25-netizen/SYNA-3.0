@@ -5,6 +5,7 @@ import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.diagnostics.DiagnosticsManager
 import com.syna.assistant.diagnostics.UpdateHistoryManager
 import com.syna.assistant.voice.VoiceEngine
+import com.syna.assistant.memory.MemoryReconciliationWorker
 import org.json.JSONObject
 
 /**
@@ -27,6 +28,7 @@ class SynaApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        MemoryReconciliationWorker.schedule(this)
         updateHistory = UpdateHistoryManager(this)
         updateHistory.detectInstalledVersionChange()
         val settings = SettingsStore(this)
