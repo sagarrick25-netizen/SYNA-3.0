@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#070B14"/><stop offset="1" stop-color="#10253A"/></linearGradient><linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#B5FAFF"/><stop offset=".5" stop-color="#00D9F5"/><stop offset="1" stop-color="#258BFF"/></linearGradient><radialGradient id="halo"><stop stop-color="#00D9F5" stop-opacity=".25"/><stop offset="1" stop-color="#00D9F5" stop-opacity="0"/></radialGradient></defs>
+<rect width="1280" height="640" fill="url(#bg)"/><circle cx="1000" cy="320" r="350" fill="url(#halo)"/>
+<g transform="translate(850 145)" fill="none" stroke="url(#cyan)" stroke-linecap="round">
+<path d="M150 0 280 75 280 225 150 300 20 225 20 75Z" stroke-width="10" opacity=".8"/>
+<circle cx="150" cy="150" r="93" stroke-width="10"/>
+<path d="M150 57v186M57 150h186M84 84l132 132M216 84 84 216" stroke-width="6" opacity=".8"/>
+<circle cx="150" cy="150" r="22" fill="#D7FCFF" stroke="none"/>
+</g>
+<text x="100" y="245" fill="#F4FBFF" font-family="Inter,Arial,sans-serif" font-size="112" font-weight="750" letter-spacing="4">SYNA</text>
+<text x="105" y="320" fill="#45E5F7" font-family="Inter,Arial,sans-serif" font-size="29" font-weight="650" letter-spacing="5">INTELLIGENCE. MEMORY. AUTOMATION.</text>
+<text x="105" y="385" fill="#B8C9D9" font-family="Inter,Arial,sans-serif" font-size="27">A modular Android AI assistant</text>
+<path d="M105 440h460" stroke="#00D9F5" stroke-width="3" opacity=".65"/>
+<text x="105" y="500" fill="#8EA6B9" font-family="Inter,Arial,sans-serif" font-size="19" letter-spacing="3">ANDROID  •  KOTLIN  •  PERSONAL INTELLIGENCE</text>
+</svg>
