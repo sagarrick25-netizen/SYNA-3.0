@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a reproducible problem in SYNA.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Report only issues you can safely share publicly. Never include API keys, passwords, personal data, or private logs."
+  - type: input
+    id: device
+    attributes:
+      label: Device and Android version
+      placeholder: "Device model, Android version"
+    validations:
+      required: true
+  - type: input
+    id: app_version
+    attributes:
+      label: SYNA version
+      placeholder: "Version shown by the app/build"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Give a minimal, numbered reproduction.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or screenshots
+      description: Remove secrets and personal information before attaching.
+    validations:
+      required: false

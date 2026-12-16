@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+<title id="title">SYNA mark</title><desc id="desc">A cyan neural core inside a geometric orbital ring.</desc>
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#A5F7FF"/><stop offset=".48" stop-color="#00D9F5"/><stop offset="1" stop-color="#168BFF"/></linearGradient><filter id="glow"><feGaussianBlur stdDeviation="7" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
+<rect width="256" height="256" rx="56" fill="#080D18"/>
+<g fill="none" stroke="url(#g)" stroke-width="8" stroke-linecap="round" filter="url(#glow)">
+<path d="M128 27 210 75 210 181 128 229 46 181 46 75Z" opacity=".85"/>
+<path d="M73 128c0-30 25-55 55-55s55 25 55 55-25 55-55 55-55-25-55-55Z"/>
+<path d="M128 73v110M73 128h110M89 89l78 78M167 89l-78 78" stroke-width="5" opacity=".75"/>
+</g>
+<circle cx="128" cy="128" r="17" fill="#D7FCFF"/><circle cx="128" cy="128" r="8" fill="#00BFD9"/>
+</svg>

@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest a focused improvement to SYNA.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What user problem or limitation does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Privacy, permissions, and compatibility impact
+      description: Note any new data access, Android permissions, or device constraints.
+    validations:
+      required: false
