@@ -470,12 +470,26 @@ class VoiceEngine(
         if (requestId.isBlank()) requestGate.clear() else requestGate.finish(requestId)
         commandSessionActive.set(false)
         activeCommandSession = null
-                recognizerReady = false
+        recognizerReady = false
         lastVoiceError = reason
         diagnostics?.recordEvent("ERROR", "ERROR", "VoiceEngine", "CommandPipelineFailed", reason, outcome = "failed")
         mainHandler.post {
-            transitionTo(WakeWordState.ERROR_RECOVERY, "command pipeline failed")
-            transitionTo(WakeWordState.DISABLED)
+            // The pipeline failure is already shown as one onBrainError bubble by the
+            // bridge; emit only the idle state here so the user never sees a duplicate error.
+            transitionTo(WakeWordState.DISABLED, "command pipeline failed")
+        }
+    }
+
+    /**
+     * Releases a voice request that completed without starting TTS (for example
+     * Private Mode, which never speaks vault content aloud). The guard stays in place
+     * for requests that really are still processing.
+     */
+    fun releaseVoiceRequest(requestId: String) {
+        if (requestId.isBlank() || !requestGate.finish(requestId)) return
+        commandSessionActive.set(false)
+        mainHandler.post {
+            if (activeTtsUtteranceId == null) transitionTo(WakeWordState.DISABLED, "request completed without speech")
         }
     }
 
@@ -489,7 +503,7 @@ class VoiceEngine(
             activeTtsUtteranceId = null
             runCatching { tts?.stop() }
             abandonAudioFocus()
-            transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
+            // Cancellation is not an error: return to idle without adding an error bubble.
             transitionTo(WakeWordState.DISABLED, "request cancelled")
         }
     }
@@ -535,10 +549,10 @@ class VoiceEngine(
             return
         }
         if (!settings.autoSpeak || text.isBlank()) {
-            // Voice output disabled — response is already in chat; ensure we return to IDLE
-            if (commandSessionActive.get()) {
-                commandSessionActive.set(false)
-                if (requestId.isNotBlank()) requestGate.finish(requestId)
+            // Voice output disabled — response is already in chat; ensure the request
+            // gate is released even if commandSessionActive was already false.
+            if (requestId.isNotBlank()) requestGate.finish(requestId)
+            if (commandSessionActive.getAndSet(false)) {
                 mainHandler.postDelayed({
                     transitionTo(WakeWordState.DISABLED, "autoSpeak disabled")
                 }, 500)

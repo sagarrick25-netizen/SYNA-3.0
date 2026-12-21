@@ -314,10 +314,15 @@ class CentralMemory(
         }
         val match = MemoryStoragePolicy.ftsMatchExpression(query)
         val useFts = query.isNotBlank() && match != null && tableExists(db, "memories_fts")
+        val indexedIds = runCatching {
+            val ids = mutableSetOf<String>()
+            db.rawQuery("SELECT stable_id FROM memory_vectors", null).use { c -> while (c.moveToNext()) ids += c.getString(0) }
+            ids
+        }.getOrElse { emptySet() }
         val selection = when {
-            query.isBlank() -> "SELECT id, stable_id, category, mem_key, mem_value, importance, pinned, updated_at, created_at, last_accessed_at, source_type, source_ref, confidence FROM memories ORDER BY $retrievalOrder LIMIT ?"
-            useFts -> "SELECT m.id, m.stable_id, m.category, m.mem_key, m.mem_value, m.importance, m.pinned, m.updated_at, m.created_at, m.last_accessed_at, m.source_type, m.source_ref, m.confidence FROM memories_fts f JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ? ORDER BY m.pinned DESC, CASE m.source_type WHEN 'explicit_correction' THEN 0 WHEN 'explicit_user' THEN 1 WHEN 'assistant_extracted' THEN 2 ELSE 3 END ASC, m.confidence DESC, m.importance DESC, m.updated_at DESC LIMIT ?"
-            else -> "SELECT id, stable_id, category, mem_key, mem_value, importance, pinned, updated_at, created_at, last_accessed_at, source_type, source_ref, confidence FROM memories WHERE mem_key LIKE ? OR mem_value LIKE ? OR category LIKE ? ORDER BY $retrievalOrder LIMIT ?"
+            query.isBlank() -> "SELECT id, stable_id, category, mem_key, mem_value, importance, pinned, updated_at, created_at, last_accessed_at, source_type, source_ref, confidence, dataset_id, verification_status, tags FROM memories ORDER BY $retrievalOrder LIMIT ?"
+            useFts -> "SELECT m.id, m.stable_id, m.category, m.mem_key, m.mem_value, m.importance, m.pinned, m.updated_at, m.created_at, m.last_accessed_at, m.source_type, m.source_ref, m.confidence, m.dataset_id, m.verification_status, m.tags FROM memories_fts f JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ? ORDER BY m.pinned DESC, CASE m.source_type WHEN 'explicit_correction' THEN 0 WHEN 'explicit_user' THEN 1 WHEN 'assistant_extracted' THEN 2 ELSE 3 END ASC, m.confidence DESC, m.importance DESC, m.updated_at DESC LIMIT ?"
+            else -> "SELECT id, stable_id, category, mem_key, mem_value, importance, pinned, updated_at, created_at, last_accessed_at, source_type, source_ref, confidence, dataset_id, verification_status, tags FROM memories WHERE mem_key LIKE ? OR mem_value LIKE ? OR category LIKE ? ORDER BY $retrievalOrder LIMIT ?"
         }
         val args = when {
             query.isBlank() -> arrayOf(max.toString())
@@ -346,6 +351,10 @@ class CentralMemory(
                         put("sourceType", cursor.getString(10))
                         put("sourceRef", cursor.getString(11))
                         put("confidence", cursor.getDouble(12))
+                        put("datasetId", cursor.getString(13))
+                        put("verificationStatus", cursor.getString(14))
+                        put("tags", cursor.getString(15))
+                        put("indexed", cursor.getString(1) in indexedIds)
                     })
                 }
             }
@@ -369,7 +378,7 @@ class CentralMemory(
                 seen += item.optString("stableId")
                 scored += (1.0 + item.optDouble("confidence", 0.5) * 0.05) to item
             }
-            db.rawQuery("SELECT m.id,m.stable_id,m.category,m.mem_key,m.mem_value,m.importance,m.pinned,m.updated_at,m.created_at,m.last_accessed_at,m.source_type,m.source_ref,m.confidence,v.vector FROM memories m JOIN memory_vectors v ON v.stable_id=m.stable_id LIMIT 2000", null).use { cursor ->
+            db.rawQuery("SELECT m.id,m.stable_id,m.category,m.mem_key,m.mem_value,m.importance,m.pinned,m.updated_at,m.created_at,m.last_accessed_at,m.source_type,m.source_ref,m.confidence,v.vector,m.dataset_id,m.verification_status,m.tags FROM memories m JOIN memory_vectors v ON v.stable_id=m.stable_id LIMIT 2000", null).use { cursor ->
                 while (cursor.moveToNext()) {
                     val stableId = cursor.getString(1)
                     if (stableId in seen) continue
@@ -381,7 +390,9 @@ class CentralMemory(
                         put("key", cursor.getString(3)); put("value", cursor.getString(4)); put("importance", cursor.getInt(5))
                         put("pinned", cursor.getInt(6) == 1); put("updatedAt", cursor.getLong(7)); put("createdAt", cursor.getLong(8))
                         put("lastAccessedAt", cursor.getLong(9)); put("sourceType", cursor.getString(10)); put("sourceRef", cursor.getString(11))
-                        put("confidence", cursor.getDouble(12)); put("retrievalSimilarity", similarity)
+                        put("confidence", cursor.getDouble(12)); put("datasetId", cursor.getString(14))
+                        put("verificationStatus", cursor.getString(15)); put("tags", cursor.getString(16))
+                        put("indexed", true); put("retrievalSimilarity", similarity)
                     }
                     scored += similarity to item
                 }
@@ -411,13 +422,15 @@ class CentralMemory(
     private fun searchFactsLike(db: SQLiteDatabase, query: String, limit: Int): JSONArray = JSONArray().also { result ->
         val like = "%${query.trim()}%"
         runCatching {
-            db.rawQuery("SELECT id, stable_id, category, mem_key, mem_value, importance, pinned, updated_at, created_at, last_accessed_at, source_type, source_ref, confidence FROM memories WHERE mem_key LIKE ? OR mem_value LIKE ? OR category LIKE ? ORDER BY $retrievalOrder LIMIT ?", arrayOf(like, like, like, limit.toString())).use { cursor ->
+            db.rawQuery("SELECT id, stable_id, category, mem_key, mem_value, importance, pinned, updated_at, created_at, last_accessed_at, source_type, source_ref, confidence, dataset_id, verification_status, tags FROM memories WHERE mem_key LIKE ? OR mem_value LIKE ? OR category LIKE ? ORDER BY $retrievalOrder LIMIT ?", arrayOf(like, like, like, limit.toString())).use { cursor ->
                 while (cursor.moveToNext()) result.put(JSONObject().apply {
                     put("id", cursor.getLong(0)); put("stableId", cursor.getString(1)); put("category", cursor.getString(2))
                     put("key", cursor.getString(3)); put("value", cursor.getString(4)); put("importance", cursor.getInt(5))
                     put("pinned", cursor.getInt(6) == 1); put("updatedAt", cursor.getLong(7)); put("createdAt", cursor.getLong(8))
                     put("lastAccessedAt", cursor.getLong(9)); put("sourceType", cursor.getString(10)); put("sourceRef", cursor.getString(11))
-                    put("confidence", cursor.getDouble(12))
+                    put("confidence", cursor.getDouble(12)); put("datasetId", cursor.getString(13))
+                    put("verificationStatus", cursor.getString(14)); put("tags", cursor.getString(15))
+                    put("indexed", false)
                 })
             }
         }.onFailure { reportMemoryIssue("MemorySearchFailed", "Fallback text search failed (${it.javaClass.simpleName}).") }
@@ -438,6 +451,13 @@ class CentralMemory(
         return runCatching {
             val db = writableDatabase
             val candidateId = stableId.ifBlank { UUID.randomUUID().toString() }
+            // Duplicate handling: identical pending evidence (same key + value) is
+            // collapsed into one review card instead of creating repeated candidates.
+            val existingPending = db.rawQuery(
+                "SELECT stable_id FROM learning_review WHERE status='pending' AND mem_key=? AND mem_value=? LIMIT 1",
+                arrayOf(cleanKey, cleanValue)
+            ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            if (existingPending != null) return@runCatching existingPending
             val digest = java.security.MessageDigest.getInstance("SHA-256").digest("${sourceType}|${sourceRef}|${category}|${cleanKey}|${cleanValue}".toByteArray()).joinToString("") { "%02x".format(it) }
             val inserted = db.insertWithOnConflict("learning_review", null, ContentValues().apply {
                 put("stable_id", candidateId); put("category", category.trim().ifBlank { "general" }.take(50)); put("mem_key", cleanKey)
@@ -455,13 +475,32 @@ class CentralMemory(
     }
 
     fun getLearningReviewQueue(limit: Int = 100): JSONArray = JSONArray().also { out -> runCatching {
-        readableDatabase.rawQuery("SELECT stable_id,category,mem_key,mem_value,source_type,source_ref,confidence,importance,status,created_at,candidate_type,verification_status,dataset_id,tags FROM learning_review WHERE status='pending' ORDER BY created_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
-            while (c.moveToNext()) out.put(JSONObject().apply {
-                put("stableId", c.getString(0)); put("category", c.getString(1)); put("key", c.getString(2)); put("value", c.getString(3))
-                put("sourceType", c.getString(4)); put("sourceRef", c.getString(5)); put("confidence", c.getDouble(6)); put("importance", c.getInt(7))
-                put("status", c.getString(8)); put("createdAt", c.getLong(9)); put("candidateType", c.getString(10))
-                put("verificationStatus", c.getString(11)); put("datasetId", c.getString(12)); put("tags", c.getString(13))
-            })
+        val db = readableDatabase
+        db.rawQuery("SELECT stable_id,category,mem_key,mem_value,source_type,source_ref,confidence,importance,status,created_at,candidate_type,verification_status,dataset_id,tags FROM learning_review WHERE status='pending' ORDER BY created_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
+            while (c.moveToNext()) {
+                val key = c.getString(2)
+                val value = c.getString(3)
+                val existingForKey = db.rawQuery("SELECT mem_value FROM memories WHERE mem_key=? LIMIT 1", arrayOf(key)).use { q -> if (q.moveToFirst()) q.getString(0) else null }
+                val sameValueKey = if (existingForKey == null) {
+                    db.rawQuery("SELECT mem_key FROM memories WHERE mem_value=? LIMIT 1", arrayOf(value)).use { q -> if (q.moveToFirst()) q.getString(0) else null }
+                } else null
+                val duplicateType = when {
+                    existingForKey != null && existingForKey.trim() != value.trim() -> "same_key_conflict"
+                    existingForKey != null -> "same_key_same_value"
+                    sameValueKey != null -> "same_value_other_key"
+                    else -> "none"
+                }
+                out.put(JSONObject().apply {
+                    put("stableId", c.getString(0)); put("category", c.getString(1)); put("key", key); put("value", value)
+                    put("sourceType", c.getString(4)); put("sourceRef", c.getString(5)); put("confidence", c.getDouble(6)); put("importance", c.getInt(7))
+                    put("status", c.getString(8)); put("createdAt", c.getLong(9)); put("candidateType", c.getString(10))
+                    put("verificationStatus", c.getString(11)); put("datasetId", c.getString(12)); put("tags", c.getString(13))
+                    put("hasConflict", duplicateType == "same_key_conflict")
+                    put("duplicateType", duplicateType)
+                    put("existingValue", existingForKey ?: JSONObject.NULL)
+                    put("existingValueKey", sameValueKey ?: JSONObject.NULL)
+                })
+            }
         }
     }.onFailure { reportMemoryIssue("MemoryReviewReadFailed", "Learning review queue could not be read (${it.javaClass.simpleName}).") } }
 
@@ -578,10 +617,20 @@ class CentralMemory(
                         "cloud_dataset_unverified" -> "user_approved_cloud"
                         else -> "explicit_user"
                     }
+                    // An explicit review approval/conflict resolution is authoritative over
+                    // an older permanent value with the same key.
+                    val existingValue = db.rawQuery("SELECT mem_value FROM memories WHERE mem_key=? LIMIT 1", arrayOf(key)).use { q -> if (q.moveToFirst()) q.getString(0) else null }
+                    val isConflict = existingValue != null && existingValue.trim() != value.trim()
+                    val effectiveSource = if (isConflict) "explicit_correction" else sourceType
+                    // A user-approved conflict is authoritative over any prior source
+                    // rank (including a previous correction), so use full confidence.
+                    val approvedConfidence = if (isConflict) 1.0 else item.optDouble("confidence").coerceAtLeast(0.75)
                     if (!saveFact(editedCategory ?: item.optString("category"), key, value, item.optInt("importance"),
-                            sourceType = sourceType, sourceRef = item.optString("sourceRef"),
-                            confidence = item.optDouble("confidence").coerceAtLeast(0.75), datasetId = item.optString("datasetId"),
+                            sourceType = effectiveSource, sourceRef = item.optString("sourceRef"),
+                            confidence = approvedConfidence, datasetId = item.optString("datasetId"),
                             verificationStatus = "user_verified", tags = item.optString("tags", "[]"))) return@synchronized false
+                    val persisted = db.rawQuery("SELECT mem_value FROM memories WHERE mem_key=?", arrayOf(key)).use { q -> if (q.moveToFirst()) q.getString(0) else null }
+                    if (persisted == null || persisted.trim() != value.trim()) return@synchronized false
                 }
                 val reviewedAt = System.currentTimeMillis()
                 val changed = db.update("learning_review", ContentValues().apply {
@@ -603,6 +652,10 @@ class CentralMemory(
 
     fun persistWorkingDataset(name: String, mimeType: String, content: ByteArray, metadata: JSONObject = JSONObject()): String? {
         if (name.isBlank() || content.isEmpty() || content.size > 32 * 1024 * 1024) return null
+        val normalizedMetadata = JSONObject()
+            .put("allowInjection", metadata.optBoolean("allowInjection", true))
+            .put("retainLocal", metadata.optBoolean("retainLocal", false))
+            .put("localCopyExpired", false)
         return runCatching { synchronized(writeLock) {
             val db = writableDatabase; val id = UUID.randomUUID().toString(); val now = System.currentTimeMillis()
             val hash = java.security.MessageDigest.getInstance("SHA-256").digest(content).joinToString("") { "%02x".format(it) }
@@ -611,13 +664,58 @@ class CentralMemory(
                 db.insertOrThrow("working_datasets", null, ContentValues().apply {
                     put("stable_id", id); put("name", name.take(240)); put("mime_type", mimeType.take(160)); put("content", content)
                     put("sha256", hash); put("created_at", now); put("archive_at", MemoryLifecyclePolicy.datasetExpiry(now)); put("expires_at", MemoryLifecyclePolicy.datasetExpiry(now))
-                    put("status", "pending_archive"); put("destination", "google_drive"); put("metadata", metadata.toString())
+                    put("status", "pending_archive"); put("destination", "google_drive"); put("metadata", normalizedMetadata.toString())
                 })
                 if (durableStorageBytes() > storageBudgetBytes) return@runCatching null
                 db.setTransactionSuccessful(); id
             } finally { db.endTransaction() }
         } }.onFailure { reportMemoryIssue("DatasetPersistFailed", "Imported dataset was not persisted (${it.javaClass.simpleName}).") }.getOrNull()
     }
+
+    /** Updates only the two explicit user policy choices for a working dataset. */
+    fun updateDatasetMetadata(id: String, patch: JSONObject): Boolean = runCatching { synchronized(writeLock) {
+        val db = writableDatabase
+        val row = db.rawQuery("SELECT metadata,status,length(content) FROM working_datasets WHERE stable_id=?", arrayOf(id)).use { c ->
+            if (!c.moveToFirst()) null else Triple(c.getString(0), c.getString(1), c.getLong(2))
+        } ?: return@synchronized false
+        val merged = runCatching { JSONObject(row.first.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+        if (patch.has("allowInjection")) merged.put("allowInjection", patch.optBoolean("allowInjection"))
+        if (patch.has("retainLocal")) {
+            val requested = patch.optBoolean("retainLocal")
+            // An archived dataset whose local bytes were already cleared cannot be
+            // restored locally; avoid reporting a retained copy that does not exist.
+            val canRetain = row.second != "archived" || row.third > 0L
+            merged.put("retainLocal", requested && canRetain)
+            if (requested && !canRetain) merged.put("retainLocalUnavailable", true)
+        }
+        val values = ContentValues().apply {
+            put("metadata", merged.toString())
+            if (row.second == "archived" && !merged.optBoolean("retainLocal", false)) put("content", byteArrayOf())
+        }
+        db.update("working_datasets", values, "stable_id=?", arrayOf(id)) == 1
+    } }.getOrDefault(false)
+
+    /** Removes retained local dataset copies once the 7-day local retention window expires. */
+    fun purgeExpiredWorkingDatasetContent(now: Long = System.currentTimeMillis()): Int = runCatching { synchronized(writeLock) {
+        val db = writableDatabase
+        val expired = mutableListOf<String>()
+        db.rawQuery("SELECT stable_id FROM working_datasets WHERE status='archived' AND expires_at<=? AND length(content)>0", arrayOf(now.toString())).use { c ->
+            while (c.moveToNext()) expired += c.getString(0)
+        }
+        if (expired.isEmpty()) return@synchronized 0
+        var removed = 0
+        db.beginTransaction()
+        try {
+            for (id in expired) {
+                val raw = db.rawQuery("SELECT metadata FROM working_datasets WHERE stable_id=? AND length(content)>0", arrayOf(id)).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: continue
+                val metadata = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+                metadata.put("localCopyExpired", true)
+                removed += db.update("working_datasets", ContentValues().apply { put("content", byteArrayOf()); put("metadata", metadata.toString()) }, "stable_id=?", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        removed
+    } }.onFailure { reportMemoryIssue("DatasetLocalCopyCleanupFailed", "Expired local dataset copy cleanup failed (${it.javaClass.simpleName}).") }.getOrDefault(0)
 
     fun listWorkingDatasets(limit: Int = 200): JSONArray = JSONArray().also { out -> runCatching {
         readableDatabase.rawQuery("SELECT stable_id,name,mime_type,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata,length(content) FROM working_datasets ORDER BY created_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
@@ -631,6 +729,11 @@ class CentralMemory(
     }.onFailure { reportMemoryIssue("DatasetListFailed", "Dataset status could not be read (${it.javaClass.simpleName}).") } }
 
     data class DatasetToArchive(val id: String, val name: String, val mimeType: String, val content: ByteArray, val sha256: String, val destination: String, val createdAt: Long)
+    fun getWorkingDataset(id: String): DatasetToArchive? = runCatching {
+        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE stable_id=? LIMIT 1", arrayOf(id)).use { c ->
+            if (!c.moveToFirst()) null else DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getString(5), c.getLong(6))
+        }
+    }.getOrNull()
     fun dueDatasets(now: Long = System.currentTimeMillis(), limit: Int = 10): List<DatasetToArchive> = runCatching {
         buildList {
             readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE status IN ('pending_archive','retry') AND archive_at<=? ORDER BY archive_at LIMIT ?", arrayOf(now.toString(), limit.coerceIn(1, 25).toString())).use { c ->
@@ -642,11 +745,24 @@ class CentralMemory(
     fun markDatasetArchiveVerified(id: String, remoteId: String, verifiedSha256: String): Boolean = runCatching { synchronized(writeLock) {
         val db = writableDatabase; db.beginTransaction()
         try {
-            val expected = db.rawQuery("SELECT name,sha256,destination FROM working_datasets WHERE stable_id=? AND status IN ('pending_archive','retry')", arrayOf(id)).use { c -> if (c.moveToFirst()) Triple(c.getString(0), c.getString(1), c.getString(2)) else null } ?: return@synchronized false
-            if (remoteId.isBlank() || !expected.second.equals(verifiedSha256, true)) return@synchronized false
+            val expected = db.rawQuery("SELECT name,sha256,destination,metadata FROM working_datasets WHERE stable_id=? AND status IN ('pending_archive','retry')", arrayOf(id)).use { c ->
+                if (!c.moveToFirst()) null else JSONObject()
+                    .put("name", c.getString(0)).put("sha256", c.getString(1)).put("destination", c.getString(2))
+                    .put("metadata", c.getString(3).ifBlank { "{}" })
+            } ?: return@synchronized false
+            if (remoteId.isBlank() || !expected.optString("sha256").equals(verifiedSha256, true)) return@synchronized false
             val now = System.currentTimeMillis()
-            db.insertOrThrow("archive_history", null, ContentValues().apply { put("stable_id", id); put("name", expected.first); put("destination", expected.third); put("remote_id", remoteId); put("content_sha256", verifiedSha256); put("archived_at", now); put("verified", 1) })
-            val updated = db.update("working_datasets", ContentValues().apply { put("status", "archived"); put("remote_id", remoteId); put("content", byteArrayOf()); put("last_error", "") }, "stable_id=? AND sha256=?", arrayOf(id, verifiedSha256)) == 1
+            db.insertOrThrow("archive_history", null, ContentValues().apply { put("stable_id", id); put("name", expected.optString("name")); put("destination", expected.optString("destination")); put("remote_id", remoteId); put("content_sha256", verifiedSha256); put("archived_at", now); put("verified", 1) })
+            val metadata = runCatching { JSONObject(expected.optString("metadata")) }.getOrDefault(JSONObject())
+            val retainLocal = metadata.optBoolean("retainLocal", false)
+            metadata.put("localCopyRetained", retainLocal)
+            val retentionExpiresAt = if (retainLocal) MemoryLifecyclePolicy.datasetExpiry(now) else 0L
+            if (retainLocal) metadata.put("localRetentionExpiresAt", retentionExpiresAt)
+            val values = ContentValues().apply {
+                put("status", "archived"); put("remote_id", remoteId); put("last_error", ""); put("metadata", metadata.toString())
+                if (retainLocal) put("expires_at", retentionExpiresAt) else put("content", byteArrayOf())
+            }
+            val updated = db.update("working_datasets", values, "stable_id=? AND sha256=?", arrayOf(id, verifiedSha256)) == 1
             if (updated) db.setTransactionSuccessful()
             updated
         } finally { db.endTransaction() }

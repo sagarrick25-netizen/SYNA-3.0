@@ -23,11 +23,30 @@ class PrivateModeManager(context: Context) {
     private val db = PrivateVaultDb(appContext)
     @Volatile private var active = false
     @Volatile private var expiresAt = 0L
+    @Volatile private var expiredSession = false
 
     fun isActive(now: Long = System.currentTimeMillis()): Boolean {
-        if (!active || expiresAt <= now) { disableAndClearChat(); return false }
+        if (!active) return false
+        if (expiresAt <= now) {
+            // Expiry is a terminal session boundary: mark it so the next user turn
+            // cannot silently fall through into Normal Mode and leak private text to an AI provider.
+            active = false
+            expiresAt = 0L
+            expiredSession = true
+            clearChatRecords()
+            return false
+        }
         return true
     }
+
+    /** True once after an authenticated session expires, until reported to the UI. */
+    @Synchronized fun consumeExpiredSession(): Boolean {
+        val wasExpired = expiredSession
+        expiredSession = false
+        return wasExpired
+    }
+
+    fun sessionExpiredPending(): Boolean = expiredSession
 
     /** The host must perform Android device authentication before calling this when available. */
     @Synchronized fun enable(authenticated: Boolean): Boolean {
@@ -35,12 +54,17 @@ class PrivateModeManager(context: Context) {
         if (keyguard.isDeviceSecure && !authenticated) return false
         expireChatIfNeeded()
         active = true
+        expiredSession = false
         expiresAt = System.currentTimeMillis() + MemoryLifecyclePolicy.PRIVATE_TTL_MS
         return true
     }
 
     @Synchronized fun disableAndClearChat() {
-        active = false; expiresAt = 0L
+        active = false; expiresAt = 0L; expiredSession = false
+        clearChatRecords()
+    }
+
+    private fun clearChatRecords() {
         runCatching { db.writableDatabase.delete("private_records", "kind='chat'", null) }
     }
 
@@ -92,7 +116,12 @@ class PrivateModeManager(context: Context) {
                     val plain = try { decrypt(encrypted) } finally { encrypted.fill(0) } ?: continue
                     val text = String(plain, Charsets.UTF_8); plain.fill(0)
                     val score = terms.count { it in text.lowercase() }
-                    if (query.isBlank() || score > 0) matches += score to JSONObject().put("id", c.getString(0)).put("text", text).put("createdAt", c.getLong(2))
+                    if (query.isBlank() || score > 0) matches += score to JSONObject()
+                        .put("id", c.getString(0))
+                        .put("stableId", c.getString(0))
+                        .put("text", text)
+                        .put("createdAt", c.getLong(2))
+                        .put("createdAtUtc", java.time.Instant.ofEpochMilli(c.getLong(2)).toString())
                 }
                 matches.sortedByDescending { it.first }.take(limit.coerceIn(1, 20)).forEach { out.put(it.second) }
             }
@@ -100,10 +129,43 @@ class PrivateModeManager(context: Context) {
         return out
     }
 
-    fun privateStatus(): JSONObject = JSONObject().put("active", isActive()).put("expiresAt", if (active) expiresAt else 0L)
-        .put("pendingEncryptedArchives", runCatching { db.count("private_archive_pending") }.getOrDefault(0L))
-        .put("verifiedRemoteArchives", runCatching { db.count("private_archive_ref") }.getOrDefault(0L))
-        .put("privateContentExposedInNormalMode", false)
+    /** Exact lookup by stable record id. Remote-only references return null and are fetched by the host. */
+    fun retrievePrivateById(id: String): JSONObject? {
+        if (!isActive() || id.isBlank()) return null
+        return runCatching {
+            db.readableDatabase.rawQuery(
+                "SELECT stable_id,ciphertext,created_at FROM private_records WHERE stable_id=? AND kind='private_archive_pending' LIMIT 1",
+                arrayOf(id.trim())
+            ).use { c ->
+                if (!c.moveToFirst()) return@runCatching null
+                val encrypted = c.getBlob(1)
+                val plain = try { decrypt(encrypted) } finally { encrypted.fill(0) } ?: return@runCatching null
+                val text = try { String(plain, Charsets.UTF_8) } finally { plain.fill(0) }
+                JSONObject().put("id", c.getString(0)).put("stableId", c.getString(0))
+                    .put("text", text).put("createdAt", c.getLong(2))
+                    .put("createdAtUtc", java.time.Instant.ofEpochMilli(c.getLong(2)).toString())
+            }
+        }.getOrNull()
+    }
+
+    fun isLocalPrivateRecord(id: String): Boolean = runCatching {
+        db.readableDatabase.rawQuery(
+            "SELECT 1 FROM private_records WHERE stable_id=? AND kind='private_archive_pending' LIMIT 1",
+            arrayOf(id.trim())
+        ).use { it.moveToFirst() }
+    }.getOrDefault(false)
+
+    fun privateStatus(): JSONObject {
+        val now = System.currentTimeMillis()
+        val activeNow = isActive(now)
+        return JSONObject().put("active", activeNow).put("expiresAt", if (activeNow) expiresAt else 0L)
+            .put("expiresAtUtc", if (activeNow) java.time.Instant.ofEpochMilli(expiresAt).toString() else "")
+            .put("expiresInSeconds", if (activeNow) ((expiresAt - now) / 1000L).coerceAtLeast(0L) else 0L)
+            .put("expired", expiredSession)
+            .put("pendingEncryptedArchives", runCatching { db.count("private_archive_pending") }.getOrDefault(0L))
+            .put("verifiedRemoteArchives", runCatching { db.count("private_archive_ref") }.getOrDefault(0L))
+            .put("privateContentExposedInNormalMode", false)
+    }
 
     fun pendingEncryptedArchives(limit: Int = 10): List<EncryptedPrivateRecord> = runCatching {
         buildList {

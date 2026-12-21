@@ -3,19 +3,44 @@ import { renderDiagnostics } from "./diagnostics.js";
 import { escapeHtml } from "./chat.js";
 
 const SECTIONS = [
-  { id: "memory", title: "Memory & Learning" },
-  { id: "cloud", title: "Cloud Connections" },
-  { id: "provider-config", title: "AI Provider Credentials" },
-  { id: "privacy", title: "Privacy & Private Mode" },
-  { id: "language", title: "Language" },
-  { id: "voice", title: "Voice" },
-  { id: "sound", title: "Sound & Vibration" },
-  { id: "notifications", title: "Notifications" },
-  { id: "general", title: "Profile" },
-  { id: "diagnostics", title: "Diagnostics" },
-  { id: "about", title: "About" },
-  { id: "reset", title: "Reset Application" }
+  { id: "memory", title: "Memory & Learning", icon: "memory" },
+  { id: "cloud", title: "Cloud Connections", icon: "cloud" },
+  { id: "provider-config", title: "AI Provider Credentials", icon: "key" },
+  { id: "privacy", title: "Privacy & Private Mode", icon: "shield" },
+  { id: "language", title: "Language", icon: "globe" },
+  { id: "voice", title: "Voice", icon: "mic" },
+  { id: "sound", title: "Sound & Vibration", icon: "volume" },
+  { id: "notifications", title: "Notifications", icon: "bell" },
+  { id: "general", title: "Profile", icon: "user" },
+  { id: "diagnostics", title: "Diagnostics", icon: "activity" },
+  { id: "about", title: "About", icon: "info" },
+  { id: "reset", title: "Reset Application", icon: "trash" }
 ];
+
+const ICON_PATHS = {
+  memory: '<path d="M12 4a4 4 0 0 0-4 4v1a3 3 0 0 0 0 6v1a4 4 0 0 0 8 0v-1a3 3 0 0 0 0-6V8a4 4 0 0 0-4-4Z"/><path d="M12 4v16M8 9h4M12 14h4"/>',
+  cloud: '<path d="M7 18a4 4 0 0 1-.5-7.97A6 6 0 0 1 18 9.5a4.5 4.5 0 0 1 .5 8.5H7Z"/>',
+  key: '<circle cx="8" cy="14" r="3"/><path d="M10.5 12 19 3.5M15.5 7l2.5 2.5M12.5 10l2 2"/>',
+  shield: '<path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>',
+  volume: '<path d="M4 9v6h4l5 4V5L8 9H4Z"/><path d="M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/>',
+  bell: '<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4l2-2Z"/><path d="M10 21h4"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  activity: '<path d="M3 12h4l2.5-7 5 14 2.5-7h4"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
+  chevron: '<path d="m9 5 7 7-7 7"/>',
+  back: '<path d="m15 5-7 7 7 7"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  lock: '<rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  unlock: '<rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 7.5-2"/>'
+};
+
+function iconSvg(name, extraClass = "") {
+  const paths = ICON_PATHS[name] || ICON_PATHS.info;
+  return `<svg class="ui-icon ${extraClass}" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+}
 
 export class SettingsController {
   constructor(bridge, onSettingsSaved, onResetApp) {
@@ -59,8 +84,8 @@ export class SettingsController {
 
     this.navEl.innerHTML = SECTIONS.map((s) => `
       <button class="settings-nav-item" data-sec="${s.id}">
-        <span>${s.title}</span>
-        <span class="chevron">›</span>
+        <span class="settings-nav-label">${iconSvg(s.icon)}<span>${s.title}</span></span>
+        <span class="chevron">${iconSvg("chevron")}</span>
       </button>
     `).join("");
 
@@ -207,40 +232,197 @@ export class SettingsController {
         const learningStatus = JSON.parse(this.bridge.getLearningEngineStatus());
         const learningHistory = JSON.parse(this.bridge.getLearningHistory());
         const temporaryItems = JSON.parse(this.bridge.getTemporaryMemories());
+
+        const factCard = (f) => `<div class="mem-item"><div class="mem-head"><strong>${escapeHtml(f.category)} · ${escapeHtml(f.key)}</strong><div class="mem-actions compact"><button class="mini-btn edit-fact" data-key="${escapeHtml(f.key)}">Edit</button><button class="mini-btn danger delete-fact" data-key="${escapeHtml(f.key)}">Delete</button></div></div><div class="mem-val multiline-value">${escapeHtml(f.value)}</div><div class="control-sub">ID ${escapeHtml(f.stableId || "—")} · ${escapeHtml(f.sourceType || "unknown")}${f.sourceRef ? ` · ref ${escapeHtml(f.sourceRef)}` : ""} · confidence ${Math.round(Number(f.confidence || 0) * 100)}% · ${escapeHtml(f.verificationStatus || "unverified")} · ${f.indexed ? "indexed" : "not indexed"} · ${new Date(Number(f.updatedAt || 0)).toLocaleString()}</div></div>`;
+
+        const datasetPolicy = (d) => {
+          try { return JSON.parse(d.metadata || "{}"); } catch { return {}; }
+        };
+
         this.detailEl.innerHTML = `
-          <div class="mem-item"><strong>Learning Engine · ${escapeHtml(learningStatus.state || "unknown")}</strong><div class="mem-val">${escapeHtml(learningStatus.description || "Learning status is unavailable.")}</div><div class="control-sub">${Number(learningStatus.permanentRecords || 0)} permanent records · ${Number(learningStatus.pendingReviewCandidates || 0)} candidates awaiting approval · ${Number(learningStatus.indexedRecords || 0)} indexed records</div></div>
-          <div class="mem-item">
-            <strong>Permanent Learning Memory</strong>
-            <div class="mem-val">${usedMb} MB used of ${budgetMb} MB, including SQLite sidecars and local indexes. Permanent facts are separate from chat deletion. Vector search is rebuildable from source records.</div>
-            <label>Storage budget (10–512 MB)</label>
-            <input id="s-memory-budget" type="number" min="10" max="512" value="${budgetMb}" />
-            <button id="s-memory-budget-save" class="mini-btn">Save Storage Budget</button>
+          <div class="settings-hero">
+            <div class="settings-hero-title">${iconSvg("memory")} Memory &amp; Learning</div>
+            <div class="settings-hero-sub">Three separate stores: Permanent Learning Memory (local SQLite), Learning Review Inbox (local pending candidates), and Cloud Dataset Storage (Google Drive archive). Free-only AI routing and private vault content remain separate.</div>
           </div>
-          <div class="mem-actions">
-            <button id="memory-backup-export" class="primary-btn">Export Complete Backup</button>
-            <button id="memory-backup-import" class="mini-btn">Restore Backup</button>
-            <button id="dataset-import" class="mini-btn">Import Working Dataset</button>
+
+          <div class="settings-subsection">
+            <div class="section-label">Permanent Learning Memory</div>
+            <div class="mem-item">
+              <strong>Local SQLite source of truth · ${escapeHtml(learningStatus.state || "unknown")}</strong>
+              <div class="mem-val">${escapeHtml(learningStatus.description || "Learning status is unavailable.")}</div>
+              <div class="control-sub">${usedMb} MB used of ${budgetMb} MB, including SQLite sidecars and local indexes · ${Number(learningStatus.permanentRecords || 0)} permanent records · ${Number(learningStatus.indexedRecords || 0)} indexed records. Each record has a stable UUID, provenance and vector/FTS index status.</div>
+              <label>Storage budget (10–512 MB)</label>
+              <input id="s-memory-budget" type="number" min="10" max="512" value="${budgetMb}" />
+              <button id="s-memory-budget-save" class="mini-btn">Save Storage Budget</button>
+            </div>
+            <div class="mem-item settings-card">
+              <strong>Permanent memory editor</strong>
+              <div class="mem-val">Write or edit a long-lived memory in the multiline editor. Saving creates/updates a single SQLite record with a stable UUID and re-indexes it for search.</div>
+              <label>Category</label><input id="memory-editor-category" type="text" value="user" placeholder="user" />
+              <label>Memory key</label><input id="memory-editor-key" type="text" placeholder="unique_key" />
+              <label>Memory content</label><textarea id="managed-memory-editor" class="memory-editor" rows="5" placeholder="Write the permanent fact or knowledge to remember..."></textarea>
+              <label>Importance (1–10)</label><input id="memory-editor-importance" type="number" min="1" max="10" value="6" />
+              <div class="mem-actions">
+                <button id="memory-editor-save" class="primary-btn">Save Permanent Memory</button>
+                <button id="memory-editor-clear" class="mini-btn">Clear Editor</button>
+              </div>
+            </div>
+            <div class="mem-actions">
+              <button id="memory-backup-export" class="primary-btn">Export Complete Backup</button>
+              <button id="memory-backup-import" class="mini-btn">Restore Backup</button>
+            </div>
+            <label>Search Permanent Learning Memory</label>
+            <input id="managed-memory-search" placeholder="Search saved knowledge by key, category or content" />
+            <div id="managed-memory-facts" class="memory-list">${facts.map(factCard).join("") || `<div class="diag-empty">No permanent facts saved.</div>`}</div>
           </div>
-          <label>Search permanent facts</label><input id="managed-memory-search" placeholder="Search saved knowledge" />
-          <div id="managed-memory-facts" class="memory-list">${facts.map((f) => `<div class="mem-item"><div class="mem-head"><strong>${escapeHtml(f.category)} · ${escapeHtml(f.key)}</strong><button class="mini-btn edit-fact" data-key="${escapeHtml(f.key)}">Edit</button><button class="mini-btn danger delete-fact" data-key="${escapeHtml(f.key)}">Delete</button></div><div class="mem-val">${escapeHtml(f.value)}</div><div class="control-sub">${escapeHtml(f.sourceType)} · confidence ${Math.round(Number(f.confidence || 0) * 100)}% · ${new Date(Number(f.updatedAt || 0)).toLocaleString()}</div></div>`).join("") || `<div class="diag-empty">No permanent facts saved.</div>`}</div>
-          <div class="section-label">Learning review queue (${review.length})</div>
-          <div id="learning-review" class="memory-list">${review.map((r) => `<div class="mem-item"><strong>${escapeHtml(r.category)} · ${escapeHtml(r.key)}</strong><div class="mem-val">${escapeHtml(r.value)}</div><div class="control-sub">Candidate only · ${Math.round(Number(r.confidence || 0) * 100)}% confidence · ${new Date(Number(r.createdAt || 0)).toLocaleString()}</div><div class="mem-actions"><button class="mini-btn approve-review" data-id="${escapeHtml(r.stableId)}">Approve</button><button class="mini-btn edit-review" data-id="${escapeHtml(r.stableId)}">Edit &amp; Approve</button><button class="mini-btn danger reject-review" data-id="${escapeHtml(r.stableId)}">Reject</button></div></div>`).join("") || `<div class="diag-empty">No information is waiting for review.</div>`}</div>
-          <div class="section-label">Imported working datasets · seven-day archive</div>
-          <div class="memory-list">${datasets.map((d) => `<div class="mem-item"><strong>${escapeHtml(d.name)}</strong><div class="mem-val">${escapeHtml(d.status)} · ${d.status === "archived" ? "Archived" : `${Number(d.remainingDays)} day(s) until archive`}</div><div class="control-sub">Saved ${new Date(Number(d.createdAt)).toLocaleString()} · destination ${escapeHtml(d.destination)}${d.remoteId ? ` · verified reference ${escapeHtml(d.remoteId)}` : ""}${d.lastError ? ` · retry: ${escapeHtml(d.lastError)}` : ""}</div></div>`).join("") || `<div class="diag-empty">No imported datasets.</div>`}</div>
-          <div class="section-label">Verified archive history</div><div class="memory-list">${archives.map((a) => `<div class="mem-item"><strong>${escapeHtml(a.name)}</strong><div class="mem-val">${a.verified ? "Archived · remote content verified" : "Verification unknown"}</div><div class="control-sub">${new Date(Number(a.archivedAt)).toLocaleString()} · ${escapeHtml(a.destination)} · ${escapeHtml(a.remoteId)}</div>${a.verified && String(a.remoteId).startsWith("drive:") ? `<button class="mini-btn learn-cloud-archive" data-remote="${escapeHtml(a.remoteId)}">Retrieve and review knowledge</button>` : ""}</div>`).join("") || `<div class="diag-empty">No verified archives yet.</div>`}</div>
-          <div class="section-label">Temporary remembered items · 30-day default; expiry preserved in backup</div><div class="memory-list">${temporaryItems.map((t) => `<div class="mem-item"><strong>${escapeHtml(t.key)}</strong><div class="mem-val">${escapeHtml(t.value)}</div><div class="control-sub">Expires ${new Date(Number(t.expiresAt)).toLocaleString()}</div><button class="mini-btn danger delete-temp-memory" data-id="${escapeHtml(t.stableId)}">Delete</button></div>`).join("") || `<div class="diag-empty">No active temporary items.</div>`}</div>
-          <div class="section-label">Learning history</div><div class="memory-list">${learningHistory.map((h) => `<div class="mem-item"><strong>${escapeHtml(h.sourceType)} · ${escapeHtml(h.status)}</strong><div class="mem-val">${Number(h.candidateCount || 0)} candidate(s) · ${Number(h.skippedCount || 0)} skipped</div><div class="control-sub">${new Date(Number(h.updatedAt || 0)).toLocaleString()} · ${escapeHtml(h.sourceRef || "source reference unavailable")}</div></div>`).join("") || `<div class="diag-empty">No learning operations recorded.</div>`}</div>
-          <div class="mem-item"><strong>Retrieval cache</strong><div class="mem-val">${Number(cache.entries || 0)} local item(s). Cache expires after three days and deleting it never removes the source archive. Expired cache is cleared before use.</div></div>
-          <div class="memory-list">${cacheEntries.map((c) => `<div class="mem-item"><strong>Source ${escapeHtml(c.sourceDataset || "unspecified")}</strong><div class="mem-val">${Number(c.remainingDays)} day(s) remaining · expires ${new Date(Number(c.expiresAt)).toLocaleString()}</div><div class="control-sub">${Number(c.sizeBytes)} bytes · ${Number(c.accessCount)} access(es)</div></div>`).join("") || `<div class="diag-empty">No active retrieval cache entries.</div>`}</div>
+
+          <div class="settings-subsection">
+            <div class="section-label">Learning Review Inbox · ${review.length} pending</div>
+            <div class="mem-val section-note">AI-generated and cloud-extracted candidates never become permanent automatically. Approve, edit and approve, or reject each item. Duplicate and conflict checks are shown before you approve.</div>
+            <div id="learning-review" class="memory-list">${review.map((r) => {
+              const duplicate = r.hasConflict
+                ? `<div class="review-alert conflict">Conflict: permanent memory “${escapeHtml(r.key)}” currently stores “${escapeHtml(r.existingValue ?? "")}”. Approving will update and mark this as a user correction.</div>`
+                : (r.duplicateType === "same_key_same_value"
+                  ? `<div class="review-alert">Duplicate: an identical value already exists for this key. Approving updates its provenance without creating another record.</div>`
+                  : (r.duplicateType === "same_value_other_key"
+                    ? `<div class="review-alert">Same value already stored under key “${escapeHtml(r.existingValueKey ?? "")}”.</div>`
+                    : ""));
+              return `<div class="mem-item"><div class="mem-head"><strong>${escapeHtml(r.category)} · ${escapeHtml(r.key)}</strong></div>${duplicate}<label>Edit before approval</label><textarea class="review-value" data-id="${escapeHtml(r.stableId)}" rows="3">${escapeHtml(r.value)}</textarea><div class="control-sub">Candidate only · ${escapeHtml(r.sourceType || "unknown")}${r.sourceRef ? ` · ref ${escapeHtml(r.sourceRef)}` : ""} · ${Math.round(Number(r.confidence || 0) * 100)}% confidence · ${escapeHtml(r.candidateType || "candidate")} · ID ${escapeHtml(r.stableId)} · ${new Date(Number(r.createdAt || 0)).toLocaleString()}</div><div class="mem-actions"><button class="mini-btn approve-review" data-id="${escapeHtml(r.stableId)}">Approve / Save Edit</button><button class="mini-btn danger reject-review" data-id="${escapeHtml(r.stableId)}">Reject</button></div></div>`;
+            }).join("") || `<div class="diag-empty">No information is waiting for review.</div>`}</div>
+          </div>
+
+          <div class="settings-subsection">
+            <div class="section-label">Cloud Dataset Storage · Google Drive archive</div>
+            <div class="mem-item settings-card">
+              <strong>Normal Mode dataset editor</strong>
+              <div class="mem-val">Datasets created or imported here use a unique ID, are archived to the dedicated SYNA folder in Google Drive, and are accepted only after remote SHA-256 readback verification. Injection into Permanent Learning Memory is an explicit choice. A retained local copy expires after 7 days.</div>
+              <label>Dataset name</label>
+              <input id="dataset-editor-name" type="text" placeholder="e.g. Project notes" />
+              <label>Dataset content (multiline)</label>
+              <textarea id="dataset-editor-content" class="memory-editor" rows="5" placeholder="Paste dataset text here..."></textarea>
+              <label class="checkbox-row">
+                <input id="dataset-allow-injection" type="checkbox" checked />
+                <span>Inject dataset chunks into Permanent Learning Memory when saved</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="dataset-retain-local" type="checkbox" />
+                <span>Retain local dataset copy for 7 days after verified Drive archive</span>
+              </label>
+              <div class="mem-actions">
+                <button id="dataset-editor-save" class="primary-btn">Save Dataset</button>
+                <button id="dataset-import" class="mini-btn">Import File / Image</button>
+              </div>
+            </div>
+            <div class="memory-list">${datasets.map((d) => {
+              const meta = datasetPolicy(d);
+              const localCopyAvailable = d.status !== "archived" || Number(d.sizeBytes || 0) > 0;
+              return `<div class="mem-item"><div class="mem-head"><strong>${escapeHtml(d.name)}</strong><span class="status-pill ${d.status === "archived" ? "ok" : ""}">${escapeHtml(d.status)}</span></div><div class="mem-val">${d.status === "archived" ? "Archived after remote verification" : `${Number(d.remainingDays)} day(s) until archive attempt`} · SHA-256 ${escapeHtml(String(d.sha256 || "").slice(0, 16))}…</div><div class="control-sub">ID ${escapeHtml(d.id)} · ${Number(d.sizeBytes || 0).toLocaleString()} bytes local · saved ${new Date(Number(d.createdAt)).toLocaleString()} · destination ${escapeHtml(d.destination)}${d.remoteId ? ` · verified reference ${escapeHtml(d.remoteId)}` : ""}${d.lastError ? ` · retry: ${escapeHtml(d.lastError)}` : ""}</div><div class="control-sub">Injection: ${meta.allowInjection === false ? "off" : "on"} · Local retention: ${meta.retainLocal ? `retained until ${meta.localRetentionExpiresAt ? new Date(Number(meta.localRetentionExpiresAt)).toLocaleString() : "7-day expiry"}` : "cleared after verified archive"}${meta.localCopyExpired ? " (local copy expired)" : ""}${meta.retainLocalUnavailable ? " (local copy was already cleared)" : ""}</div><div class="mem-actions"><label class="checkbox-row"><input class="dataset-policy-injection" data-id="${escapeHtml(d.id)}" type="checkbox" ${meta.allowInjection !== false ? "checked" : ""}/><span>Inject</span></label><label class="checkbox-row"><input class="dataset-policy-retention" data-id="${escapeHtml(d.id)}" type="checkbox" ${meta.retainLocal ? "checked" : ""} ${localCopyAvailable ? "" : "disabled"}/><span>Retain local 7 days${localCopyAvailable ? "" : " (unavailable)"}</span></label><button class="mini-btn update-dataset-policy" data-id="${escapeHtml(d.id)}">Update Policy</button></div></div>`;
+            }).join("") || `<div class="diag-empty">No working datasets yet.</div>`}</div>
+          </div>
+
+          <div class="settings-subsection">
+            <div class="section-label">Verified archive history</div>
+            <div class="memory-list">${archives.map((a) => `<div class="mem-item"><strong>${escapeHtml(a.name)}</strong><div class="mem-val">${a.verified ? "Archived · remote content verified" : "Verification unknown"}</div><div class="control-sub">${new Date(Number(a.archivedAt)).toLocaleString()} · ${escapeHtml(a.destination)} · ${escapeHtml(a.remoteId)}</div>${a.verified && String(a.remoteId).startsWith("drive:") ? `<button class="mini-btn learn-cloud-archive" data-remote="${escapeHtml(a.remoteId)}">Retrieve and review knowledge</button>` : ""}</div>`).join("") || `<div class="diag-empty">No verified archives yet.</div>`}</div>
+          </div>
+
+          <div class="settings-subsection">
+            <div class="section-label">Temporary remembered items · 30-day default; expiry preserved in backup</div>
+            <div class="memory-list">${temporaryItems.map((t) => `<div class="mem-item"><strong>${escapeHtml(t.key)}</strong><div class="mem-val">${escapeHtml(t.value)}</div><div class="control-sub">Expires ${new Date(Number(t.expiresAt)).toLocaleString()}</div><button class="mini-btn danger delete-temp-memory" data-id="${escapeHtml(t.stableId)}">Delete</button></div>`).join("") || `<div class="diag-empty">No active temporary items.</div>`}</div>
+          </div>
+
+          <div class="settings-subsection">
+            <div class="section-label">Learning history</div>
+            <div class="memory-list">${learningHistory.map((h) => `<div class="mem-item"><strong>${escapeHtml(h.sourceType)} · ${escapeHtml(h.status)}</strong><div class="mem-val">${Number(h.candidateCount || 0)} candidate(s) · ${Number(h.skippedCount || 0)} skipped</div><div class="control-sub">${new Date(Number(h.updatedAt || 0)).toLocaleString()} · ${escapeHtml(h.sourceRef || "source reference unavailable")}</div></div>`).join("") || `<div class="diag-empty">No learning operations recorded.</div>`}</div>
+          </div>
+
+          <div class="settings-subsection">
+            <div class="section-label">Retrieval cache · 3-day expiry</div>
+            <div class="mem-item"><strong>${Number(cache.entries || 0)} local cache item(s)</strong><div class="mem-val">Cache expires after three days and deleting it never removes the source archive. Expired cache is cleared before use.</div></div>
+            <div class="memory-list">${cacheEntries.map((c) => `<div class="mem-item"><strong>Source ${escapeHtml(c.sourceDataset || "unspecified")}</strong><div class="mem-val">${Number(c.remainingDays)} day(s) remaining · expires ${new Date(Number(c.expiresAt)).toLocaleString()}</div><div class="control-sub">${Number(c.sizeBytes)} bytes · ${Number(c.accessCount)} access(es)</div></div>`).join("") || `<div class="diag-empty">No active retrieval cache entries.</div>`}</div>
+          </div>
           <div id="backup-export-status"></div>
           <div id="backup-restore-preview" class="hidden"></div>
         `;
+
+        const renderFactList = (filter = "") => {
+          const target = this.detailEl.querySelector("#managed-memory-facts");
+          if (!target) return;
+          const term = filter.trim().toLowerCase();
+          const filtered = term
+            ? facts.filter((f) => `${f.category || ""} ${f.key || ""} ${f.value || ""} ${f.sourceType || ""} ${f.stableId || ""}`.toLowerCase().includes(term))
+            : facts;
+          target.innerHTML = filtered.map(factCard).join("") || `<div class="diag-empty">${term ? "No permanent facts match this search." : "No permanent facts saved."}</div>`;
+          bindFactButtons(target);
+        };
+        const bindFactButtons = (scope) => {
+          scope.querySelectorAll(".delete-fact").forEach((button) => button.onclick = () => {
+            if (confirm(`Delete permanent memory '${button.dataset.key}'?`)) { this.bridge.deleteMemory(button.dataset.key); this.showSection("memory"); }
+          });
+          scope.querySelectorAll(".edit-fact").forEach((button) => button.onclick = () => {
+            const fact = facts.find((item) => item.key === button.dataset.key); if (!fact) return;
+            this.detailEl.querySelector("#memory-editor-category").value = fact.category || "user";
+            this.detailEl.querySelector("#memory-editor-key").value = fact.key || "";
+            this.detailEl.querySelector("#managed-memory-editor").value = fact.value || "";
+            this.detailEl.querySelector("#memory-editor-importance").value = Number(fact.importance || 6);
+            this.detailEl.querySelector("#managed-memory-editor").focus();
+          });
+        };
+
         this.detailEl.querySelector("#s-memory-budget-save").onclick = () => {
           const requestedMb = Number(this.detailEl.querySelector("#s-memory-budget").value);
           const result = JSON.parse(this.bridge.setMemoryStorageBudgetMb(requestedMb));
           this.showToast(`Memory budget: ${(Number(result.storageBudgetBytes) / (1024 * 1024)).toFixed(0)} MB`);
         };
-        this.detailEl.querySelector("#dataset-import").onclick = () => this.bridge.requestWorkingDatasetImport();
+        this.detailEl.querySelector("#managed-memory-search").addEventListener("input", (e) => renderFactList(e.target.value));
+        bindFactButtons(this.detailEl);
+
+        this.detailEl.querySelector("#memory-editor-clear").onclick = () => {
+          this.detailEl.querySelector("#memory-editor-key").value = "";
+          this.detailEl.querySelector("#managed-memory-editor").value = "";
+          this.detailEl.querySelector("#memory-editor-category").value = "user";
+          this.detailEl.querySelector("#memory-editor-importance").value = 6;
+        };
+        this.detailEl.querySelector("#memory-editor-save").onclick = () => {
+          const key = this.detailEl.querySelector("#memory-editor-key").value.trim();
+          const value = this.detailEl.querySelector("#managed-memory-editor").value.trim();
+          const category = this.detailEl.querySelector("#memory-editor-category").value.trim() || "user";
+          const importance = Number(this.detailEl.querySelector("#memory-editor-importance").value || 6);
+          if (!key || !value) { this.showToast("Key and memory content are required"); return; }
+          const editingExisting = facts.some((item) => item.key === key);
+          const res = JSON.parse(this.bridge.saveMemory(JSON.stringify({ category, key, value, importance, sourceType: editingExisting ? "explicit_correction" : "explicit_user", sourceRef: "settings_editor", confidence: 1 })));
+          this.showToast(res.ok ? "Permanent memory saved" : (res.error || "Memory save failed"));
+          if (res.ok) this.showSection("memory");
+        };
+
+        this.detailEl.querySelector("#dataset-editor-save").onclick = () => {
+          const name = this.detailEl.querySelector("#dataset-editor-name").value.trim() || "Dataset";
+          const content = this.detailEl.querySelector("#dataset-editor-content").value.trim();
+          if (!content) { this.showToast("Dataset content is required"); return; }
+          const options = {
+            allowInjection: this.detailEl.querySelector("#dataset-allow-injection").checked,
+            retainLocal: this.detailEl.querySelector("#dataset-retain-local").checked
+          };
+          const res = JSON.parse(this.bridge.createTextDataset(name, content, JSON.stringify(options)));
+          this.showToast(res.ok ? "Dataset saved · 7-day archive queue started" : (res.error || "Dataset could not be saved"));
+          if (res.ok) this.showSection("memory");
+        };
+        this.detailEl.querySelector("#dataset-import").onclick = () => {
+          const options = {
+            allowInjection: this.detailEl.querySelector("#dataset-allow-injection").checked,
+            retainLocal: this.detailEl.querySelector("#dataset-retain-local").checked
+          };
+          this.bridge.setDatasetImportOptions(JSON.stringify(options));
+          this.bridge.requestWorkingDatasetImport();
+        };
+        this.detailEl.querySelectorAll(".update-dataset-policy").forEach((button) => button.onclick = () => {
+          const id = button.dataset.id;
+          const injection = this.detailEl.querySelector(`.dataset-policy-injection[data-id="${CSS.escape(id)}"]`)?.checked ?? false;
+          const retention = this.detailEl.querySelector(`.dataset-policy-retention[data-id="${CSS.escape(id)}"]`)?.checked ?? false;
+          const res = JSON.parse(this.bridge.updateDatasetPolicy(id, JSON.stringify({ allowInjection: injection, retainLocal: retention })));
+          const injected = res.injection && res.injection.permanentRecords != null ? ` · ${Number(res.injection.permanentRecords)} record(s) injected` : (res.injection?.unavailable ? ` · ${res.injection.unavailable}` : "");
+          this.showToast(res.ok ? `Dataset policy updated${injected}` : (res.error || "Dataset policy could not be updated"));
+          if (res.ok) this.showSection("memory");
+        });
         this.detailEl.querySelectorAll(".learn-cloud-archive").forEach((button) => button.onclick = () => this.bridge.learnVerifiedDriveArchive(button.dataset.remote));
         this.detailEl.querySelectorAll(".delete-temp-memory").forEach((button) => button.onclick = () => { this.bridge.deleteTemporaryMemory(button.dataset.id); this.showSection("memory"); });
         this.detailEl.querySelector("#memory-backup-export").onclick = () => {
@@ -251,23 +433,21 @@ export class SettingsController {
           const phrase = window.prompt("If the selected backup is encrypted, enter its passphrase. For an unencrypted backup leave this blank:") || "";
           this.bridge.requestMemoryBackupImport(phrase);
         };
-        this.detailEl.querySelectorAll(".delete-fact").forEach((button) => button.onclick = () => {
-          if (confirm(`Delete permanent memory '${button.dataset.key}'?`)) { this.bridge.deleteMemory(button.dataset.key); this.showSection("memory"); }
-        });
-        this.detailEl.querySelectorAll(".edit-fact").forEach((button) => button.onclick = () => {
-          const fact = facts.find((item) => item.key === button.dataset.key); if (!fact) return;
-          const value = prompt("Edit memory value:", fact.value); if (value == null || !value.trim()) return;
-          this.bridge.saveMemory(JSON.stringify({ category: fact.category, key: fact.key, value: value.trim(), importance: fact.importance, pinned: fact.pinned, sourceType: "explicit_user", sourceRef: fact.sourceRef, confidence: 1 })); this.showSection("memory");
-        });
-        this.detailEl.querySelectorAll(".approve-review,.reject-review,.edit-review").forEach((button) => button.onclick = () => {
+        this.detailEl.querySelectorAll(".approve-review,.reject-review").forEach((button) => button.onclick = () => {
           const item = review.find((row) => row.stableId === button.dataset.id); if (!item) return;
-          let payload = { stableId: item.stableId, action: button.classList.contains("reject-review") ? "reject" : "approve" };
-          if (button.classList.contains("edit-review")) {
-            const edited = prompt("Review and edit candidate value:", item.value); if (edited == null) return;
-            payload = { ...payload, category: item.category, key: item.key, value: edited };
+          const isReject = button.classList.contains("reject-review");
+          const payload = { stableId: item.stableId, action: isReject ? "reject" : "approve" };
+          if (!isReject) {
+            const edited = this.detailEl.querySelector(`.review-value[data-id="${CSS.escape(item.stableId)}"]`)?.value.trim() || "";
+            if (!edited) { this.showToast("Candidate value cannot be empty"); return; }
+            if (edited !== item.value && !confirm("Save this edited candidate to Permanent Learning Memory?")) return;
+            payload.category = item.category;
+            payload.key = item.key;
+            payload.value = edited;
           }
           const result = JSON.parse(this.bridge.reviewMemoryCandidate(JSON.stringify(payload)));
-          this.showToast(result.ok ? "Review saved" : (result.error || "Review failed")); this.showSection("memory");
+          this.showToast(result.ok ? (isReject ? "Candidate rejected" : "Candidate approved and saved") : (result.error || "Review failed"));
+          this.showSection("memory");
         });
         break;
       }
@@ -275,7 +455,31 @@ export class SettingsController {
       case "cloud": {
         const cloud = JSON.parse(this.bridge.getCloudConnectionStatus());
         const accounts = cloud.googleDriveAccounts || [];
-        this.detailEl.innerHTML = `<div class="mem-item"><strong>Google Drive — Normal Mode archives</strong><div class="mem-val">Two separately authorized accounts are checked in sequence. Android Google Identity Services handles account authorization and access-token refresh. A working dataset stays local until upload and remote SHA-256 readback are verified. Quota uses the live account storageQuota field plus a 50 MiB safety buffer.</div>${accounts.map((a) => `<div class="control-box"><div><div class="control-title">Account ${a.account}</div><div class="control-sub">${a.connected ? "Authorized" : "Not Connected"}</div></div><button class="mini-btn connect-drive" data-account="${a.account}">${a.connected ? "Reconnect" : "Connect"}</button></div>`).join("")}</div><div class="mem-item"><strong>pCloud — encrypted private archive</strong><div class="mem-val">${cloud.pcloudConnected ? "Authorized" : "Not Connected"}. Private payloads are encrypted locally before upload; no plaintext private record is sent. Upload is shown archived only after remote readback verification.</div><button id="connect-pcloud" class="mini-btn">${cloud.pcloudConnected ? "Reconnect pCloud" : "Connect pCloud"}</button></div><div class="control-sub">Google authorization uses the app package/signing-certificate OAuth client configured in Google Cloud. pCloud client ID: ${cloud.oauthClientIdsConfigured?.pcloud ? "configured" : "not configured"}. OAuth tokens stay in Keystore-backed encrypted storage.</div>`;
+        const driveConnected = accounts.filter((a) => a.connected).length;
+        this.detailEl.innerHTML = `
+          <div class="settings-hero">
+            <div class="settings-hero-title">${iconSvg("cloud")} Cloud Connections</div>
+            <div class="settings-hero-sub">Google Drive accounts and pCloud are independent services with separate authorization, tokens and status. A connected account is never implied for the other provider.</div>
+          </div>
+          <div class="settings-subsection">
+            <div class="section-label">Google Drive · Normal Mode datasets (${driveConnected}/${accounts.length} authorized)</div>
+            <div class="mem-item settings-card">
+              <strong>${iconSvg("cloud")} Dedicated SYNA folder &amp; versioned manifest</strong>
+              <div class="mem-val">Normal Mode working datasets are uploaded only into the dedicated <code>SYNA</code> folder in the selected account and recorded in the versioned <code>syna-manifest.json</code>. Each dataset uses a unique UUID; upload is accepted only after remote SHA-256 readback matches, and retries are idempotent by dataset UUID. Quota uses the live account storageQuota field plus a 50 MiB safety buffer. Accounts are tried in order 1 → 2 for rotation when quota or authorization is unavailable.</div>
+              <div class="control-sub">Private Mode vault content is never sent to Google Drive. Dataset injection into Permanent Learning Memory is chosen per dataset in Memory &amp; Learning.</div>
+            </div>
+            ${accounts.map((a) => `<div class="control-box settings-card"><div><div class="control-title">${iconSvg("cloud")} Drive Account ${a.account}</div><div class="control-sub">${a.connected ? "Authorized · token held in Keystore-backed storage" : "Not Connected · authorization required"}</div></div><button class="mini-btn connect-drive" data-account="${a.account}">${a.connected ? "Reconnect" : "Connect"}</button></div>`).join("")}
+          </div>
+          <div class="settings-subsection">
+            <div class="section-label">pCloud · encrypted Private Mode archive</div>
+            <div class="mem-item settings-card">
+              <strong>${iconSvg("lock")} Encrypted before upload</strong>
+              <div class="mem-val">${cloud.pcloudConnected ? "Authorized · pCloud archive is available for Private Mode." : "Not Connected · Private Mode notes remain in the separate encrypted local retry store until pCloud authorization and verified upload succeed."} Private payloads are AES-GCM encrypted on this device before upload; no plaintext private record is sent. An item is shown as archived only after remote readback verification.</div>
+              <div class="control-sub">pCloud client ID: ${cloud.oauthClientIdsConfigured?.pcloud ? "configured" : "not configured"}. Google Drive authorization uses the app package/signing-certificate OAuth client configured in Google Cloud. Tokens stay in Keystore-backed encrypted storage and are never displayed.</div>
+              <button id="connect-pcloud" class="mini-btn">${cloud.pcloudConnected ? "Reconnect pCloud" : "Connect pCloud"}</button>
+            </div>
+          </div>
+        `;
         this.detailEl.querySelectorAll(".connect-drive").forEach((button) => button.onclick = () => this.bridge.connectCloudAccount("google_drive", Number(button.dataset.account)));
         this.detailEl.querySelector("#connect-pcloud").onclick = () => this.bridge.connectCloudAccount("pcloud", 1);
         break;
@@ -365,7 +569,7 @@ export class SettingsController {
       case "about":
         this.detailEl.innerHTML = `
           <div class="mem-item">
-            <strong>SYNA 3.1 Personal AI Assistant</strong>
+            <strong>SYNA 3.2 Personal AI Assistant</strong>
             <div class="mem-val">
               Version: ${JSON.parse(this.bridge.getUpdateHistory()).version} (code ${JSON.parse(this.bridge.getUpdateHistory()).versionCode})<br/>
               Package: com.syna.assistant<br/>
@@ -421,20 +625,20 @@ export class SettingsController {
       ? new Date(Number(status.importedAt)).toLocaleString()
       : "";
     const headline = locked
-      ? `🔒 Configuration Locked`
-      : (fileName ? `Unlocked (previous import: ${escapeHtml(fileName)})` : "Not imported");
+      ? `<span class="status-pill locked">${iconSvg("lock")} Configuration Locked</span>`
+      : `<span class="status-pill">${iconSvg("unlock")} ${fileName ? `Unlocked (previous import: ${escapeHtml(fileName)})` : "Not imported"}</span>`;
     const statusLine = locked ? "Imported successfully" : (fileName ? "Imported, currently unlocked" : "No configuration imported");
 
     this.detailEl.innerHTML = `
-      <div class="control-box">
+      <div class="control-box settings-card">
         <div>
-          <div class="control-title">ENV CONFIGURATION</div>
+          <div class="control-title">ENV Configuration</div>
           <div class="control-sub">Status: ${escapeHtml(statusLine)}</div>
           ${fileName ? `<div class="control-sub">File: ${escapeHtml(fileName)}</div>` : ""}
           ${importedAt ? `<div class="control-sub">Imported: ${escapeHtml(importedAt)}</div>` : ""}
           <div class="control-sub">${headline}</div>
         </div>
-        <span style="font-size:20px;">${locked ? "🔒" : "🔓"}</span>
+        <span class="provider-lock-icon">${iconSvg(locked ? "lock" : "unlock")}</span>
       </div>
       <div class="section-label">Provider configuration</div>
       ${rows}

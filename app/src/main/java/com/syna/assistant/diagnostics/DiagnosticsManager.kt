@@ -9,7 +9,7 @@ import java.io.StringWriter
 import java.util.Locale
 
 /**
- * Centralized diagnostics and structured error capture for SYNA 3.1.
+ * Centralized diagnostics and structured error capture for SYNA 3.2.
  * Groups duplicate errors using a stable fingerprint (type + message + source).
  */
 class DiagnosticsManager(context: Context) {

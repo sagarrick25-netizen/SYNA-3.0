@@ -32,6 +32,19 @@ let chatCtrl = null;
 let settingsCtrl = null;
 let orbCtrl = null;
 let pendingApprovalId = null;
+let lastErrorSignature = "";
+let lastErrorAt = 0;
+let lastUploadedDatasetId = "";
+
+function appendErrorOnce(message) {
+  const text = String(message || "").trim();
+  if (!text) return;
+  const now = Date.now();
+  if (text === lastErrorSignature && now - lastErrorAt < 4000) return;
+  lastErrorSignature = text;
+  lastErrorAt = now;
+  chatCtrl.appendMessage("error", text);
+}
 
 function init() {
   chatCtrl = new ChatController($("chat-list"));
@@ -96,7 +109,7 @@ function loadHistory() {
     const name = currentSettings.userName || "Friend";
     chatCtrl.appendMessage(
       "assistant",
-      `Namaste ${name}! Main SYNA 3.1 hoon. Aap mujhse baat kar sakte hain ya phone control karne ke liye koi bhi command de sakte hain.`
+      `Namaste ${name}! Main SYNA 3.2 hoon. Aap mujhse baat kar sakte hain ya phone control karne ke liye koi bhi command de sakte hain.`
     );
   } else {
     history.forEach((m) => chatCtrl.appendMessage(m.role, m.content, m.timestamp));
@@ -242,24 +255,36 @@ window.onProviderConfigImported = (payload) => {
 };
 window.onPrivateModeChanged = (status) => {
   const active = !!(status && status.active);
+  // Capture the previous state before toggling; the old code checked the class
+  // after removing it, so leaving Private Mode never restored the placeholder or history.
+  const wasActive = document.body.classList.contains("private-mode");
   document.body.classList.toggle("private-mode", active);
   const button = $("private-mode-btn");
   if (button) button.textContent = active ? "Leave Private" : "Private";
   if (active) {
-    $("chat-list").replaceChildren();
+    if (!wasActive) $("chat-list").replaceChildren();
     $("msg-input").placeholder = "Private Mode: local encrypted notes only";
     setStatus("Private Mode · local vault only", "idle");
-  } else if (document.body.classList.contains("private-mode") || status?.error) {
-    document.body.classList.remove("private-mode");
+  } else if (wasActive || status?.error) {
+    if (wasActive) {
+      // Private session context is cleared on exit or expiry; restore Normal Mode history.
+      $("chat-list").replaceChildren();
+      loadHistory();
+    }
     $("msg-input").placeholder = "Ask SYNA or give a command...";
-    if (!status?.error) loadHistory();
     if (status?.error && settingsCtrl) settingsCtrl.showToast(status.error);
     setStatus("Ready", "idle");
   }
 };
 window.onMemoryBackupPreview = (payload) => settingsCtrl?.showBackupPreview(payload);
 window.onMemoryBackupExport = (payload) => settingsCtrl?.showBackupExport(payload);
-window.onDatasetImported = (payload) => settingsCtrl?.showToast(payload?.ok ? `Dataset saved · ${Number(payload.learning?.permanentRecords || 0)} permanent knowledge record(s) indexed · 7-day archive timer started` : (payload?.error || "Dataset import failed"));
+window.onDatasetImported = (payload) => {
+  if (payload?.ok) lastUploadedDatasetId = String(payload.id || "");
+  settingsCtrl?.showToast(payload?.ok
+    ? `Dataset saved · ${Number(payload.learning?.permanentRecords || 0)} permanent knowledge record(s) indexed · ${payload.allowInjection === false ? "injection off" : "injection on"} · ${payload.retainLocal ? "local copy retained 7 days" : "local copy cleared after verified archive"}`
+    : (payload?.error || "Dataset import failed"));
+  if (payload?.ok && settingsCtrl?.activeSection === "memory") settingsCtrl.showSection("memory");
+};
 window.onCloudLearningResult = (payload) => settingsCtrl?.showToast(payload?.ok ? `${Number(payload.queuedCandidates || 0)} cloud knowledge candidate(s) queued for review` : (payload?.error || "Cloud archive learning failed"));
 window.onCloudAuthorization = (payload) => {
   if (settingsCtrl) {
@@ -291,7 +316,7 @@ window.onBrainError = (payload) => {
   if (requestId) chatCtrl.finishStream(requestId);
   if (requestId === activeVoiceRequestId) activeVoiceRequestId = "";
   setStatus("Ready", "idle");
-  chatCtrl.appendMessage("error", err);
+  appendErrorOnce(err);
 };
 window.onBrainCancelled = (payload) => {
   const requestId = payload && typeof payload === "object" ? payload.requestId : "";
@@ -324,7 +349,7 @@ window.onVoiceState = (state) => {
     activeVoiceRequestId = "";
     micBtn.classList.remove("active");
     setStatus("Ready", "idle");
-    chatCtrl.appendMessage("error", state.slice(6));
+    appendErrorOnce(state.slice(6));
     return;
   }
 

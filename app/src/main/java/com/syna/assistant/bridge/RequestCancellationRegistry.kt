@@ -22,14 +22,12 @@ class RequestCancellationRegistry(private val maxRemembered: Int = 512) {
     private val states = LinkedHashMap<String, State>()
     private val order = ArrayDeque<String>()
 
-    /** Register a new request. Returns false when this id was already cancelled. */
+    /** Register a new request. Returns false unless this id has never been used before. */
     fun register(requestId: String): Boolean {
         if (requestId.isBlank()) return false
         synchronized(lock) {
             when (states[requestId]) {
-                State.CANCELLED -> return false
-                State.ACTIVE -> return true
-                State.COMPLETED -> return false
+                State.CANCELLED, State.COMPLETED, State.ACTIVE -> return false
                 null -> Unit
             }
             states[requestId] = State.ACTIVE

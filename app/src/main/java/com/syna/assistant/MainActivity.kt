@@ -187,7 +187,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val privateAuthInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var privateAuthCancellation: android.os.CancellationSignal? = null
     private val privateAuthentication = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        privateAuthInFlight.set(false)
         if (::bridge.isInitialized && result.resultCode == RESULT_OK) bridge.setPrivateMode(true, authenticated = true)
         else emitToJs("onPrivateModeChanged", JSONObject().put("active", false).put("error", "Device authentication was cancelled.").toString())
     }
@@ -442,18 +445,93 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestPrivateModeAuthentication() {
         if (!::bridge.isInitialized || !::privateModeManager.isInitialized) return
+        // Reuse an authenticated session for its full 12-hour window instead of
+        // prompting again on every toggle or command.
+        if (privateModeManager.isActive()) {
+            emitToJs("onPrivateModeChanged", privateModeManager.privateStatus().toString())
+            return
+        }
+        if (!privateAuthInFlight.compareAndSet(false, true)) return
         val keyguard = getSystemService(KEYGUARD_SERVICE) as android.app.KeyguardManager
         if (!keyguard.isDeviceSecure) {
+            privateAuthInFlight.set(false)
             bridge.setPrivateMode(true, authenticated = false)
             emitToJs("onPrivateModeChanged", JSONObject().put("active", privateModeManager.isActive()).put("deviceAuthentication", "not_configured").toString())
             return
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            showBiometricPrompt()
+        } else {
+            launchDeviceCredential(keyguard)
+        }
+    }
+
+    private fun launchDeviceCredential(keyguard: android.app.KeyguardManager = getSystemService(KEYGUARD_SERVICE) as android.app.KeyguardManager) {
         val intent = keyguard.createConfirmDeviceCredentialIntent("Unlock Private Mode", "Authenticate to open the encrypted private vault")
         if (intent == null) {
+            privateAuthInFlight.set(false)
             emitToJs("onPrivateModeChanged", JSONObject().put("active", false).put("error", "Device authentication is unavailable.").toString())
             return
         }
-        privateAuthentication.launch(intent)
+        runCatching { privateAuthentication.launch(intent) }.onFailure {
+            privateAuthInFlight.set(false)
+            emitToJs("onPrivateModeChanged", JSONObject().put("active", false).put("error", "Device authentication could not start.").toString())
+        }
+    }
+
+    @android.annotation.SuppressLint("NewApi")
+    private fun showBiometricPrompt() {
+        val executor = androidx.core.content.ContextCompat.getMainExecutor(this)
+        val builder = android.hardware.biometrics.BiometricPrompt.Builder(this)
+            .setTitle("Unlock Private Mode")
+            .setSubtitle("Biometrics or device PIN, pattern or password")
+            .setDescription("Authenticate to open the encrypted private vault")
+            .setConfirmationRequired(false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setAllowedAuthenticators(
+                android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setDeviceCredentialAllowed(true)
+        }
+        val cancellation = android.os.CancellationSignal()
+        privateAuthCancellation = cancellation
+        val done: () -> Unit = {
+            privateAuthCancellation = null
+            privateAuthInFlight.set(false)
+        }
+        runCatching {
+            builder.build().authenticate(cancellation, executor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?) {
+                    done()
+                    if (::bridge.isInitialized) bridge.setPrivateMode(true, authenticated = true)
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                    done()
+                    val userCancelled = errorCode == android.hardware.biometrics.BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                        errorCode == android.hardware.biometrics.BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                    if (userCancelled) {
+                        emitToJs("onPrivateModeChanged", JSONObject().put("active", false).put("error", "Device authentication was cancelled.").toString())
+                    } else {
+                        // Biometrics may be unavailable or unenrolled; fall back to the
+                        // system device-credential confirmation screen.
+                        privateAuthInFlight.set(true)
+                        launchDeviceCredential()
+                    }
+                }
+
+                override fun onAuthenticationFailed() {
+                    // A single non-matching biometric attempt; the prompt remains open.
+                }
+            })
+        }.onFailure {
+            privateAuthCancellation = null
+            privateAuthInFlight.set(true)
+            launchDeviceCredential()
+        }
     }
 
     private fun startCloudAuthorization(provider: String, account: Int) {
@@ -579,6 +657,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::privateModeManager.isInitialized && !privateModeManager.isActive() && privateModeManager.consumeExpiredSession()) {
+            val payload = privateModeManager.privateStatus().put("error", "Private Mode session expired after 12 hours and its chat context was cleared.")
+            emitToJs("onPrivateModeChanged", payload.toString())
+        }
         com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this)
         if (::cloudAccountManager.isInitialized) {
             (1..2).mapNotNull { slot -> cloudAccountManager.driveAccountName(slot)?.let { slot to it } }.forEach { (slot, accountName) -> authorizeDrive(slot, accountName) }
@@ -607,6 +689,7 @@ class MainActivity : AppCompatActivity() {
         webPageReady = false
         if (::bridge.isInitialized) bridge.cancelInFlightRequests()
         if (::voiceEngine.isInitialized) voiceEngine.setHostForeground(false)
+        runCatching { privateAuthCancellation?.cancel() }
         if (::routineScheduler.isInitialized) routineScheduler.stop()
         // Detach UI delivery. The foreground session was already stopped in onPause.
         (application as? SynaApplication)?.voiceUiCallback = null

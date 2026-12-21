@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>SYNA 3.1</title>
+  <title>SYNA 3.2</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <canvas id="orb-canvas" width="160" height="160"></canvas>
         <div id="orb-fallback" class="orb hidden"></div>
       </div>
-      <h1>SYNA 3.1</h1>
+      <h1>SYNA 3.2</h1>
       <p class="subtitle">Personal Android AI Assistant with Device &amp; Notification Intelligence.</p>
       <input id="onboard-name" type="text" placeholder="Your Name (e.g. Sagar)" autocomplete="off" />
       <button id="start-btn" class="primary-btn">Initialize SYNA</button>
@@ -59,12 +59,12 @@
   <!-- Modular Settings Modal -->
   <div id="settings-modal" class="modal settings-fullscreen hidden">
     <div class="modal-card glass">
-      <div class="modal-header">
+      <div class="modal-header settings-header">
         <div class="modal-title-row">
-          <button id="settings-back-btn" class="mini-btn hidden">‹ Back</button>
-          <h2 id="settings-title">SYNA 3.1 Settings</h2>
+          <button id="settings-back-btn" class="mini-btn icon-btn hidden" aria-label="Back to settings"><svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg><span>Back</span></button>
+          <h2 id="settings-title">SYNA 3.2 Settings</h2>
         </div>
-        <button id="close-settings" class="close-btn">✕</button>
+        <button id="close-settings" class="close-btn" aria-label="Close settings"><svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
       <div class="modal-body">
         <div id="settings-nav" class="settings-nav"></div>
@@ -79,7 +79,7 @@
     <div class="modal-card glass">
       <div class="modal-header">
         <h2>Central Memory</h2>
-        <button id="close-memory" class="close-btn">✕</button>
+        <button id="close-memory" class="close-btn" aria-label="Close memory"><svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
       <div class="modal-body">
         <input id="mem-search" type="text" placeholder="Search memories..." />

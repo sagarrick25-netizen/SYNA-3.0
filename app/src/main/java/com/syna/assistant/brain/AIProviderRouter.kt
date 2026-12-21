@@ -669,7 +669,7 @@ class AIProviderRouter(
             "openrouter" -> mapOf(
                 "Authorization" to "Bearer $apiKey",
                 "HTTP-Referer" to "https://syna.assistant.local",
-                "X-Title" to "SYNA 3.1"
+                "X-Title" to "SYNA 3.2"
             )
             else -> mapOf("Authorization" to "Bearer $apiKey")
         }

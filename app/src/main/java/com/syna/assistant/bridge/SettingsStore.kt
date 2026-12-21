@@ -8,7 +8,7 @@ import com.syna.assistant.brain.QuotaManager
 import org.json.JSONObject
 
 /**
- * Persistent configuration store for SYNA 3.1 with Android Keystore-backed secret storage.
+ * Persistent configuration store for SYNA 3.2 with Android Keystore-backed secret storage.
  * Raw API keys are never serialized to JavaScript; only masked status is exposed.
  */
 class SettingsStore(context: Context) {

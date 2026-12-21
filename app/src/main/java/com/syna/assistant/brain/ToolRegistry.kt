@@ -145,7 +145,7 @@ class ToolRegistry(
                         .put("error", "Weather retrieval is not configured in this build.")
                 "get_notifications_summary" -> deviceIntelligence.notifications.getSummaryJson().put("ok", true)
                 "toggle_flashlight" -> phone.toggleFlashlight(args.optBoolean("enable", true))
-                "set_alarm" -> phone.setAlarm(args.optInt("hour", 7), args.optInt("minute", 0), args.optString("message", "SYNA 3.1"))
+                "set_alarm" -> phone.setAlarm(args.optInt("hour", 7), args.optInt("minute", 0), args.optString("message", "SYNA 3.2"))
                 "make_call" -> phone.makeCall(args.optString("phone_number"))
                 "send_sms" -> phone.sendSms(args.optString("phone_number"), args.optString("message"))
                 "open_url" -> phone.openUrl(args.optString("url"))
@@ -225,7 +225,7 @@ class ToolRegistry(
         val svc = SynaAccessibilityService.instance
             ?: return JSONObject()
                 .put("ok", false)
-                .put("error", "Accessibility Service is not enabled. Ask user to enable 'SYNA 3.1 Device Control' in Accessibility Settings.")
+                .put("error", "Accessibility Service is not enabled. Ask user to enable 'SYNA 3.2 Device Control' in Accessibility Settings.")
         svc.beginAction()
         if (isCancelled()) {
             svc.interruptActiveAction()

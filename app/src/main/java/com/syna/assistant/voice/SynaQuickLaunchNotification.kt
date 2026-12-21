@@ -22,7 +22,7 @@ object SynaQuickLaunchNotification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "SYNA 3.1 Assistant",
+                "SYNA 3.2 Assistant",
                 NotificationManager.IMPORTANCE_LOW
             )
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -35,7 +35,7 @@ object SynaQuickLaunchNotification {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle("SYNA 3.1 Active")
+            .setContentTitle("SYNA 3.2 Active")
             .setContentText("Tap to talk or control your phone")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pending)

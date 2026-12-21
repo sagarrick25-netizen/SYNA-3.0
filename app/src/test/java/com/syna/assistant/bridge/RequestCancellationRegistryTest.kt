@@ -36,6 +36,14 @@ class RequestCancellationRegistryTest {
     }
 
     @Test
+    fun `an active request id cannot be registered twice`() {
+        val registry = RequestCancellationRegistry()
+        assertTrue(registry.register("req-active"))
+        assertFalse(registry.register("req-active"))
+        assertEquals(listOf("req-active"), registry.activeIds())
+    }
+
+    @Test
     fun `finishing a normal request only blocks reuse after completion`() {
         val registry = RequestCancellationRegistry()
         assertTrue(registry.register("req-4"))

@@ -10,6 +10,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -100,7 +101,7 @@ class CloudAccountManager(context: Context, private val secure: SecureStorage) {
 
 /** Uploads Normal Mode datasets only; retains local originals until a full remote SHA-256 readback succeeds. */
 class CloudArchiveService(private val accounts: CloudAccountManager, private val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).build()) {
-    data class VerifiedArchive(val remoteId: String, val sha256: String, val account: Int)
+    data class VerifiedArchive(val remoteId: String, val sha256: String, val account: Int, val manifestVersion: Int = 0)
     data class RetrievedDataset(val datasetId: String, val name: String, val mimeType: String, val sourceReference: String, val content: ByteArray)
 
     fun archiveDataset(dataset: CentralMemory.DatasetToArchive, safetyBufferBytes: Long = 50L * 1024 * 1024): VerifiedArchive? {
@@ -110,11 +111,25 @@ class CloudArchiveService(private val accounts: CloudAccountManager, private val
             val token = runCatching { accounts.driveAccessToken(account) }.getOrNull() ?: continue
             val quota = driveQuota(token) ?: continue
             if (quota.limit > 0 && quota.used + dataset.content.size + safetyBufferBytes > quota.limit) continue
-            val id = uploadDrive(token, dataset, hash) ?: continue
+            val folderId = ensureSynaFolder(token) ?: continue
+            val id = upsertDriveFile(token, folderId, dataset, hash) ?: continue
             val downloaded = downloadDrive(token, id) ?: continue
             val verified = sha256(downloaded)
             downloaded.fill(0)
-            if (verified.equals(hash, true)) return VerifiedArchive("drive:$account:$id", verified, account)
+            if (!verified.equals(hash, true)) continue
+            val now = System.currentTimeMillis()
+            val entry = JSONObject()
+                .put("datasetId", dataset.id)
+                .put("name", dataset.name)
+                .put("mimeType", dataset.mimeType)
+                .put("sha256", verified)
+                .put("fileId", id)
+                .put("remoteId", "drive:$account:$id")
+                .put("account", account)
+                .put("archivedAt", now)
+                .put("archivedAtUtc", java.time.Instant.ofEpochMilli(now).toString())
+            val manifestVersion = updateManifest(token, folderId, entry) ?: continue
+            return VerifiedArchive("drive:$account:$id", verified, account, manifestVersion)
         }
         return null
     }
@@ -189,18 +204,119 @@ class CloudArchiveService(private val accounts: CloudAccountManager, private val
         return client.newCall(req).execute().use { r -> if (!r.isSuccessful) null else JSONObject(r.body?.string().orEmpty()).optJSONObject("storageQuota")?.let { DriveQuota(it.optString("usage").toLongOrNull() ?: return@let null, it.optString("limit").toLongOrNull() ?: return@let null) } }
     }
 
-    private fun uploadDrive(token: String, data: CentralMemory.DatasetToArchive, hash: String): String? {
-        val metadata = JSONObject().put("name", data.name).put("mimeType", data.mimeType).put("appProperties", JSONObject().put("synaSha256", hash).put("synaDatasetId", data.id))
+    /** Finds or creates the dedicated SYNA folder inside the authorized account's Drive root. */
+    private fun ensureSynaFolder(token: String): String? {
+        val query = "name='${DriveManifest.driveQueryLiteral(DriveManifest.FOLDER_NAME)}' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'root' in parents"
+        listDriveFileIds(token, query)?.firstOrNull()?.let { return it }
+        val metadata = JSONObject()
+            .put("name", DriveManifest.FOLDER_NAME)
+            .put("mimeType", "application/vnd.google-apps.folder")
+            .put("appProperties", JSONObject().put("synaRole", "dataset_folder"))
+        val request = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files?fields=id")
+            .header("Authorization", "Bearer $token")
+            .post(jsonBody(metadata))
+            .build()
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) null else JSONObject(response.body?.string().orEmpty()).optString("id").takeIf(String::isNotBlank)
+        }
+    }
+
+    /** Idempotent upload keyed by the dataset UUID stored in Drive appProperties. */
+    private fun upsertDriveFile(token: String, folderId: String, data: CentralMemory.DatasetToArchive, hash: String): String? {
+        val appProperties = JSONObject().put("synaSha256", hash).put("synaDatasetId", data.id)
+        val existing = listDriveFileIds(
+            token,
+            "appProperties has { key='synaDatasetId' and value='${DriveManifest.driveQueryLiteral(data.id)}' } and trashed=false and '${DriveManifest.driveQueryLiteral(folderId)}' in parents"
+        )?.firstOrNull()
+        if (existing != null) {
+            val metadata = JSONObject().put("name", data.name).put("mimeType", data.mimeType).put("appProperties", appProperties)
+            val metaRequest = Request.Builder()
+                .url("https://www.googleapis.com/drive/v3/files/${enc(existing)}?fields=id")
+                .header("Authorization", "Bearer $token").patch(jsonBody(metadata)).build()
+            val metaOk = client.newCall(metaRequest).execute().use { it.isSuccessful }
+            if (!metaOk) return null
+            val mediaRequest = Request.Builder()
+                .url("https://www.googleapis.com/upload/drive/v3/files/${enc(existing)}?uploadType=media&fields=id")
+                .header("Authorization", "Bearer $token")
+                .patch(data.content.toRequestBody("application/octet-stream".toMediaType()))
+                .build()
+            return client.newCall(mediaRequest).execute().use { response ->
+                if (!response.isSuccessful) null
+                else JSONObject(response.body?.string().orEmpty()).optString("id").takeIf(String::isNotBlank) ?: existing
+            }
+        }
+        val metadata = JSONObject()
+            .put("name", data.name)
+            .put("mimeType", data.mimeType)
+            .put("parents", JSONArray().put(folderId))
+            .put("appProperties", appProperties)
         val body = MultipartBody.Builder().setType("multipart/related".toMediaType())
             .addPart(metadata.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .addPart(data.content.toRequestBody(data.mimeType.toMediaType(), 0, data.content.size)).build()
-        val request = Request.Builder().url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id").header("Authorization", "Bearer $token").post(body).build()
-        return client.newCall(request).execute().use { if (!it.isSuccessful) null else JSONObject(it.body?.string().orEmpty()).optString("id").takeIf(String::isNotBlank) }
+            .addPart(data.content.toRequestBody("application/octet-stream".toMediaType())).build()
+        val request = Request.Builder()
+            .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+            .header("Authorization", "Bearer $token").post(body).build()
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) null else JSONObject(response.body?.string().orEmpty()).optString("id").takeIf(String::isNotBlank)
+        }
     }
+
+    /** Updates the versioned manifest in the SYNA folder after a verified upload. */
+    private fun updateManifest(token: String, folderId: String, entry: JSONObject): Int? {
+        val query = "name='${DriveManifest.driveQueryLiteral(DriveManifest.FILE_NAME)}' and trashed=false and '${DriveManifest.driveQueryLiteral(folderId)}' in parents"
+        val existingId = listDriveFileIds(token, query)?.firstOrNull()
+        val previous = if (existingId != null) {
+            val download = Request.Builder()
+                .url("https://www.googleapis.com/drive/v3/files/${enc(existingId)}?alt=media")
+                .header("Authorization", "Bearer $token").get().build()
+            client.newCall(download).execute().use { response ->
+                if (!response.isSuccessful) return null
+                runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+            }
+        } else null
+        val next = DriveManifest.nextManifest(previous, entry)
+        val version = next.optInt("manifestVersion", 0).takeIf { it > 0 } ?: return null
+        val bytes = next.toString().toByteArray(Charsets.UTF_8)
+        return if (existingId != null) {
+            val request = Request.Builder()
+                .url("https://www.googleapis.com/upload/drive/v3/files/${enc(existingId)}?uploadType=media&fields=id")
+                .header("Authorization", "Bearer $token")
+                .patch(bytes.toRequestBody(DriveManifest.MIME_TYPE.toMediaType())).build()
+            client.newCall(request).execute().use { if (it.isSuccessful) version else null }
+        } else {
+            val metadata = JSONObject()
+                .put("name", DriveManifest.FILE_NAME)
+                .put("mimeType", DriveManifest.MIME_TYPE)
+                .put("parents", JSONArray().put(folderId))
+                .put("appProperties", JSONObject().put("synaRole", "dataset_manifest").put("synaManifestVersion", version))
+            val body = MultipartBody.Builder().setType("multipart/related".toMediaType())
+                .addPart(metadata.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .addPart(bytes.toRequestBody(DriveManifest.MIME_TYPE.toMediaType())).build()
+            val request = Request.Builder()
+                .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+                .header("Authorization", "Bearer $token").post(body).build()
+            client.newCall(request).execute().use { if (it.isSuccessful) version else null }
+        }
+    }
+
+    private fun listDriveFileIds(token: String, query: String): List<String>? {
+        val request = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files?q=${enc(query)}&pageSize=10&fields=${enc("files(id,name)")}")
+            .header("Authorization", "Bearer $token").get().build()
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val files = JSONObject(response.body?.string().orEmpty()).optJSONArray("files") ?: return emptyList()
+            (0 until files.length()).mapNotNull { files.optJSONObject(it)?.optString("id")?.takeIf(String::isNotBlank) }
+        }
+    }
+
+    private fun jsonBody(value: JSONObject) =
+        value.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
 
     private fun downloadDrive(token: String, id: String): ByteArray? {
         val request = Request.Builder().url("https://www.googleapis.com/drive/v3/files/${enc(id)}?alt=media").header("Authorization", "Bearer $token").get().build()
-        return client.newCall(request).execute().use { if (!it.isSuccessful) null else it.body?.bytes() }
+        return client.newCall(request).execute().use { if (!it.isSuccessful) null else it.body?.bytes()?.takeIf { bytes -> bytes.size <= 32 * 1024 * 1024 } }
     }
     private fun sha256(data: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
     private fun enc(value: String) = URLEncoder.encode(value, Charsets.UTF_8.name())

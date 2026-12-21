@@ -1,4 +1,4 @@
-# SYNA 3.1 Configuration Guide
+# SYNA 3.2 Configuration Guide
 
 > No secrets belong in this file. Last updated: 2026-12-08.
 

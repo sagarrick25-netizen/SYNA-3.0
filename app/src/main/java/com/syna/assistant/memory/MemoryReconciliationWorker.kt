@@ -29,6 +29,7 @@ class MemoryReconciliationWorker(context: Context, params: WorkerParameters) : C
         val privateVault = PrivateModeManager(applicationContext)
         val expiredCache = memory.deleteExpiredRetrievalCache()
         val expiredPrivateChat = privateVault.expireChatIfNeeded()
+        val expiredDatasetCopies = memory.purgeExpiredWorkingDatasetContent()
         var archived = 0
         val settings = SettingsStore(applicationContext)
         val accounts = CloudAccountManager(applicationContext, settings.secureStorage)
@@ -61,16 +62,17 @@ class MemoryReconciliationWorker(context: Context, params: WorkerParameters) : C
         }
         val storage = memory.getStorageSnapshot()
         if (storage.optDouble("utilizationPercent", 0.0) >= 90.0) memory.cleanupLowValueRecords(20)
-        if (expiredCache + expiredPrivateChat + archived > 0) postSummaryNotification(expiredCache, expiredPrivateChat, archived)
+        if (expiredCache + expiredPrivateChat + archived + expiredDatasetCopies > 0) postSummaryNotification(expiredCache, expiredPrivateChat, archived, expiredDatasetCopies)
         return Result.success()
     }
 
-    private fun postSummaryNotification(cache: Int, privateChat: Int, archived: Int) {
+    private fun postSummaryNotification(cache: Int, privateChat: Int, archived: Int, expiredDatasetCopies: Int = 0) {
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel(CHANNEL, "Memory maintenance", NotificationManager.IMPORTANCE_DEFAULT))
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val parts = mutableListOf<String>()
         if (archived > 0) parts += "$archived dataset(s) archived after remote verification"
+        if (expiredDatasetCopies > 0) parts += "$expiredDatasetCopies retained dataset copy(ies) expired after 7 days"
         if (cache > 0) parts += "$cache retrieval cache item(s) expired and were deleted"
         if (privateChat > 0) parts += "$privateChat private chat item(s) cleared because the 12-hour retention period expired"
         parts += "Checked ${DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date())}"

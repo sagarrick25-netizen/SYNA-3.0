@@ -20,7 +20,9 @@ import com.syna.assistant.intelligence.DeviceIntelligence
 import com.syna.assistant.intelligence.RecommendationEngine
 import com.syna.assistant.intelligence.RoutineEngine
 import com.syna.assistant.memory.MemoryManager
+import com.syna.assistant.memory.MemoryLifecyclePolicy
 import com.syna.assistant.memory.MemoryBackupManager
+import com.syna.assistant.memory.UnifiedLearningEngine
 import com.syna.assistant.memory.PrivateModeManager
 import com.syna.assistant.memory.CloudAccountManager
 import com.syna.assistant.memory.CloudArchiveService
@@ -39,7 +41,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Modular, secure native-to-JavaScript bridge for SYNA 3.1.
+ * Modular, secure native-to-JavaScript bridge for SYNA 3.2.
  * Never exposes plaintext API keys to JavaScript.
  */
 class WebAppBridge(
@@ -75,6 +77,7 @@ class WebAppBridge(
     private val backupManager = MemoryBackupManager(context, memoryManager.central)
     private val cloudAccounts = CloudAccountManager(context, settings.secureStorage)
     @Volatile private var pendingRestorePreview: MemoryBackupManager.Preview? = null
+    @Volatile private var pendingDatasetOptions: JSONObject = JSONObject()
 
     @JavascriptInterface
     fun getSettings(): String = settings.toJson().toString()
@@ -177,14 +180,22 @@ class WebAppBridge(
 
     private fun submitMessage(text: String, requestId: String, isVoice: Boolean): String {
         val clean = text.trim()
-        if (clean.isEmpty()) return ""
+        if (clean.isEmpty()) {
+            if (isVoice) voice.releaseVoiceRequest(requestId)
+            return ""
+        }
         // Request identity, not message text, is the deduplication key. Two
         // legitimate identical utterances ("yes", "yes") must both run.
-        if (!requestStates.register(requestId)) return ""
+        // A rejected id (cancelled/completed tombstone) must not release another
+        // request's voice gate that may still be active or speaking.
+        if (!requestStates.register(requestId)) {
+            return ""
+        }
         if (isVoice) voiceRequestIds.add(requestId)
         val job = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val streamPending = StringBuilder()
             var lastStreamEmit = System.nanoTime()
+            var voiceSpeechRequested = false
             fun flushStream() {
                 if (streamPending.isEmpty()) return
                 val delta = streamPending.toString()
@@ -193,10 +204,51 @@ class WebAppBridge(
                 emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "delta").put("text", delta).toString())
             }
             try {
-                if (privateMode?.isActive() == true) {
-                    privateMode.appendPrivateChat("user", clean)
+                // /private ... commands are always handled locally. They are never sent
+                // to an AI provider or written to Normal Mode chat/memory, even when locked.
+                val command = com.syna.assistant.memory.PrivateCommandParser.parse(clean)
+                if (command != null) {
+                    val manager = privateMode
+                    if (manager == null) {
+                        emitEvent("onBrainReply", JSONObject().put("requestId", requestId)
+                            .put("reply", "Private Mode is unavailable in this build. Nothing was sent to an AI provider.").toString())
+                        return@launch
+                    }
+                    if (!manager.isActive()) {
+                        val expired = manager.consumeExpiredSession()
+                        if (command is com.syna.assistant.memory.PrivateCommand.Status) onRequestPrivateMode()
+                        val reply = if (expired) {
+                            "Private Mode expired after 12 hours and its chat context was cleared. Nothing was sent to an AI provider. Unlock Private Mode again before retrying."
+                        } else if (command is com.syna.assistant.memory.PrivateCommand.Status) {
+                            "Private Mode is locked. Complete device authentication to unlock the encrypted vault."
+                        } else {
+                            "Private Mode is locked. Nothing was stored, searched or sent to an AI provider. Unlock Private Mode and retry."
+                        }
+                        if (expired) emitEvent("onPrivateModeChanged", manager.privateStatus().put("error", "Private Mode session expired after 12 hours and its chat context was cleared.").toString())
+                        emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).toString())
+                        return@launch
+                    }
+                    manager.appendPrivateChat("user", clean)
+                    val reply = handlePrivateCommand(command)
+                    manager.appendPrivateChat("assistant", reply)
+                    currentCoroutineContext().ensureActive()
+                    emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).put("privateMode", true).toString())
+                    return@launch
+                }
+                val privateActive = privateMode?.isActive() == true
+                if (!privateActive && privateMode?.consumeExpiredSession() == true) {
+                    // Never fall through to Normal Mode after a private session expires.
+                    emitEvent("onPrivateModeChanged", (privateMode?.privateStatus() ?: JSONObject().put("active", false))
+                        .put("error", "Private Mode session expired after 12 hours and its chat context was cleared.").toString())
+                    emitEvent("onBrainReply", JSONObject().put("requestId", requestId)
+                        .put("reply", "Private Mode expired after 12 hours. Your message was not stored or sent to an AI provider. Unlock Private Mode and send it again.").toString())
+                    return@launch
+                }
+                if (privateActive) {
+                    val manager = privateMode!!
+                    manager.appendPrivateChat("user", clean)
                     val reply = processPrivateMessage(clean)
-                    privateMode.appendPrivateChat("assistant", reply)
+                    manager.appendPrivateChat("assistant", reply)
                     currentCoroutineContext().ensureActive()
                     emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).put("privateMode", true).toString())
                     // Keep private answers on screen only; do not read personal vault content aloud.
@@ -208,7 +260,7 @@ class WebAppBridge(
                     memoryManager.central.appendMessage("user", clean)
                     memoryManager.central.appendMessage("assistant", reply)
                     emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).toString())
-                    if (isVoice) voice.speak(reply, requestId) else voice.speak(reply)
+                    if (isVoice) { voice.speak(reply, requestId); voiceSpeechRequested = true } else voice.speak(reply)
                     return@launch
                 }
                 val result = brain.processUserMessage(clean, onStatus = { status ->
@@ -229,7 +281,7 @@ class WebAppBridge(
                     val safeReply = if (reply.isBlank() || reply.equals("null", true))
                         "SYNA could not generate a response. Please try again." else reply
                     emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", safeReply).toString())
-                    if (isVoice) voice.speak(safeReply, requestId) else voice.speak(safeReply)
+                    if (isVoice) { voice.speak(safeReply, requestId); voiceSpeechRequested = true } else voice.speak(safeReply)
                     val route = brain.consumeSuccessfulRoute(requestId)
                     // User facts and provider responses enter one attributed, review-only
                     // pipeline after the visible answer; no generated claim is auto-approved.
@@ -287,7 +339,13 @@ class WebAppBridge(
                 activeRequests.remove(requestId)
                 voiceRequestIds.remove(requestId)
                 backgroundAutomationRequests.remove(requestId)
-                if (isVoice) voice.onRequestPipelineFinished(requestId)
+                if (isVoice) {
+                    // Private Mode (and other silent exits) never start TTS. Release the
+                    // request gate explicitly so the next voice turn is not rejected with
+                    // "Another voice request is already processing".
+                    if (voiceSpeechRequested) voice.onRequestPipelineFinished(requestId)
+                    else voice.releaseVoiceRequest(requestId)
+                }
             }
         }
         activeRequests[requestId] = job
@@ -301,43 +359,13 @@ class WebAppBridge(
 
     /** Private Mode never calls the AI router or permanent memory. Only locally decrypted matches are returned. */
     private suspend fun processPrivateMessage(text: String): String {
-        val match = Regex("(?i)^(?:please\\s+)?remember(?:\\s+this)?[: ,]*", RegexOption.IGNORE_CASE).find(text)
-        if (match != null) {
-            val note = text.substring(match.range.last + 1).trim()
-            if (note.isBlank()) return "Private Mode is active. Tell me the private information you want stored."
-            val id = privateMode?.rememberPrivate(note) ?: return "Private encrypted storage is unavailable right now. No private data was sent to an AI provider."
-            val record = privateMode.pendingEncryptedArchives(20).firstOrNull { it.id == id }
-            if (record != null) {
-                val remote = try {
-                    if (cloudAccounts.pcloudToken() == null) null
-                    else runCatching { withContext(Dispatchers.IO) { CloudArchiveService(cloudAccounts).archivePrivate(record, cloudAccounts) } }.getOrNull()
-                } finally { record.ciphertext.fill(0) }
-                if (!remote.isNullOrBlank() && privateMode.markPrivateArchiveUploaded(id, remote, record.ciphertextSha256)) {
-                    return "Your private note was encrypted on this device, uploaded to pCloud, and verified. It was not added to Normal Mode memory or sent to an AI provider."
-                }
-            }
-            return "Your private note is encrypted in a separate app-private retry store. pCloud is not connected or the encrypted upload could not be verified, so the local encrypted copy was retained."
+        val remembered = com.syna.assistant.memory.PrivateCommandParser.legacyRememberContent(text)
+        if (remembered != null) {
+            if (remembered.isBlank()) return "Private Mode is active. Tell me the private information you want stored."
+            return storePrivateNote(remembered).second
         }
-        val manager = privateMode
-        val matches = manager?.retrievePrivate(text)?.takeIf { it.length() > 0 } ?: run {
-            val remoteMatches = org.json.JSONArray()
-            if (manager?.isActive() == true && cloudAccounts.pcloudToken() != null) {
-                val terms = Regex("[\\p{L}\\p{N}]{2,}").findAll(text.lowercase()).map { it.value }.toSet()
-                for (ref in manager.privateArchiveReferences(100)) {
-                    if (!manager.isActive()) break
-                    val encrypted = runCatching { CloudArchiveService(cloudAccounts).downloadPrivate(ref.remoteId, cloudAccounts) }.getOrNull() ?: continue
-                    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(encrypted).joinToString("") { "%02x".format(it) }
-                    if (!hash.equals(ref.ciphertextSha256, true)) { encrypted.fill(0); continue }
-                    val plain = manager.decryptArchived(encrypted)
-                    encrypted.fill(0)
-                    val score = plain?.let { value -> terms.count { it in value.lowercase() } } ?: 0
-                    if (plain != null && (text.isBlank() || score > 0)) remoteMatches.put(JSONObject().put("text", plain).put("createdAt", ref.createdAt))
-                    if (remoteMatches.length() >= 8) break
-                }
-            }
-            remoteMatches.takeIf { it.length() > 0 }
-        }
-        if (matches == null || matches.length() == 0) return "I could not find a matching private note in the encrypted local archive. Nothing was sent to an AI provider."
+        val matches = findPrivateRecords(text)
+        if (matches.length() == 0) return "I could not find a matching private note in the encrypted local archive. Nothing was sent to an AI provider."
         return buildString {
             append("From your encrypted private archive:")
             for (i in 0 until matches.length()) {
@@ -346,6 +374,144 @@ class WebAppBridge(
             }
         }
     }
+
+    private suspend fun handlePrivateCommand(command: com.syna.assistant.memory.PrivateCommand): String {
+        return when (command) {
+            is com.syna.assistant.memory.PrivateCommand.Status -> {
+                val status = privateMode?.privateStatus() ?: JSONObject().put("active", false)
+                "Private Mode is active and encrypted on this device. Session expires at ${status.optString("expiresAtUtc", "unknown")} UTC. " +
+                    "${status.optLong("pendingEncryptedArchives")} encrypted local item(s) awaiting verified pCloud upload · " +
+                    "${status.optLong("verifiedRemoteArchives")} verified remote item(s)."
+            }
+            is com.syna.assistant.memory.PrivateCommand.Store -> {
+                if (command.content.isBlank()) "Usage: /private store <content>"
+                else storePrivateNote(command.content).second
+            }
+            is com.syna.assistant.memory.PrivateCommand.Find -> {
+                if (command.query.isBlank()) "Usage: /private find <query>"
+                else {
+                    val matches = findPrivateRecords(command.query)
+                    if (matches.length() == 0) "I could not find a matching private note in the encrypted archive. Nothing was sent to an AI provider."
+                    else buildString {
+                        append("Found ${matches.length()} private record(s):")
+                        for (i in 0 until matches.length()) {
+                            val row = matches.optJSONObject(i) ?: continue
+                            val preview = row.optString("text").replace(Regex("\\s+"), " ").let { if (it.length > 240) it.take(240) + "…" else it }
+                            append("\n• ").append(row.optString("id")).append(" · ").append(row.optString("createdAtUtc")).append("\n  ").append(preview)
+                        }
+                    }
+                }
+            }
+            is com.syna.assistant.memory.PrivateCommand.Get -> {
+                val id = command.recordId.trim()
+                if (id.isBlank()) "Usage: /private get <record_id>"
+                else {
+                    val record = getPrivateRecord(id)
+                    if (record == null) "No private record was found for ID $id. Nothing was sent to an AI provider."
+                    else "Private record ${record.optString("id")} · ${record.optString("createdAtUtc")}\n${record.optString("text")}"
+                }
+            }
+            is com.syna.assistant.memory.PrivateCommand.Legacy -> {
+                val stored = com.syna.assistant.memory.PrivateCommandParser.legacyRememberContent(command.text)
+                if (stored != null) {
+                    if (stored.isBlank()) "Usage: /private store <content>"
+                    else storePrivateNote(stored).second
+                } else if (command.text.isBlank()) "Usage: /private store <content> | /private find <query> | /private get <record_id>"
+                else {
+                    val matches = findPrivateRecords(command.text)
+                    if (matches.length() == 0) "I could not find a matching private note in the encrypted archive. Nothing was sent to an AI provider."
+                    else "From your encrypted private archive:" + buildString {
+                        for (i in 0 until matches.length()) {
+                            val row = matches.optJSONObject(i) ?: continue
+                            append("\n• ").append(row.optString("text"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun storePrivateNote(note: String): Pair<String?, String> {
+        val manager = privateMode
+        if (manager == null || !manager.isActive()) {
+            return null to "Private Mode is locked or unavailable right now. Nothing was stored and no private data was sent to an AI provider."
+        }
+        if (note.isBlank()) return null to "Private note cannot be empty. Usage: /private store <content>"
+        if (note.length > 32_000) {
+            return null to "Private note is too long (maximum 32,000 characters). Nothing was stored or sent to an AI provider."
+        }
+        val id = manager.rememberPrivate(note)
+            ?: return null to "Private encrypted storage is unavailable right now. No private data was sent to an AI provider."
+        val record = manager.pendingEncryptedArchives(20).firstOrNull { it.id == id }
+        if (record != null) {
+            val remote = try {
+                if (cloudAccounts.pcloudToken() == null) null
+                else runCatching { withContext(Dispatchers.IO) { CloudArchiveService(cloudAccounts).archivePrivate(record, cloudAccounts) } }.getOrNull()
+            } finally { record.ciphertext.fill(0) }
+            if (!remote.isNullOrBlank() && manager.markPrivateArchiveUploaded(id, remote, record.ciphertextSha256)) {
+                return id to "Your private note was encrypted on this device, uploaded to pCloud, and verified. Record ID: $id. It was not added to Normal Mode memory or sent to an AI provider."
+            }
+        }
+        return id to "Your private note is encrypted in a separate app-private retry store. Record ID: $id. pCloud is not connected or the encrypted upload could not be verified, so the local encrypted copy was retained."
+    }
+
+    private suspend fun findPrivateRecords(query: String): JSONArray {
+        val manager = privateMode ?: return JSONArray()
+        if (!manager.isActive()) return JSONArray()
+        val combined = JSONArray()
+        val seen = mutableSetOf<String>()
+        val local = manager.retrievePrivate(query)
+        for (i in 0 until local.length()) {
+            val row = local.optJSONObject(i) ?: continue
+            seen += row.optString("id")
+            combined.put(row)
+        }
+        if (cloudAccounts.pcloudToken() != null && combined.length() < 8) {
+            val terms = Regex("[\\p{L}\\p{N}]{2,}").findAll(query.lowercase()).map { it.value }.toSet()
+            for (ref in manager.privateArchiveReferences(100)) {
+                if (combined.length() >= 8) break
+                if (ref.id in seen || !manager.isActive()) continue
+                val encrypted = withContext(Dispatchers.IO) {
+                    runCatching { CloudArchiveService(cloudAccounts).downloadPrivate(ref.remoteId, cloudAccounts) }.getOrNull()
+                } ?: continue
+                val hash = sha256Hex(encrypted)
+                if (!hash.equals(ref.ciphertextSha256, true)) { encrypted.fill(0); continue }
+                val plain = manager.decryptArchived(encrypted)
+                encrypted.fill(0)
+                if (plain == null) continue
+                val score = terms.count { it in plain.lowercase() }
+                if (query.isBlank() || score > 0) combined.put(JSONObject()
+                    .put("id", ref.id).put("stableId", ref.id).put("text", plain)
+                    .put("createdAt", ref.createdAt)
+                    .put("createdAtUtc", java.time.Instant.ofEpochMilli(ref.createdAt).toString()))
+            }
+        }
+        return combined
+    }
+
+    private suspend fun getPrivateRecord(id: String): JSONObject? {
+        val manager = privateMode ?: return null
+        if (!manager.isActive()) return null
+        manager.retrievePrivateById(id)?.let { return it }
+        if (!manager.isLocalPrivateRecord(id)) {
+            val ref = manager.privateArchiveReferences(250).firstOrNull { it.id == id } ?: return null
+            val encrypted = withContext(Dispatchers.IO) {
+                runCatching { CloudArchiveService(cloudAccounts).downloadPrivate(ref.remoteId, cloudAccounts) }.getOrNull()
+            } ?: return null
+            val hash = sha256Hex(encrypted)
+            if (!hash.equals(ref.ciphertextSha256, true)) { encrypted.fill(0); return null }
+            val plain = manager.decryptArchived(encrypted)
+            encrypted.fill(0)
+            if (plain == null) return null
+            return JSONObject().put("id", ref.id).put("stableId", ref.id).put("text", plain)
+                .put("createdAt", ref.createdAt)
+                .put("createdAtUtc", java.time.Instant.ofEpochMilli(ref.createdAt).toString())
+        }
+        return manager.retrievePrivateById(id)
+    }
+
+    private fun sha256Hex(data: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
 
     /**
      * Record one stable request-failure summary.
@@ -518,19 +684,73 @@ class WebAppBridge(
     @JavascriptInterface fun reviewMemoryCandidate(json: String): String = runCatching {
         val item = JSONObject(json); memoryManager.reviewCandidate(item.optString("stableId"), item.optString("action"), item.optString("category").takeIf(String::isNotBlank), item.optString("key").takeIf(String::isNotBlank), item.optString("value").takeIf(String::isNotBlank)).toString()
     }.getOrElse { JSONObject().put("ok", false).put("error", "Invalid review action").toString() }
+    @JavascriptInterface fun setDatasetImportOptions(json: String): String = runCatching {
+        val obj = JSONObject(json)
+        pendingDatasetOptions = JSONObject()
+            .put("allowInjection", obj.optBoolean("allowInjection", true))
+            .put("retainLocal", obj.optBoolean("retainLocal", false))
+        JSONObject().put("ok", true).put("options", pendingDatasetOptions).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", "Invalid dataset options").toString() }
     @JavascriptInterface fun requestWorkingDatasetImport(): String = runCatching { onRequestWorkingDatasetImport(); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", "Dataset picker could not open").toString() }
+    @JavascriptInterface fun createTextDataset(name: String, content: String, optionsJson: String): String = runCatching {
+        val clean = content.trim()
+        require(clean.isNotEmpty()) { "Dataset content is required." }
+        val bytes = clean.toByteArray(Charsets.UTF_8)
+        require(bytes.size <= 8 * 1024 * 1024) { "Text dataset is larger than 8 MiB." }
+        val options = runCatching { JSONObject(optionsJson) }.getOrDefault(JSONObject())
+        try { persistNormalDataset(name, "text/plain", bytes, options) } finally { bytes.fill(0) }.toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Dataset could not be saved").toString() }
+    @JavascriptInterface fun updateDatasetPolicy(id: String, optionsJson: String): String = runCatching {
+        val obj = JSONObject(optionsJson)
+        val allowInjection = obj.optBoolean("allowInjection", false)
+        val updated = memoryManager.central.updateDatasetMetadata(id, JSONObject()
+            .put("allowInjection", allowInjection)
+            .put("retainLocal", obj.optBoolean("retainLocal", false)))
+        var injection = JSONObject.NULL
+        if (updated && allowInjection) {
+            val payload = memoryManager.central.getWorkingDataset(id)
+            if (payload != null && payload.content.isNotEmpty()) {
+                // Ingestion is idempotent per dataset UUID, so enabling injection after
+                // import is safe and never duplicates permanent records.
+                val intake = try { memoryManager.ingestUserDataset(id, payload.name, payload.mimeType, payload.content) }
+                finally { payload.content.fill(0) }
+                injection = JSONObject().put("permanentRecords", intake.permanentRecords).put("skipped", intake.skipped)
+            } else {
+                injection = JSONObject().put("unavailable", "Local dataset bytes are no longer available for injection.")
+            }
+        }
+        JSONObject().put("ok", updated).put("injection", injection).put("error", if (updated) "" else "Dataset was not found").toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", "Invalid dataset policy").toString() }
     @JavascriptInterface fun requestMemoryBackupExport(passphrase: String): String = runCatching { onRequestBackupExport(passphrase.takeIf(String::isNotEmpty)?.toCharArray()); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup export could not start").toString() }
     @JavascriptInterface fun requestMemoryBackupImport(passphrase: String): String = runCatching { onRequestBackupImport(passphrase.takeIf(String::isNotEmpty)?.toCharArray()); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup restore could not start").toString() }
     @JavascriptInterface fun getCloudConnectionStatus(): String = cloudAccounts.status().toString()
     @JavascriptInterface fun connectCloudAccount(provider: String, account: Int): String = runCatching { onRequestCloudAuthorization(provider, account); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Cloud authorization could not start").toString() }
 
     fun importWorkingDataset(name: String, mimeType: String, bytes: ByteArray): JSONObject {
-        val id = memoryManager.central.persistWorkingDataset(name, mimeType, bytes)
+        val options = pendingDatasetOptions
+        pendingDatasetOptions = JSONObject()
+        return persistNormalDataset(name, mimeType, bytes, options)
+    }
+
+    /**
+     * Persists a Normal Mode working dataset with an explicit local retention and
+     * injection choice. Injection into Permanent Learning Memory is opt-in for new
+     * callers and remains the default only when no options were supplied.
+     */
+    private fun persistNormalDataset(name: String, mimeType: String, bytes: ByteArray, options: JSONObject): JSONObject {
+        val allowInjection = options.optBoolean("allowInjection", true)
+        val retainLocal = options.optBoolean("retainLocal", false)
+        val metadata = JSONObject().put("allowInjection", allowInjection).put("retainLocal", retainLocal)
+        val id = memoryManager.central.persistWorkingDataset(name.trim().ifEmpty { "Dataset" }, mimeType, bytes, metadata)
         if (id == null) return JSONObject().put("ok", false).put("error", "Dataset was not saved; check its size and local memory budget.")
-        val intake = memoryManager.ingestUserDataset(id, name, mimeType, bytes)
+        val intake = if (allowInjection) memoryManager.ingestUserDataset(id, name, mimeType, bytes)
+        else UnifiedLearningEngine.IntakeResult(0, 0, 0)
         com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(context)
-        return JSONObject().put("ok", true).put("id", id).put("createdAt", System.currentTimeMillis()).put("expiresAt", System.currentTimeMillis() + 7L * 24 * 60 * 60 * 1000)
-            .put("learning", JSONObject().put("permanentRecords", intake.permanentRecords).put("skipped", intake.skipped))
+        val now = System.currentTimeMillis()
+        return JSONObject().put("ok", true).put("id", id).put("createdAt", now)
+            .put("expiresAt", MemoryLifecyclePolicy.datasetExpiry(now))
+            .put("allowInjection", allowInjection).put("retainLocal", retainLocal)
+            .put("learning", JSONObject().put("permanentRecords", intake.permanentRecords).put("skipped", intake.skipped).put("injectionEnabled", allowInjection))
     }
 
     fun ingestRetrievedCloudDataset(datasetId: String, sourceReference: String, text: String): JSONObject {

@@ -7,7 +7,7 @@ import com.syna.assistant.memory.CentralMemory
 import org.json.JSONArray
 
 /**
- * Constructs the SYNA 3.1 cognitive system prompt with live device intelligence,
+ * Constructs the SYNA 3.2 cognitive system prompt with live device intelligence,
  * routine context, and Central Memory facts.
  */
 class PromptBuilder(
@@ -27,7 +27,7 @@ class PromptBuilder(
         val memoryLines = mergeUniqueFacts(relevantFacts, coreFacts)
 
         return buildString {
-            appendLine("You are SYNA 3.1, a sharp, natural, personal AI assistant running on ${userName}'s Android phone.")
+            appendLine("You are SYNA 3.2, a sharp, natural, personal AI assistant running on ${userName}'s Android phone.")
             appendLine()
             appendLine("Communication & Personality:")
             appendLine("- Match the user's language naturally (Hindi, Hinglish, or English). Preferred style: ${settings.preferredLanguage}.")
