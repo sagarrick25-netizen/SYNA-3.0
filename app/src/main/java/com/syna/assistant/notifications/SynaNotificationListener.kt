@@ -20,6 +20,8 @@ class SynaNotificationListener : NotificationListenerService() {
         var isConnected: Boolean = false
             private set
 
+        // Owned by SynaApplication and backed by the application context only, so a
+        // strong reference here never retains an Activity and keeps background capture alive.
         @Volatile
         var intelligence: NotificationIntelligence? = null
 

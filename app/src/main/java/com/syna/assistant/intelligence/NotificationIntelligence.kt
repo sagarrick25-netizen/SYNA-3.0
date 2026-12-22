@@ -12,9 +12,10 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Local-first notification grouping, importance classification, duplicate filtering, and privacy-safe summaries.
  */
 class NotificationIntelligence(
-    private val context: Context,
+    context: Context,
     private val privacy: PrivacyController
 ) {
+    private val appContext: Context = context.applicationContext
     data class NotificationEntry(
         val key: String,
         val packageName: String,
@@ -42,7 +43,7 @@ class NotificationIntelligence(
     }
 
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences("syna_notif_intel", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("syna_notif_intel", Context.MODE_PRIVATE)
 
     private val entries = CopyOnWriteArrayList<NotificationEntry>()
     private val recentHashes = LinkedHashMap<String, Long>()
@@ -136,7 +137,7 @@ class NotificationIntelligence(
         active.take(25).forEach { itemsArr.put(it.toMetadataJson(allowContent)) }
 
         return JSONObject().apply {
-            put("permissionGranted", SynaNotificationListener.isPermissionGranted(context))
+            put("permissionGranted", SynaNotificationListener.isPermissionGranted(appContext))
             put("listenerConnected", SynaNotificationListener.isConnected)
             put("totalActive", active.size)
             put("importantCount", active.count { it.important })
@@ -147,7 +148,7 @@ class NotificationIntelligence(
     }
 
     fun getLocalPromptSummary(): String {
-        if (!SynaNotificationListener.isPermissionGranted(context)) {
+        if (!SynaNotificationListener.isPermissionGranted(appContext)) {
             return "Notification access not granted."
         }
         val active = entries.filter { !it.removed }

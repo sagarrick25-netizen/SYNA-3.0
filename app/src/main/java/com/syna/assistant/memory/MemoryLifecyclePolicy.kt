@@ -11,17 +11,75 @@ internal object MemoryLifecyclePolicy {
     const val CACHE_TTL_MS = 3L * DAY_MS
     const val PRIVATE_TTL_MS = 12L * 60L * 60L * 1000L
     const val TEMPORARY_MEMORY_TTL_MS = 30L * DAY_MS
-    const val cacheDeletionMayDeleteSourceArchive = false
 
-    fun datasetExpiry(persistedAt: Long): Long = persistedAt + DATASET_TTL_MS
-    fun cacheExpiry(createdAt: Long): Long = createdAt + CACHE_TTL_MS
+    // Cleanup ownership guards. Staging cleanup owns only temporary local dataset
+    // payloads; retrieval-cache cleanup owns only downloaded Drive cache payloads.
+    // Neither cleanup path may touch permanent memories or remote Drive originals.
+    const val cacheDeletionMayDeleteSourceArchive = false
+    const val stagingCleanupMayDeletePermanentMemories = false
+    const val stagingCleanupMayDeleteDriveOriginals = false
+    const val cacheCleanupMayDeletePermanentMemories = false
+    const val cacheCleanupMayDeleteDriveOriginals = false
+
+    /** Retention timer for the temporary local staging copy starts only at verified upload time. */
+    fun datasetExpiry(verifiedAt: Long): Long = verifiedAt + DATASET_TTL_MS
+
+    /** Retention timer for a downloaded Drive cache copy starts only after verified download time. */
+    fun cacheExpiry(verifiedAt: Long): Long = verifiedAt + CACHE_TTL_MS
+
+    /** No deletion timer exists before a Drive upload has been read back and verified. */
+    fun initialDatasetExpiresAt(): Long = 0L
+
+    /**
+     * Duplicate verified callbacks are idempotent and must never extend or reset an
+     * existing 7-day staging-retention window.
+     */
+    fun datasetRetentionAfterVerification(existingStatus: String, existingExpiresAt: Long, verifiedAt: Long): Long =
+        if (existingStatus == "archived" && existingExpiresAt > 0L) existingExpiresAt else datasetExpiry(verifiedAt)
+
+    fun isDatasetUploadDue(status: String): Boolean =
+        status in setOf("uploading", "failed", "pending_archive", "retry")
+
+    /**
+     * Normalizes legacy backup statuses on restore. A non-archived dataset whose
+     * local staging payload is missing cannot be uploaded and is marked failed rather
+     * than silently queued forever.
+     */
+    fun normalizeRestoredDatasetStatus(rawStatus: String, contentEmpty: Boolean): String {
+        val normalized = when (rawStatus) {
+            "pending_archive" -> "uploading"
+            "retry" -> "failed"
+            "restore_content_missing" -> "failed"
+            "" -> "uploading"
+            else -> rawStatus
+        }
+        return if (contentEmpty && normalized != "archived") "failed" else normalized
+    }
+
+    /** Only a verified archive keeps an exported local-staging expiry; unverified rows never get a purge timer. */
+    fun restoredDatasetExpiresAt(status: String, exportedExpiresAt: Long): Long =
+        if (status == "archived" && exportedExpiresAt > 0L) exportedExpiresAt else 0L
+
+    fun restoredDatasetArchiveAt(status: String, exportedArchiveAt: Long, createdAt: Long): Long =
+        if (status == "archived") exportedArchiveAt.takeIf { it > 0L } ?: createdAt else 0L
+
+    fun canDeleteDatasetLocalCopy(status: String, contentBytes: Long): Boolean =
+        status == "archived" && contentBytes > 0L
+
+    fun shouldPurgeDatasetStagingCopy(status: String, expiresAt: Long, contentBytes: Long, now: Long): Boolean =
+        status == "archived" && expiresAt > 0L && contentBytes > 0L && expiresAt <= now
+
+    fun shouldPurgeCloudRetrievalCache(expiresAt: Long, contentBytes: Long, now: Long): Boolean =
+        expiresAt > 0L && expiresAt <= now && contentBytes > 0L
+
     fun privateExpiry(createdAt: Long): Long = createdAt + PRIVATE_TTL_MS
     fun temporaryMemoryExpiry(createdAt: Long): Long = createdAt + TEMPORARY_MEMORY_TTL_MS
     fun isExpired(expiresAt: Long, now: Long): Boolean = expiresAt <= now
-    fun cacheExpired(expiresAt: Long, now: Long): Boolean = isExpired(expiresAt, now)
-    fun privateExpired(expiresAt: Long, now: Long): Boolean = isExpired(expiresAt, now)
+    fun cacheExpired(expiresAt: Long, now: Long): Boolean = expiresAt <= now
+    fun privateExpired(expiresAt: Long, now: Long): Boolean = expiresAt <= now
     fun remainingDays(expiresAt: Long, now: Long): Int =
-        if (expiresAt <= now) 0 else ceil((expiresAt - now).toDouble() / DAY_MS).toInt().coerceIn(1, 7)
+        if (expiresAt <= 0L || expiresAt <= now) 0
+        else ceil((expiresAt - now).toDouble() / DAY_MS).toInt().coerceIn(1, 3650)
 }
 
 /** Small deterministic, on-device feature-hash vectors; source records remain authoritative. */

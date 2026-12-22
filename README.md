@@ -119,7 +119,8 @@ Read the [Security Model](docs/SECURITY.md) and [Permission Guide](docs/PERMISSI
 | [Security](docs/SECURITY.md) | Credential handling and security boundaries |
 | [Permissions](docs/PERMISSIONS.md) | Android permissions and user controls |
 | [Roadmap](docs/ROADMAP.md) | Planned project organization and priorities |
-| [Phase 3 Completion Record](docs/phase3/IMPLEMENTATION_PROGRESS.md) | Implemented Phase 3 features, architecture changes, verification results and next-session handoff |
+| [Phase 3 Completion Record](docs/phase3/IMPLEMENTATION_PROGRESS.md) | Implemented Phase 3 features, architecture changes and historical verification results |
+| [Phase 4 QA Audit](docs/phase4/QA_AUDIT.md) | 2026-12-22 hardening audit, dataset lifecycle, OAuth UX, final test/build evidence and blocked device/cloud checks |
 | [Phase 3 Backup Format](docs/phase3/BACKUP_FORMAT.md) | `.syna` backup envelope, integrity and restore rules |
 | [Phase 3 Cloud Setup](docs/phase3/CLOUD_SETUP.md) | Google Drive and pCloud authorization and operational limits |
 
@@ -133,24 +134,24 @@ Read the [Security Model](docs/SECURITY.md) and [Permission Guide](docs/PERMISSI
 
 See [Contributing](CONTRIBUTING.md).
 
-## Phase 3 completion record (v3.2.0)
+## Phase 3/4 completion record (v3.2.0)
 
-Phase 3 implementation is complete in source and verified by automated JVM tests, Kotlin compilation, Android lint, and a debug APK build. The detailed handoff record is in [docs/phase3/IMPLEMENTATION_PROGRESS.md](docs/phase3/IMPLEMENTATION_PROGRESS.md).
+Phase 3 implementation and the follow-up Phase 4 QA hardening are complete in source and verified by automated JVM tests, Kotlin compilation, Android lint, and a debug APK build. The detailed Phase 3 handoff is in [docs/phase3/IMPLEMENTATION_PROGRESS.md](docs/phase3/IMPLEMENTATION_PROGRESS.md); the 2026-12-22 hardening audit and final evidence are in [docs/phase4/QA_AUDIT.md](docs/phase4/QA_AUDIT.md).
 
-Implemented in this phase:
+Implemented and hardened:
 
 - **Memory & learning**: permanent memory editor with provenance, stable IDs and index status; Learning Review Inbox with duplicate/conflict detection, inline edit/approve/reject and explicit-correction approval; `.syna` complete local backup/export and validated restore.
-- **Cloud dataset archive**: Google Drive archiving in a dedicated `SYNA` folder using idempotent dataset uploads and a versioned `syna-manifest.json`; remote SHA-256 readback before local copy removal; 50 MiB quota buffer and account 1 → 2 rotation.
-- **Working dataset controls**: text dataset creation, file/image import, explicit injection into Permanent Learning Memory, optional 7-day local retention after archive, and reconciliation-worker cleanup of expired retained copies.
-- **Private Mode**: local-only `/private` status/store/find/get commands with backward-compatible wording; device authentication via biometric prompt with device-credential fallback; strict 12-hour session expiry that never falls through to Normal Mode; encrypted local retry store with optional pCloud ciphertext archive and verified retrieval.
-- **UI and reliability**: streamlined Settings navigation and memory/cloud panels, duplicate error suppression, cancellation/voice request-gate fixes, and duplicate-active request-ID rejection.
-- **Build and QA**: version bumped to **3.2.0** (version code **12**); 228 JVM tests across 39 suites pass; Kotlin compilation, lint (0 errors, 9 non-blocking warnings), debug APK build, APK metadata/signing/alignment/integrity checks, JavaScript syntax, XML validation, bridge parity, and secret scans pass.
+- **Cloud dataset archive**: immediate Google Drive upload queue into a dedicated `SYNA` folder using idempotent dataset uploads and a versioned `syna-manifest.json`; remote metadata, manifest and SHA-256 readback verification before the local staging copy is released; 50 MiB quota buffer and account 1 → 2 rotation. Failed or unverified uploads retain the local copy for retry.
+- **Working dataset retention**: the 7-day local staging-copy window starts only after a SHA-256-verified upload; users can delete the local staging copy at any time with **Delete Local Copy**; expired staging copies are cleaned by `DatasetStagingCleanupWorker`. Downloaded Drive archives use a separate temporary retrieval cache with an independent 3-day expiry cleaned by `CloudRetrievalCacheCleanupWorker`; neither cleanup touches permanent memories or Drive originals.
+- **Private Mode**: local-only `/private` status/store/find/get commands with backward-compatible wording; device authentication via biometric prompt with device-credential fallback; strict 12-hour session expiry that never falls through to Normal Mode; encrypted local retry store with pCloud ciphertext upload (host allowlist plus token validation before storage) and verified retrieval. OAuth callbacks require a live pending handshake and show accurate loading, success, cancellation, error and timeout states.
+- **UI and reliability**: responsive Memory & Learning and Cloud Connections panels with accurate dataset states and actions; OAuth loading/cancel/timeout/error feedback; duplicate error suppression; cancellation/voice request-gate fixes; notification capture kept application-scoped without retaining an Activity; explicit Reset Application clears local datasets, temporary caches and Private Mode records as well as settings, keys, chat and memories.
+- **Build and QA**: version was **3.2.0** (version code **12**) at Phase 4 QA completion and then advanced to **3.2.1** (version code **13**); 236 JVM tests across 40 suites pass; Kotlin compilation, lint (0 errors, 5 dependency-availability warnings), debug APK build, APK metadata/signing/alignment/integrity checks, JavaScript syntax, XML validation, bridge parity, and secret scans pass on the final 2026-12-22 source.
 
-Remaining verification requires user hardware/accounts: physical device/emulator UI and instrumentation tests (none connected in the QA environment), biometric/device-credential prompts, microphone/STT/TTS and wake-word limitations, device-level app/accessibility actions, and real Google Drive/pCloud OAuth upload/readback. A release-signed APK requires the existing GitHub release signing secrets and is verified by the repository workflow; local debug builds use the Android debug certificate.
+Remaining verification requires user hardware/accounts: physical device/emulator UI and instrumentation tests (none connected in the QA environment), biometric/device-credential prompts, microphone/STT/TTS and wake-word limitations, device-level app/accessibility/notification actions, on-device SQLite migration, and real Google Drive/pCloud OAuth upload/readback. A release-signed APK requires the existing GitHub release signing secrets and is verified by the repository workflow; local debug builds use the Android debug certificate, and local release assembly fails closed without those signing values.
 
 ## Project status
 
-SYNA is actively being developed. Features, compatibility, and implementation details may change between builds. The repository's build workflow currently documents a source version of **3.2.0** (version code **12**); the public product identity remains **SYNA**.
+SYNA is actively being developed. Features, compatibility, and implementation details may change between builds. The repository's build workflow currently documents a source version of **3.2.1** (version code **13**); the public product identity remains **SYNA**.
 
 ## License
 

@@ -19,6 +19,7 @@ import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.diagnostics.DiagnosticsManager
 import java.text.DateFormat
 import java.util.Date
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /** Idempotent startup/resume reconciliation; every destructive local cleanup follows expiry or verified upload. */
@@ -27,10 +28,13 @@ class MemoryReconciliationWorker(context: Context, params: WorkerParameters) : C
         val diagnostics = DiagnosticsManager(applicationContext)
         val memory = CentralMemory(applicationContext, diagnostics)
         val privateVault = PrivateModeManager(applicationContext)
-        val expiredCache = memory.deleteExpiredRetrievalCache()
+        // Separate retention domains: expired Drive retrieval cache vs expired dataset staging copy.
+        val expiredCache = memory.deleteExpiredCloudRetrievalCache()
+        memory.deleteExpiredSearchCache()
         val expiredPrivateChat = privateVault.expireChatIfNeeded()
         val expiredDatasetCopies = memory.purgeExpiredWorkingDatasetContent()
         var archived = 0
+        var failedUploads = 0
         val settings = SettingsStore(applicationContext)
         val accounts = CloudAccountManager(applicationContext, settings.secureStorage)
         val driveConfigured = (1..2).any { slot ->
@@ -39,16 +43,32 @@ class MemoryReconciliationWorker(context: Context, params: WorkerParameters) : C
         }
         val pcloudConfigured = accounts.pcloudToken() != null
         val archive = CloudArchiveService(accounts)
-        if (driveConfigured) {
-            for (dataset in memory.dueDatasets(limit = 5)) {
-                val verified = runCatching { archive.archiveDataset(dataset) }.getOrNull()
-                if (verified == null) {
-                    memory.recordDatasetArchiveFailure(dataset.id, "Remote upload or readback verification failed.")
-                    diagnostics.recordEvent("EVENT", "WARNING", "MemoryArchive", "ArchiveRetryQueued", "Working dataset archive could not be verified; local original was retained", metadata = "{\"datasetId\":\"${dataset.id}\"}")
-                    if (runAttemptCount < MAX_RETRIES) return Result.retry()
-                } else if (memory.markDatasetArchiveVerified(dataset.id, verified.remoteId, verified.sha256)) {
-                    archived++
-                    diagnostics.recordEvent("EVENT", "INFO", "MemoryArchive", "DatasetArchivedVerified", "Dataset was uploaded, read back, and verified before local content cleanup", metadata = "{\"datasetId\":\"${dataset.id}\",\"destination\":\"google_drive\",\"account\":${verified.account}}")
+        // Periodic and one-time reconciliation can be scheduled independently; serialize
+        // the upload pass so the same dataset cannot be uploaded concurrently.
+        synchronized(archiveRunLock) {
+            val due = memory.dueDatasets(limit = 5)
+            if (due.isNotEmpty()) {
+                if (driveConfigured) {
+                    for (dataset in due) {
+                        memory.markDatasetUploading(dataset.id)
+                        val verified = runCatching { archive.archiveDataset(dataset) }.getOrNull()
+                        if (verified == null) {
+                            memory.recordDatasetArchiveFailure(dataset.id, "Google Drive upload or SHA-256 readback verification failed. Local staging copy was retained for retry.")
+                            failedUploads++
+                            diagnostics.recordEvent("EVENT", "WARNING", "MemoryArchive", "ArchiveRetryQueued", "Working dataset archive could not be verified; local staging copy was retained", metadata = JSONObject().put("datasetId", dataset.id).toString())
+                        } else if (memory.markDatasetArchiveVerified(dataset.id, verified.remoteId, verified.sha256)) {
+                            archived++
+                            diagnostics.recordEvent("EVENT", "INFO", "MemoryArchive", "DatasetArchivedVerified", "Dataset was uploaded, read back, and verified; 7-day local staging retention started", metadata = JSONObject().put("datasetId", dataset.id).put("destination", "google_drive").put("account", verified.account).toString())
+                        } else {
+                            memory.recordDatasetArchiveFailure(dataset.id, "Verified upload could not be committed locally. Local staging copy was retained for retry.")
+                            failedUploads++
+                        }
+                    }
+                } else {
+                    for (dataset in due) {
+                        // No upload was attempted, so do not inflate the retry attempt count.
+                        memory.recordDatasetArchiveFailure(dataset.id, "No authorized Google Drive account is available. Connect a Drive account to upload; the local staging copy is retained.", countAttempt = false)
+                    }
                 }
             }
         }
@@ -63,17 +83,18 @@ class MemoryReconciliationWorker(context: Context, params: WorkerParameters) : C
         val storage = memory.getStorageSnapshot()
         if (storage.optDouble("utilizationPercent", 0.0) >= 90.0) memory.cleanupLowValueRecords(20)
         if (expiredCache + expiredPrivateChat + archived + expiredDatasetCopies > 0) postSummaryNotification(expiredCache, expiredPrivateChat, archived, expiredDatasetCopies)
+        if (failedUploads > 0 && runAttemptCount < MAX_RETRIES) return Result.retry()
         return Result.success()
     }
 
     private fun postSummaryNotification(cache: Int, privateChat: Int, archived: Int, expiredDatasetCopies: Int = 0) {
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel(CHANNEL, "Memory maintenance", NotificationManager.IMPORTANCE_DEFAULT))
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Memory maintenance", NotificationManager.IMPORTANCE_DEFAULT))
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val parts = mutableListOf<String>()
         if (archived > 0) parts += "$archived dataset(s) archived after remote verification"
-        if (expiredDatasetCopies > 0) parts += "$expiredDatasetCopies retained dataset copy(ies) expired after 7 days"
-        if (cache > 0) parts += "$cache retrieval cache item(s) expired and were deleted"
+        if (expiredDatasetCopies > 0) parts += "$expiredDatasetCopies temporary dataset staging copy(ies) expired 7 days after verified upload"
+        if (cache > 0) parts += "$cache Drive retrieval cache item(s) expired after 3 days and were deleted; Drive originals were preserved"
         if (privateChat > 0) parts += "$privateChat private chat item(s) cleared because the 12-hour retention period expired"
         parts += "Checked ${DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date())}"
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL)
@@ -87,11 +108,14 @@ class MemoryReconciliationWorker(context: Context, params: WorkerParameters) : C
         private const val CHANNEL = "syna_memory_maintenance"
         private const val NOTIFICATION_ID = 31042
         private const val MAX_RETRIES = 5
+        private val archiveRunLock = Any()
         fun schedule(context: Context) {
             val work = WorkManager.getInstance(context.applicationContext)
             val periodic = PeriodicWorkRequestBuilder<MemoryReconciliationWorker>(12, TimeUnit.HOURS).setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES).build()
             work.enqueueUniquePeriodicWork("syna-memory-reconciliation", ExistingPeriodicWorkPolicy.KEEP, periodic)
             enqueueNow(context)
+            DatasetStagingCleanupWorker.schedule(context)
+            CloudRetrievalCacheCleanupWorker.schedule(context)
         }
         fun enqueueNow(context: Context) {
             val request = OneTimeWorkRequestBuilder<MemoryReconciliationWorker>().setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()

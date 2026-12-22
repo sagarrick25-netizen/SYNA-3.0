@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DriveManifestTest {
@@ -43,5 +44,32 @@ class DriveManifestTest {
 
     @Test fun `drive query literal escapes quote and backslash`() {
         assertEquals("name\\'s \\\\ folder", DriveManifest.driveQueryLiteral("name's \\ folder"))
+    }
+
+    @Test fun `retrieval verification accepts only matching dataset id file id and sha256`() {
+        val hash = "a".repeat(64)
+        val manifest = DriveManifest.nextManifest(null, JSONObject()
+            .put("datasetId", "dataset-1")
+            .put("name", "notes")
+            .put("sha256", hash)
+            .put("fileId", "file-1")
+            .put("remoteId", "drive:1:file-1"))
+        assertTrue(DriveManifest.verifiedEntry(manifest, "dataset-1", "file-1", hash))
+        assertTrue(DriveManifest.verifiedEntry(manifest, "dataset-1", "file-1", hash.uppercase()))
+        assertFalse(DriveManifest.verifiedEntry(manifest, "dataset-2", "file-1", hash))
+        assertFalse(DriveManifest.verifiedEntry(manifest, "dataset-1", "file-2", hash))
+        assertFalse(DriveManifest.verifiedEntry(manifest, "dataset-1", "file-1", "b".repeat(64)))
+        assertFalse(DriveManifest.verifiedEntry(null, "dataset-1", "file-1", hash))
+    }
+
+    @Test fun `duplicate manifest entry replacement is idempotent and does not duplicate hashes`() {
+        val hash = "c".repeat(64)
+        val first = DriveManifest.nextManifest(null, JSONObject()
+            .put("datasetId", "same-id").put("sha256", hash).put("fileId", "file-1"))
+        val second = DriveManifest.nextManifest(first, JSONObject()
+            .put("datasetId", "same-id").put("sha256", hash).put("fileId", "file-1"), updatedAt = 20L)
+        assertEquals(2, second.getInt("manifestVersion"))
+        assertEquals(1, second.getJSONArray("datasets").length())
+        assertEquals(1, second.getInt("entryCount"))
     }
 }

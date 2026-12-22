@@ -18,7 +18,7 @@ import java.util.UUID
 class CentralMemory(
     private val appContext: Context,
     private val diagnostics: DiagnosticsManager? = null
-) : SQLiteOpenHelper(appContext, "syna_central_memory.db", null, 5) {
+) : SQLiteOpenHelper(appContext, "syna_central_memory.db", null, 6) {
 
     private val retrievalOrder = "pinned DESC, CASE source_type WHEN 'explicit_correction' THEN 0 WHEN 'explicit_user' THEN 1 WHEN 'assistant_extracted' THEN 2 ELSE 3 END ASC, confidence DESC, importance DESC, updated_at DESC"
 
@@ -46,6 +46,7 @@ class CentralMemory(
         createFts(db)
         createPhase3Tables(db)
         upgradeUnifiedLearning(db)
+        upgradeDatasetLifecycle(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -68,17 +69,37 @@ class CentralMemory(
         }
         if (oldVersion < 4) createPhase3Tables(db)
         if (oldVersion < 5) upgradeUnifiedLearning(db)
+        if (oldVersion < 6) upgradeDatasetLifecycle(db)
     }
 
     private fun createPhase3Tables(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS memory_vectors (stable_id TEXT PRIMARY KEY, vector BLOB NOT NULL, dimensions INTEGER NOT NULL, updated_at INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE IF NOT EXISTS learning_review (stable_id TEXT PRIMARY KEY, category TEXT NOT NULL, mem_key TEXT NOT NULL, mem_value TEXT NOT NULL, source_type TEXT NOT NULL, source_ref TEXT NOT NULL, confidence REAL NOT NULL, importance INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, reviewed_at INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE INDEX IF NOT EXISTS index_learning_review_status ON learning_review(status, created_at)")
-        db.execSQL("CREATE TABLE IF NOT EXISTS working_datasets (stable_id TEXT PRIMARY KEY, name TEXT NOT NULL, mime_type TEXT NOT NULL, content BLOB NOT NULL, sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, archive_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL, destination TEXT NOT NULL DEFAULT 'google_drive', remote_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}')")
+        db.execSQL("CREATE TABLE IF NOT EXISTS working_datasets (stable_id TEXT PRIMARY KEY, name TEXT NOT NULL, mime_type TEXT NOT NULL, content BLOB NOT NULL, sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, archive_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL, destination TEXT NOT NULL DEFAULT 'google_drive', remote_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}', verified_at INTEGER NOT NULL DEFAULT 0, local_deleted_at INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE INDEX IF NOT EXISTS index_datasets_due ON working_datasets(status, expires_at)")
+        // Internal search cache for permanent-memory query results; rebuildable and separate from Drive retrieval cache.
         db.execSQL("CREATE TABLE IF NOT EXISTS retrieval_cache (cache_key TEXT PRIMARY KEY, payload BLOB NOT NULL, source_dataset TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_accessed_at INTEGER NOT NULL DEFAULT 0, access_count INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE INDEX IF NOT EXISTS index_retrieval_cache_expiry ON retrieval_cache(expires_at)")
+        // Separate 3-day temporary local cache for verified Google Drive archive downloads.
+        db.execSQL("CREATE TABLE IF NOT EXISTS cloud_retrieval_cache (remote_reference TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, name TEXT NOT NULL, mime_type TEXT NOT NULL, payload BLOB NOT NULL, sha256 TEXT NOT NULL, cached_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_accessed_at INTEGER NOT NULL DEFAULT 0, access_count INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_cloud_retrieval_cache_expiry ON cloud_retrieval_cache(expires_at)")
         db.execSQL("CREATE TABLE IF NOT EXISTS archive_history (stable_id TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL, remote_id TEXT NOT NULL, content_sha256 TEXT NOT NULL, archived_at INTEGER NOT NULL, verified INTEGER NOT NULL)")
+    }
+
+    private fun upgradeDatasetLifecycle(db: SQLiteDatabase) {
+        addColumnIfMissing(db, "working_datasets", "verified_at", "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, "working_datasets", "local_deleted_at", "INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("CREATE TABLE IF NOT EXISTS cloud_retrieval_cache (remote_reference TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, name TEXT NOT NULL, mime_type TEXT NOT NULL, payload BLOB NOT NULL, sha256 TEXT NOT NULL, cached_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, last_accessed_at INTEGER NOT NULL DEFAULT 0, access_count INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_cloud_retrieval_cache_expiry ON cloud_retrieval_cache(expires_at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_datasets_status_created ON working_datasets(status, created_at)")
+        // Legacy rows waited 7 days before their first archive attempt. Move them to the
+        // immediate upload queue and clear any pre-verification deletion timer.
+        db.execSQL("UPDATE working_datasets SET status='uploading', archive_at=0, expires_at=0 WHERE status='pending_archive'")
+        db.execSQL("UPDATE working_datasets SET status='failed', expires_at=0 WHERE status='retry'")
+        db.execSQL("UPDATE working_datasets SET status='failed', expires_at=0, last_error=CASE WHEN last_error='' THEN 'Local content is missing after restore.' ELSE last_error END WHERE status='restore_content_missing' AND length(content)=0")
+        db.execSQL("UPDATE working_datasets SET expires_at=0 WHERE status IN ('uploading','failed') AND expires_at>0")
+        db.execSQL("UPDATE working_datasets SET verified_at = COALESCE((SELECT archived_at FROM archive_history WHERE archive_history.stable_id=working_datasets.stable_id LIMIT 1), 0) WHERE status='archived' AND verified_at=0")
     }
 
     private fun upgradeUnifiedLearning(db: SQLiteDatabase) {
@@ -654,17 +675,22 @@ class CentralMemory(
         if (name.isBlank() || content.isEmpty() || content.size > 32 * 1024 * 1024) return null
         val normalizedMetadata = JSONObject()
             .put("allowInjection", metadata.optBoolean("allowInjection", true))
-            .put("retainLocal", metadata.optBoolean("retainLocal", false))
+            // The local payload is a temporary staging copy for a verified Drive upload.
+            .put("retainLocal", true)
+            .put("stagingRetention", "7_days_after_verified_upload")
             .put("localCopyExpired", false)
         return runCatching { synchronized(writeLock) {
             val db = writableDatabase; val id = UUID.randomUUID().toString(); val now = System.currentTimeMillis()
-            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(content).joinToString("") { "%02x".format(it) }
+            val hash = sha256Hex(content)
             db.beginTransaction()
             try {
                 db.insertOrThrow("working_datasets", null, ContentValues().apply {
                     put("stable_id", id); put("name", name.take(240)); put("mime_type", mimeType.take(160)); put("content", content)
-                    put("sha256", hash); put("created_at", now); put("archive_at", MemoryLifecyclePolicy.datasetExpiry(now)); put("expires_at", MemoryLifecyclePolicy.datasetExpiry(now))
-                    put("status", "pending_archive"); put("destination", "google_drive"); put("metadata", normalizedMetadata.toString())
+                    put("sha256", hash); put("created_at", now)
+                    // First archive attempt is immediate. No 7-day deletion timer exists until verification.
+                    put("archive_at", 0L); put("expires_at", MemoryLifecyclePolicy.initialDatasetExpiresAt())
+                    put("status", "uploading"); put("destination", "google_drive"); put("metadata", normalizedMetadata.toString())
+                    put("verified_at", 0L); put("local_deleted_at", 0L)
                 })
                 if (durableStorageBytes() > storageBudgetBytes) return@runCatching null
                 db.setTransactionSuccessful(); id
@@ -672,34 +698,48 @@ class CentralMemory(
         } }.onFailure { reportMemoryIssue("DatasetPersistFailed", "Imported dataset was not persisted (${it.javaClass.simpleName}).") }.getOrNull()
     }
 
-    /** Updates only the two explicit user policy choices for a working dataset. */
+    /** Updates only the explicit injection policy for a working dataset. */
     fun updateDatasetMetadata(id: String, patch: JSONObject): Boolean = runCatching { synchronized(writeLock) {
         val db = writableDatabase
-        val row = db.rawQuery("SELECT metadata,status,length(content) FROM working_datasets WHERE stable_id=?", arrayOf(id)).use { c ->
-            if (!c.moveToFirst()) null else Triple(c.getString(0), c.getString(1), c.getLong(2))
+        val raw = db.rawQuery("SELECT metadata FROM working_datasets WHERE stable_id=?", arrayOf(id)).use { c ->
+            if (!c.moveToFirst()) null else c.getString(0)
         } ?: return@synchronized false
-        val merged = runCatching { JSONObject(row.first.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+        val merged = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrDefault(JSONObject())
         if (patch.has("allowInjection")) merged.put("allowInjection", patch.optBoolean("allowInjection"))
-        if (patch.has("retainLocal")) {
-            val requested = patch.optBoolean("retainLocal")
-            // An archived dataset whose local bytes were already cleared cannot be
-            // restored locally; avoid reporting a retained copy that does not exist.
-            val canRetain = row.second != "archived" || row.third > 0L
-            merged.put("retainLocal", requested && canRetain)
-            if (requested && !canRetain) merged.put("retainLocalUnavailable", true)
-        }
-        val values = ContentValues().apply {
-            put("metadata", merged.toString())
-            if (row.second == "archived" && !merged.optBoolean("retainLocal", false)) put("content", byteArrayOf())
-        }
-        db.update("working_datasets", values, "stable_id=?", arrayOf(id)) == 1
+        if (patch.has("retainLocal")) merged.put("retainLocalRequested", patch.optBoolean("retainLocal"))
+        merged.put("retainLocal", true)
+        db.update("working_datasets", ContentValues().apply { put("metadata", merged.toString()) }, "stable_id=?", arrayOf(id)) == 1
     } }.getOrDefault(false)
 
-    /** Removes retained local dataset copies once the 7-day local retention window expires. */
+    /**
+     * Explicitly removes only the local staging payload after verified archive upload.
+     * The authoritative Drive original, archive_history and Permanent Learning Memory are untouched.
+     */
+    fun deleteWorkingDatasetLocalCopy(id: String, now: Long = System.currentTimeMillis()): Boolean = runCatching { synchronized(writeLock) {
+        val db = writableDatabase
+        val row = db.rawQuery("SELECT status,length(content),metadata FROM working_datasets WHERE stable_id=?", arrayOf(id)).use { c ->
+            if (!c.moveToFirst()) null else Triple(c.getString(0), c.getLong(1), c.getString(2))
+        } ?: return@synchronized false
+        if (!MemoryLifecyclePolicy.canDeleteDatasetLocalCopy(row.first, row.second)) return@synchronized false
+        val metadata = runCatching { JSONObject(row.third.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+        metadata.put("localCopyExpired", true).put("localCopyDeletedByUser", true).put("localDeletedAt", now)
+        val updated = db.update(
+            "working_datasets",
+            ContentValues().apply { put("content", byteArrayOf()); put("metadata", metadata.toString()); put("local_deleted_at", now) },
+            "stable_id=? AND status='archived' AND length(content)>0",
+            arrayOf(id)
+        ) == 1
+        if (updated) runCatching {
+            diagnostics?.recordEvent("EVENT", "INFO", "MemoryArchive", "DatasetLocalCopyDeleted", "Temporary local dataset staging copy was deleted; Drive original was preserved", metadata = JSONObject().put("datasetId", id).put("deletedAt", now).toString())
+        }
+        updated
+    } }.onFailure { reportMemoryIssue("DatasetLocalDeletionFailed", "Local dataset staging copy could not be deleted (${it.javaClass.simpleName}).") }.getOrDefault(false)
+
+    /** Removes only temporary local staging copies after the 7-day post-verification window. */
     fun purgeExpiredWorkingDatasetContent(now: Long = System.currentTimeMillis()): Int = runCatching { synchronized(writeLock) {
         val db = writableDatabase
         val expired = mutableListOf<String>()
-        db.rawQuery("SELECT stable_id FROM working_datasets WHERE status='archived' AND expires_at<=? AND length(content)>0", arrayOf(now.toString())).use { c ->
+        db.rawQuery("SELECT stable_id FROM working_datasets WHERE status='archived' AND expires_at>0 AND expires_at<=? AND length(content)>0", arrayOf(now.toString())).use { c ->
             while (c.moveToNext()) expired += c.getString(0)
         }
         if (expired.isEmpty()) return@synchronized 0
@@ -707,24 +747,44 @@ class CentralMemory(
         db.beginTransaction()
         try {
             for (id in expired) {
-                val raw = db.rawQuery("SELECT metadata FROM working_datasets WHERE stable_id=? AND length(content)>0", arrayOf(id)).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: continue
-                val metadata = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrDefault(JSONObject())
-                metadata.put("localCopyExpired", true)
-                removed += db.update("working_datasets", ContentValues().apply { put("content", byteArrayOf()); put("metadata", metadata.toString()) }, "stable_id=?", arrayOf(id))
+                val row = db.rawQuery("SELECT status,expires_at,length(content),metadata FROM working_datasets WHERE stable_id=? AND length(content)>0", arrayOf(id)).use { c ->
+                    if (!c.moveToFirst()) null else listOf(c.getString(0), c.getLong(1), c.getLong(2), c.getString(3))
+                } ?: continue
+                if (!MemoryLifecyclePolicy.shouldPurgeDatasetStagingCopy(row[0] as String, row[1] as Long, row[2] as Long, now)) continue
+                val metadata = runCatching { JSONObject((row[3] as String).ifBlank { "{}" }) }.getOrDefault(JSONObject())
+                metadata.put("localCopyExpired", true).put("localCopyDeletedByUser", false).put("localDeletedAt", now)
+                removed += db.update(
+                    "working_datasets",
+                    ContentValues().apply { put("content", byteArrayOf()); put("metadata", metadata.toString()); put("local_deleted_at", now) },
+                    "stable_id=? AND status='archived' AND expires_at>0 AND expires_at<=? AND length(content)>0",
+                    arrayOf(id, now.toString())
+                )
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        if (removed > 0) runCatching {
+            diagnostics?.recordEvent("EVENT", "INFO", "MemoryArchive", "DatasetStagingCopyExpired", "Expired temporary local dataset staging copies were removed; Drive originals and permanent memories were preserved", metadata = JSONObject().put("removed", removed).put("deletedAt", now).put("reason", "seven_day_post_verification_expiry").toString())
+        }
         removed
     } }.onFailure { reportMemoryIssue("DatasetLocalCopyCleanupFailed", "Expired local dataset copy cleanup failed (${it.javaClass.simpleName}).") }.getOrDefault(0)
 
     fun listWorkingDatasets(limit: Int = 200): JSONArray = JSONArray().also { out -> runCatching {
-        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata,length(content) FROM working_datasets ORDER BY created_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
-            while (c.moveToNext()) out.put(JSONObject().apply {
-                put("id", c.getString(0)); put("name", c.getString(1)); put("mimeType", c.getString(2)); put("sha256", c.getString(3)); put("createdAt", c.getLong(4))
-                put("archiveAt", c.getLong(5)); put("expiresAt", c.getLong(6)); put("status", c.getString(7)); put("destination", c.getString(8)); put("remoteId", c.getString(9))
-                put("attempts", c.getInt(10)); put("lastError", c.getString(11)); put("metadata", c.getString(12)); put("sizeBytes", c.getLong(13))
-                put("remainingDays", MemoryLifecyclePolicy.remainingDays(c.getLong(6), System.currentTimeMillis()))
-            })
+        val now = System.currentTimeMillis()
+        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata,length(content),verified_at,local_deleted_at FROM working_datasets ORDER BY created_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
+            while (c.moveToNext()) {
+                val status = c.getString(7)
+                val sizeBytes = c.getLong(13)
+                val expiresAt = c.getLong(6)
+                val localRetentionActive = status == "archived" && sizeBytes > 0L && expiresAt > 0L
+                out.put(JSONObject().apply {
+                    put("id", c.getString(0)); put("name", c.getString(1)); put("mimeType", c.getString(2)); put("sha256", c.getString(3)); put("createdAt", c.getLong(4))
+                    put("archiveAt", c.getLong(5)); put("expiresAt", expiresAt); put("status", status); put("destination", c.getString(8)); put("remoteId", c.getString(9))
+                    put("attempts", c.getInt(10)); put("lastError", c.getString(11)); put("metadata", c.getString(12)); put("sizeBytes", sizeBytes)
+                    put("verifiedAt", c.getLong(14)); put("localDeletedAt", c.getLong(15)); put("hasLocalCopy", sizeBytes > 0L)
+                    put("localCopyExpiresAt", if (localRetentionActive) expiresAt else 0L)
+                    put("remainingDays", if (localRetentionActive) MemoryLifecyclePolicy.remainingDays(expiresAt, now) else 0)
+                })
+            }
         }
     }.onFailure { reportMemoryIssue("DatasetListFailed", "Dataset status could not be read (${it.javaClass.simpleName}).") } }
 
@@ -734,45 +794,88 @@ class CentralMemory(
             if (!c.moveToFirst()) null else DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getString(5), c.getLong(6))
         }
     }.getOrNull()
+
+    /** Immediate upload queue: no first-upload delay; failed uploads retain local staging content and retry safely. */
     fun dueDatasets(now: Long = System.currentTimeMillis(), limit: Int = 10): List<DatasetToArchive> = runCatching {
         buildList {
-            readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE status IN ('pending_archive','retry') AND archive_at<=? ORDER BY archive_at LIMIT ?", arrayOf(now.toString(), limit.coerceIn(1, 25).toString())).use { c ->
+            readableDatabase.rawQuery(
+                "SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE status IN ('uploading','failed','pending_archive','retry') AND length(content)>0 ORDER BY created_at ASC LIMIT ?",
+                arrayOf(limit.coerceIn(1, 25).toString())
+            ).use { c ->
                 while (c.moveToNext()) add(DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getString(5), c.getLong(6)))
             }
         }
-    }.getOrElse { reportMemoryIssue("DatasetDueReadFailed", "Due archive records could not be read (${it.javaClass.simpleName})."); emptyList() }
+    }.getOrElse { reportMemoryIssue("DatasetDueReadFailed", "Due upload records could not be read (${it.javaClass.simpleName})."); emptyList() }
+
+    fun markDatasetUploading(id: String): Boolean = runCatching {
+        writableDatabase.execSQL("UPDATE working_datasets SET status='uploading', last_error='' WHERE stable_id=? AND status IN ('failed','pending_archive','retry')", arrayOf(id))
+        true
+    }.getOrDefault(false)
 
     fun markDatasetArchiveVerified(id: String, remoteId: String, verifiedSha256: String): Boolean = runCatching { synchronized(writeLock) {
         val db = writableDatabase; db.beginTransaction()
         try {
-            val expected = db.rawQuery("SELECT name,sha256,destination,metadata FROM working_datasets WHERE stable_id=? AND status IN ('pending_archive','retry')", arrayOf(id)).use { c ->
-                if (!c.moveToFirst()) null else JSONObject()
-                    .put("name", c.getString(0)).put("sha256", c.getString(1)).put("destination", c.getString(2))
-                    .put("metadata", c.getString(3).ifBlank { "{}" })
+            val current = db.rawQuery("SELECT name,sha256,destination,metadata,status,remote_id,expires_at FROM working_datasets WHERE stable_id=?", arrayOf(id)).use { c ->
+                if (!c.moveToFirst()) null else listOf(
+                    c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5),
+                    c.getLong(6)
+                )
             } ?: return@synchronized false
-            if (remoteId.isBlank() || !expected.optString("sha256").equals(verifiedSha256, true)) return@synchronized false
+            val name = current[0] as String
+            val expectedSha = current[1] as String
+            val destination = current[2] as String
+            val rawMetadata = current[3] as String
+            val currentStatus = current[4] as String
+            val currentRemoteId = current[5] as String
+            val currentExpiresAt = current[6] as Long
+            if (remoteId.isBlank() || !expectedSha.equals(verifiedSha256, true)) return@synchronized false
+            if (currentStatus == "archived") {
+                // Duplicate verification is idempotent and must never extend the 7-day retention window.
+                // A legacy row may lack verified_at yet still be archived under the same remote id.
+                val alreadyVerified = currentRemoteId == remoteId
+                if (alreadyVerified) { db.setTransactionSuccessful(); return@synchronized true }
+                return@synchronized false
+            }
+            if (!MemoryLifecyclePolicy.isDatasetUploadDue(currentStatus)) return@synchronized false
             val now = System.currentTimeMillis()
-            db.insertOrThrow("archive_history", null, ContentValues().apply { put("stable_id", id); put("name", expected.optString("name")); put("destination", expected.optString("destination")); put("remote_id", remoteId); put("content_sha256", verifiedSha256); put("archived_at", now); put("verified", 1) })
-            val metadata = runCatching { JSONObject(expected.optString("metadata")) }.getOrDefault(JSONObject())
-            val retainLocal = metadata.optBoolean("retainLocal", false)
-            metadata.put("localCopyRetained", retainLocal)
-            val retentionExpiresAt = if (retainLocal) MemoryLifecyclePolicy.datasetExpiry(now) else 0L
-            if (retainLocal) metadata.put("localRetentionExpiresAt", retentionExpiresAt)
+            db.insertWithOnConflict("archive_history", null, ContentValues().apply {
+                put("stable_id", id); put("name", name); put("destination", destination)
+                put("remote_id", remoteId); put("content_sha256", verifiedSha256); put("archived_at", now); put("verified", 1)
+            }, SQLiteDatabase.CONFLICT_REPLACE)
+            val metadata = runCatching { JSONObject(rawMetadata.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+            // The 7-day staging-retention timer starts only now, after successful upload and SHA-256 readback.
+            val retentionExpiresAt = MemoryLifecyclePolicy.datasetRetentionAfterVerification(currentStatus, currentExpiresAt, now)
+            metadata.put("localCopyRetained", true).put("localCopyExpired", false)
+                .put("stagingRetentionStartedAt", now).put("localRetentionExpiresAt", retentionExpiresAt)
             val values = ContentValues().apply {
                 put("status", "archived"); put("remote_id", remoteId); put("last_error", ""); put("metadata", metadata.toString())
-                if (retainLocal) put("expires_at", retentionExpiresAt) else put("content", byteArrayOf())
+                put("expires_at", retentionExpiresAt); put("verified_at", now); put("archive_at", now)
+                // Local staging content is retained until expiry or explicit user deletion.
             }
-            val updated = db.update("working_datasets", values, "stable_id=? AND sha256=?", arrayOf(id, verifiedSha256)) == 1
+            val updated = db.update("working_datasets", values, "stable_id=? AND sha256=? AND status IN ('uploading','failed','pending_archive','retry')", arrayOf(id, expectedSha)) == 1
             if (updated) db.setTransactionSuccessful()
             updated
         } finally { db.endTransaction() }
     } }.onFailure { reportMemoryIssue("DatasetArchiveCommitFailed", "Verified archive could not be committed (${it.javaClass.simpleName}).") }.getOrDefault(false)
 
-    fun recordDatasetArchiveFailure(id: String, reason: String): Boolean = runCatching {
-        writableDatabase.execSQL("UPDATE working_datasets SET status='retry',attempts=attempts+1,last_error=? WHERE stable_id=?", arrayOf(reason.take(300), id)); true
+    fun recordDatasetArchiveFailure(id: String, reason: String, countAttempt: Boolean = true): Boolean = runCatching {
+        val safeReason = reason.take(300)
+        if (countAttempt) {
+            writableDatabase.execSQL(
+                "UPDATE working_datasets SET status='failed',attempts=attempts+1,last_error=? WHERE stable_id=? AND status IN ('uploading','failed','pending_archive','retry')",
+                arrayOf(safeReason, id)
+            )
+        } else {
+            writableDatabase.execSQL(
+                "UPDATE working_datasets SET status='failed',last_error=? WHERE stable_id=? AND status IN ('uploading','failed','pending_archive','retry')",
+                arrayOf(safeReason, id)
+            )
+        }
+        true
     }.getOrDefault(false)
 
-    fun putRetrievalCache(key: String, payload: ByteArray, sourceDataset: String = ""): Boolean {
+    // Internal permanent-memory search cache (rebuildable; not the Drive retrieval cache).
+    fun putSearchCache(key: String, payload: ByteArray, sourceDataset: String = ""): Boolean {
         if (key.isBlank() || payload.size > 8 * 1024 * 1024) return false
         val now = System.currentTimeMillis()
         return runCatching { writableDatabase.insertWithOnConflict("retrieval_cache", null, ContentValues().apply {
@@ -781,8 +884,8 @@ class CentralMemory(
         }, SQLiteDatabase.CONFLICT_REPLACE) != -1L }.getOrDefault(false)
     }
 
-    fun getRetrievalCache(key: String, now: Long = System.currentTimeMillis()): ByteArray? {
-        deleteExpiredRetrievalCache(now)
+    fun getSearchCache(key: String, now: Long = System.currentTimeMillis()): ByteArray? {
+        deleteExpiredSearchCache(now)
         return runCatching {
             writableDatabase.rawQuery("SELECT payload FROM retrieval_cache WHERE cache_key=? AND expires_at>?", arrayOf(key, now.toString())).use { c ->
                 if (!c.moveToFirst()) null else c.getBlob(0).also { writableDatabase.execSQL("UPDATE retrieval_cache SET last_accessed_at=?,access_count=access_count+1 WHERE cache_key=?", arrayOf(now, key)) }
@@ -790,20 +893,76 @@ class CentralMemory(
         }.getOrNull()
     }
 
-    fun getRetrievalCacheCount(): Long = runCatching { countRows(readableDatabase, "retrieval_cache") }.getOrDefault(0L)
+    fun deleteExpiredSearchCache(now: Long = System.currentTimeMillis()): Int = runCatching {
+        writableDatabase.delete("retrieval_cache", "expires_at<=?", arrayOf(now.toString()))
+    }.getOrDefault(0)
 
-    fun listRetrievalCacheStatus(limit: Int = 200): JSONArray = JSONArray().also { out ->
-        deleteExpiredRetrievalCache()
-        runCatching {
-            readableDatabase.rawQuery("SELECT cache_key,source_dataset,created_at,expires_at,last_accessed_at,access_count,length(payload) FROM retrieval_cache ORDER BY expires_at LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
-                while (c.moveToNext()) out.put(JSONObject().put("key", c.getString(0)).put("sourceDataset", c.getString(1)).put("createdAt", c.getLong(2)).put("expiresAt", c.getLong(3)).put("lastAccessedAt", c.getLong(4)).put("accessCount", c.getInt(5)).put("sizeBytes", c.getLong(6)).put("remainingDays", MemoryLifecyclePolicy.remainingDays(c.getLong(3), System.currentTimeMillis())))
-            }
-        }.onFailure { reportMemoryIssue("RetrievalCacheListFailed", "Retrieval cache status could not be read (${it.javaClass.simpleName}).") }
+    data class CachedCloudDataset(
+        val remoteReference: String, val datasetId: String, val name: String, val mimeType: String,
+        val sha256: String, val payload: ByteArray, val cachedAt: Long, val expiresAt: Long
+    )
+
+    /** Stores only a downloaded payload whose SHA-256 was already verified; 3-day timer starts now. */
+    fun putCloudRetrievalCache(
+        remoteReference: String, datasetId: String, name: String, mimeType: String,
+        sha256: String, payload: ByteArray, now: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (remoteReference.isBlank() || datasetId.isBlank() || payload.isEmpty() || payload.size > 32 * 1024 * 1024) return false
+        if (!sha256Hex(payload).equals(sha256.trim(), ignoreCase = true)) return false
+        return runCatching { writableDatabase.insertWithOnConflict("cloud_retrieval_cache", null, ContentValues().apply {
+            put("remote_reference", remoteReference.take(300)); put("dataset_id", datasetId.take(120)); put("name", name.take(240))
+            put("mime_type", mimeType.take(160)); put("payload", payload); put("sha256", sha256.trim().lowercase())
+            put("cached_at", now); put("expires_at", MemoryLifecyclePolicy.cacheExpiry(now)); put("last_accessed_at", now); put("access_count", 0)
+        }, SQLiteDatabase.CONFLICT_REPLACE) != -1L }.getOrDefault(false)
     }
 
-    fun deleteExpiredRetrievalCache(now: Long = System.currentTimeMillis()): Int = runCatching {
-        writableDatabase.delete("retrieval_cache", "expires_at<=?", arrayOf(now.toString())).also { removed ->
-            if (removed > 0) runCatching { diagnostics?.recordEvent("EVENT", "INFO", "CentralMemory", "RetrievalCacheExpired", "Expired local retrieval cache entries were removed; source archives were preserved", metadata = JSONObject().put("removed", removed).put("deletedAt", now).put("reason", "three_day_expiry").toString()) }
+    fun getCloudRetrievalCache(remoteReference: String, now: Long = System.currentTimeMillis()): CachedCloudDataset? {
+        deleteExpiredCloudRetrievalCache(now)
+        return runCatching {
+            val db = writableDatabase
+            val cached = db.rawQuery(
+                "SELECT dataset_id,name,mime_type,payload,sha256,cached_at,expires_at FROM cloud_retrieval_cache WHERE remote_reference=? AND expires_at>? AND cached_at>0",
+                arrayOf(remoteReference, now.toString())
+            ).use { c ->
+                if (!c.moveToFirst()) null else CachedCloudDataset(
+                    remoteReference, c.getString(0), c.getString(1), c.getString(2), c.getString(4), c.getBlob(3), c.getLong(5), c.getLong(6)
+                )
+            } ?: return@runCatching null
+            if (cached.payload.isEmpty() || !sha256Hex(cached.payload).equals(cached.sha256, ignoreCase = true)) {
+                cached.payload.fill(0)
+                db.delete("cloud_retrieval_cache", "remote_reference=?", arrayOf(remoteReference))
+                return@runCatching null
+            }
+            db.execSQL("UPDATE cloud_retrieval_cache SET last_accessed_at=?,access_count=access_count+1 WHERE remote_reference=?", arrayOf(now, remoteReference))
+            cached
+        }.getOrNull()
+    }
+
+    fun getCloudRetrievalCacheCount(now: Long = System.currentTimeMillis()): Long {
+        deleteExpiredCloudRetrievalCache(now)
+        return runCatching { countRows(readableDatabase, "cloud_retrieval_cache") }.getOrDefault(0L)
+    }
+
+    fun listCloudRetrievalCacheStatus(limit: Int = 200, now: Long = System.currentTimeMillis()): JSONArray = JSONArray().also { out ->
+        deleteExpiredCloudRetrievalCache(now)
+        runCatching {
+            readableDatabase.rawQuery("SELECT remote_reference,dataset_id,name,mime_type,sha256,cached_at,expires_at,last_accessed_at,access_count,length(payload) FROM cloud_retrieval_cache ORDER BY expires_at LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
+                while (c.moveToNext()) out.put(JSONObject()
+                    .put("remoteReference", c.getString(0)).put("datasetId", c.getString(1)).put("name", c.getString(2))
+                    .put("mimeType", c.getString(3)).put("sha256", c.getString(4))
+                    .put("cachedAt", c.getLong(5)).put("createdAt", c.getLong(5)).put("expiresAt", c.getLong(6))
+                    .put("lastAccessedAt", c.getLong(7)).put("accessCount", c.getInt(8)).put("sizeBytes", c.getLong(9))
+                    .put("remainingDays", MemoryLifecyclePolicy.remainingDays(c.getLong(6), now)))
+            }
+        }.onFailure { reportMemoryIssue("RetrievalCacheListFailed", "Drive retrieval cache status could not be read (${it.javaClass.simpleName}).") }
+    }
+
+    /** Deletes only expired temporary Drive download cache rows; Drive originals are never touched. */
+    fun deleteExpiredCloudRetrievalCache(now: Long = System.currentTimeMillis()): Int = runCatching {
+        writableDatabase.delete("cloud_retrieval_cache", "expires_at<=?", arrayOf(now.toString())).also { removed ->
+            if (removed > 0) runCatching {
+                diagnostics?.recordEvent("EVENT", "INFO", "CentralMemory", "RetrievalCacheExpired", "Expired local Drive retrieval cache entries were removed; source archives were preserved", metadata = JSONObject().put("removed", removed).put("deletedAt", now).put("reason", "three_day_expiry").toString())
+            }
         }
     }.onFailure { reportMemoryIssue("RetrievalCacheCleanupFailed", "Expired retrieval cache cleanup failed (${it.javaClass.simpleName}).") }.getOrDefault(0)
 
@@ -819,6 +978,9 @@ class CentralMemory(
         return listOf(base, File(base.path + "-wal"), File(base.path + "-shm"), File(base.path + "-journal"))
             .sumOf { if (it.isFile) it.length() else 0L }
     }
+
+    private fun sha256Hex(data: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
 
     private fun durableStorageBytes(): Long {
         val base = appContext.getDatabasePath("syna_central_memory.db")
@@ -953,10 +1115,38 @@ class CentralMemory(
                 try {
                     db.delete("memories", null, null)
                     db.delete("memory_revisions", null, null)
+                    db.delete("memory_vectors", null, null)
+                    db.delete("retrieval_cache", null, null)
                     db.setTransactionSuccessful()
                 } finally { db.endTransaction() }
             }
         }.onFailure { reportMemoryIssue("MemoryClearFailed", "Clearing memories failed (${it.javaClass.simpleName}).") }
+    }
+
+    /**
+     * Destructive app reset: removes every local memory/archive/cache table and restores
+     * default learning configuration. Used only by the explicit Reset Application action;
+     * cleanup workers never call this method.
+     */
+    fun clearAllLocalData() {
+        runCatching {
+            synchronized(writeLock) {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    listOf(
+                        "messages", "memories", "memory_revisions", "memory_vectors",
+                        "retrieval_cache", "cloud_retrieval_cache", "working_datasets",
+                        "archive_history", "learning_review", "learning_history",
+                        "knowledge_relationships", "temporary_memories", "learning_config"
+                    ).forEach { db.delete(it, null, null) }
+                    val now = System.currentTimeMillis()
+                    db.execSQL("INSERT OR IGNORE INTO learning_config(config_key,config_value,updated_at) VALUES ('engine_version','1',?)", arrayOf(now))
+                    db.execSQL("INSERT OR IGNORE INTO learning_config(config_key,config_value,updated_at) VALUES ('temporary_ttl_days','30',?)", arrayOf(now))
+                    db.setTransactionSuccessful()
+                } finally { db.endTransaction() }
+            }
+        }.onFailure { reportMemoryIssue("ApplicationResetFailed", "Resetting local memory data failed (${it.javaClass.simpleName}).") }
     }
 
     fun appendMessage(role: String, content: String): Boolean {
@@ -1040,7 +1230,7 @@ class CentralMemory(
         }
         result.put("messages", messages)
         val datasets = JSONArray()
-        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata FROM working_datasets ORDER BY created_at", null).use { c ->
+        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata,verified_at,local_deleted_at FROM working_datasets ORDER BY created_at", null).use { c ->
             while (c.moveToNext()) datasets.put(JSONObject().apply {
                 put("id", c.getString(0)); put("name", c.getString(1)); put("mimeType", c.getString(2))
                 val bytes = c.getBlob(3)
@@ -1053,6 +1243,7 @@ class CentralMemory(
                 put("destination", c.getString(9)); put("remoteId", c.getString(10)); put("attempts", c.getInt(11))
                 val error = c.getString(12); put("lastError", if (MemoryStoragePolicy.appearsToContainSecret(error)) "sensitive_error_redacted" else error)
                 val metadata = c.getString(13); put("metadata", if (MemoryStoragePolicy.appearsToContainSecret(metadata)) "{}" else metadata)
+                put("verifiedAt", c.getLong(14)); put("localDeletedAt", c.getLong(15))
             })
         }
         val archives = JSONArray()
@@ -1062,6 +1253,7 @@ class CentralMemory(
         }
         result.put("workingDatasets", datasets).put("archiveReferences", archives)
             .put("retrievalCacheCount", countRows(readableDatabase, "retrieval_cache"))
+            .put("cloudRetrievalCacheCount", countRows(readableDatabase, "cloud_retrieval_cache"))
             .put("learningReview", getLearningReviewRecords())
             .put("temporaryMemories", exportTemporaryMemories())
             .put("memoryRevisions", exportMemoryRevisions())
@@ -1152,7 +1344,7 @@ class CentralMemory(
             db.beginTransaction()
             try {
                 if (replace) {
-                    listOf("memories", "memory_revisions", "memory_vectors", "messages", "learning_review", "working_datasets", "retrieval_cache", "archive_history", "learning_history", "knowledge_relationships", "temporary_memories", "learning_config").forEach { db.delete(it, null, null) }
+                    listOf("memories", "memory_revisions", "memory_vectors", "messages", "learning_review", "working_datasets", "retrieval_cache", "cloud_retrieval_cache", "archive_history", "learning_history", "knowledge_relationships", "temporary_memories", "learning_config").forEach { db.delete(it, null, null) }
                 }
                 var factCount = 0
                 for (i in 0 until facts.length()) {
@@ -1200,13 +1392,19 @@ class CentralMemory(
                         require(digest.equals(item.optString("sha256"), true)) { "Dataset integrity check failed" }
                     }
                     val id = item.optString("id").ifBlank { UUID.randomUUID().toString() }
+                    val status = MemoryLifecyclePolicy.normalizeRestoredDatasetStatus(item.optString("status", "uploading"), content.isEmpty())
+                    val verifiedAt = item.optLong("verifiedAt", 0L)
+                    val expiresAt = MemoryLifecyclePolicy.restoredDatasetExpiresAt(status, item.optLong("expiresAt", 0L))
+                    val createdAt = item.optLong("createdAt")
+                    val archiveAt = MemoryLifecyclePolicy.restoredDatasetArchiveAt(status, item.optLong("archiveAt", 0L), createdAt)
                     db.insertWithOnConflict("working_datasets", null, ContentValues().apply {
                         put("stable_id", id); put("name", item.optString("name")); put("mime_type", item.optString("mimeType", "application/octet-stream")); put("content", content)
-                        put("sha256", item.optString("sha256")); put("created_at", item.optLong("createdAt")); put("archive_at", item.optLong("archiveAt")); put("expires_at", item.optLong("expiresAt"))
-                        put("status", if (content.isEmpty() && item.optString("status") != "archived") "restore_content_missing" else item.optString("status", "pending_archive"))
+                        put("sha256", item.optString("sha256")); put("created_at", createdAt); put("archive_at", archiveAt); put("expires_at", expiresAt)
+                        put("status", status)
                         put("destination", item.optString("destination", "google_drive")); put("remote_id", safeExportReference(item.optString("remoteId"))); put("attempts", item.optInt("attempts"))
                         put("last_error", safeExportReference(item.optString("lastError")))
                         put("metadata", safeExportReference(item.optString("metadata", "{}")).let { if (it == "sensitive_reference_redacted") "{}" else it })
+                        put("verified_at", verifiedAt); put("local_deleted_at", item.optLong("localDeletedAt", 0L))
                     }, SQLiteDatabase.CONFLICT_IGNORE)
                 }
                 val archives = snapshot.optJSONArray("archiveReferences") ?: JSONArray()
@@ -1262,6 +1460,8 @@ class CentralMemory(
                         put("config_key", key); put("config_value", value); put("updated_at", System.currentTimeMillis())
                     }, SQLiteDatabase.CONFLICT_REPLACE)
                 }
+                // Merged facts must not stay hidden behind a pre-restore query cache.
+                db.delete("retrieval_cache", null, null)
                 require(durableStorageBytes() <= storageBudgetBytes) { "Restore exceeds configured memory storage budget" }
                 db.setTransactionSuccessful()
                 JSONObject().put("ok", true).put("factsRestored", factCount).put("messagesRestored", messages.length()).put("workingDatasets", datasets.length()).put("reviewRecords", reviews.length())

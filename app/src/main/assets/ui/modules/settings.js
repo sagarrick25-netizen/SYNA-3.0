@@ -48,6 +48,9 @@ export class SettingsController {
     this.onSettingsSaved = onSettingsSaved;
     this.onResetApp = onResetApp;
     this.activeSection = null;
+    this.cloudAuthPending = null;
+    this.cloudAuthFallbackTimer = null;
+    this.toastTimer = null;
   }
 
   open(initialSection = null) {
@@ -233,31 +236,65 @@ export class SettingsController {
         const learningHistory = JSON.parse(this.bridge.getLearningHistory());
         const temporaryItems = JSON.parse(this.bridge.getTemporaryMemories());
 
-        const factCard = (f) => `<div class="mem-item"><div class="mem-head"><strong>${escapeHtml(f.category)} · ${escapeHtml(f.key)}</strong><div class="mem-actions compact"><button class="mini-btn edit-fact" data-key="${escapeHtml(f.key)}">Edit</button><button class="mini-btn danger delete-fact" data-key="${escapeHtml(f.key)}">Delete</button></div></div><div class="mem-val multiline-value">${escapeHtml(f.value)}</div><div class="control-sub">ID ${escapeHtml(f.stableId || "—")} · ${escapeHtml(f.sourceType || "unknown")}${f.sourceRef ? ` · ref ${escapeHtml(f.sourceRef)}` : ""} · confidence ${Math.round(Number(f.confidence || 0) * 100)}% · ${escapeHtml(f.verificationStatus || "unverified")} · ${f.indexed ? "indexed" : "not indexed"} · ${new Date(Number(f.updatedAt || 0)).toLocaleString()}</div></div>`;
+        const metaBlock = (rows) => rows.filter(Boolean).map(([label, value]) =>
+          `<div><span class="mem-meta-label">${escapeHtml(label)}:</span> ${escapeHtml(String(value))}</div>`).join("");
+
+        const factCard = (f) => {
+          const meta = metaBlock([
+            ["ID", f.stableId || "—"],
+            ["Source", `${f.sourceType || "unknown"}${f.sourceRef ? ` · ${f.sourceRef}` : ""}`],
+            ["Confidence", `${Math.round(Number(f.confidence || 0) * 100)}%`],
+            ["Verification", f.verificationStatus || "unverified"],
+            ["Index", f.indexed ? "indexed" : "not indexed"],
+            ["Updated", new Date(Number(f.updatedAt || 0)).toLocaleString()]
+          ]);
+          return `<div class="mem-item"><div class="mem-head"><strong class="mem-title">${escapeHtml(f.category)} · ${escapeHtml(f.key)}</strong><div class="mem-actions compact"><button class="mini-btn edit-fact" data-key="${escapeHtml(f.key)}">Edit</button><button class="mini-btn danger delete-fact" data-key="${escapeHtml(f.key)}">Delete</button></div></div><div class="mem-val multiline-value">${escapeHtml(f.value)}</div><details class="mem-details"><summary>Details</summary><div class="mem-meta">${meta}</div></details></div>`;
+        };
 
         const datasetPolicy = (d) => {
           try { return JSON.parse(d.metadata || "{}"); } catch { return {}; }
+        };
+        const datasetStatusLabel = (status) => {
+          if (status === "archived") return "Archive Verified";
+          if (status === "uploading" || status === "pending_archive") return "Uploading";
+          if (status === "failed" || status === "retry") return "Upload Failed";
+          return String(status || "Unknown").replace(/_/g, " ");
+        };
+        const datasetStatusClass = (status) => status === "archived" ? "ok" : ((status === "failed" || status === "retry") ? "error" : "warn");
+        const datasetHasLocal = (d) => d.hasLocalCopy !== undefined ? Boolean(d.hasLocalCopy) : Number(d.sizeBytes || 0) > 0;
+        const datasetSummary = (d) => {
+          const hasLocal = datasetHasLocal(d);
+          if (d.status === "archived") {
+            if (hasLocal && Number(d.localCopyExpiresAt || d.expiresAt || 0) > 0) {
+              const days = Number(d.remainingDays || 0);
+              return `Archive Verified · Local Copy Expires In ${days > 0 ? `${days} day(s)` : "less than 1 day"}`;
+            }
+            return "Archive Verified · Local copy deleted · Drive original preserved";
+          }
+          if (d.status === "failed" || d.status === "retry") return "Upload Failed · Temporary local copy retained for retry · Connect Drive and retry";
+          if (d.status === "uploading" || d.status === "pending_archive") return "Uploading to Google Drive · Temporary local copy retained until verified";
+          return `${datasetStatusLabel(d.status)} · Temporary local copy retained`;
         };
 
         this.detailEl.innerHTML = `
           <div class="settings-hero">
             <div class="settings-hero-title">${iconSvg("memory")} Memory &amp; Learning</div>
-            <div class="settings-hero-sub">Three separate stores: Permanent Learning Memory (local SQLite), Learning Review Inbox (local pending candidates), and Cloud Dataset Storage (Google Drive archive). Free-only AI routing and private vault content remain separate.</div>
+            <div class="settings-hero-sub">Three separate stores: Permanent Memory (local SQLite), Review Inbox (pending candidates) and Cloud Datasets (Google Drive). Cloud retrieval uses a separate 3-day local cache.</div>
           </div>
 
           <div class="settings-subsection">
-            <div class="section-label">Permanent Learning Memory</div>
+            <div class="section-label">Permanent Memory</div>
             <div class="mem-item">
-              <strong>Local SQLite source of truth · ${escapeHtml(learningStatus.state || "unknown")}</strong>
+              <div class="mem-head"><strong>Local SQLite · ${escapeHtml(learningStatus.state || "unknown")}</strong><span class="status-pill ok">Local</span></div>
               <div class="mem-val">${escapeHtml(learningStatus.description || "Learning status is unavailable.")}</div>
-              <div class="control-sub">${usedMb} MB used of ${budgetMb} MB, including SQLite sidecars and local indexes · ${Number(learningStatus.permanentRecords || 0)} permanent records · ${Number(learningStatus.indexedRecords || 0)} indexed records. Each record has a stable UUID, provenance and vector/FTS index status.</div>
+              <div class="control-sub">${usedMb} MB used of ${budgetMb} MB · ${Number(learningStatus.permanentRecords || 0)} permanent records · ${Number(learningStatus.indexedRecords || 0)} indexed. Permanent memories never expire after 7 days and are never deleted by dataset cache cleanup.</div>
               <label>Storage budget (10–512 MB)</label>
               <input id="s-memory-budget" type="number" min="10" max="512" value="${budgetMb}" />
               <button id="s-memory-budget-save" class="mini-btn">Save Storage Budget</button>
             </div>
             <div class="mem-item settings-card">
               <strong>Permanent memory editor</strong>
-              <div class="mem-val">Write or edit a long-lived memory in the multiline editor. Saving creates/updates a single SQLite record with a stable UUID and re-indexes it for search.</div>
+              <div class="mem-val">Write or edit a long-lived memory in the multiline editor. Saving creates or updates one SQLite record with a stable UUID and re-indexes it for search.</div>
               <label>Category</label><input id="memory-editor-category" type="text" value="user" placeholder="user" />
               <label>Memory key</label><input id="memory-editor-key" type="text" placeholder="unique_key" />
               <label>Memory content</label><textarea id="managed-memory-editor" class="memory-editor" rows="5" placeholder="Write the permanent fact or knowledge to remember..."></textarea>
@@ -271,14 +308,14 @@ export class SettingsController {
               <button id="memory-backup-export" class="primary-btn">Export Complete Backup</button>
               <button id="memory-backup-import" class="mini-btn">Restore Backup</button>
             </div>
-            <label>Search Permanent Learning Memory</label>
+            <label>Search Permanent Memory</label>
             <input id="managed-memory-search" placeholder="Search saved knowledge by key, category or content" />
             <div id="managed-memory-facts" class="memory-list">${facts.map(factCard).join("") || `<div class="diag-empty">No permanent facts saved.</div>`}</div>
           </div>
 
           <div class="settings-subsection">
-            <div class="section-label">Learning Review Inbox · ${review.length} pending</div>
-            <div class="mem-val section-note">AI-generated and cloud-extracted candidates never become permanent automatically. Approve, edit and approve, or reject each item. Duplicate and conflict checks are shown before you approve.</div>
+            <div class="section-label">Review Inbox · ${review.length} pending</div>
+            <div class="mem-val section-note">Candidates never become permanent automatically. Approve, edit and approve, or reject each item.</div>
             <div id="learning-review" class="memory-list">${review.map((r) => {
               const duplicate = r.hasConflict
                 ? `<div class="review-alert conflict">Conflict: permanent memory “${escapeHtml(r.key)}” currently stores “${escapeHtml(r.existingValue ?? "")}”. Approving will update and mark this as a user correction.</div>`
@@ -287,58 +324,115 @@ export class SettingsController {
                   : (r.duplicateType === "same_value_other_key"
                     ? `<div class="review-alert">Same value already stored under key “${escapeHtml(r.existingValueKey ?? "")}”.</div>`
                     : ""));
-              return `<div class="mem-item"><div class="mem-head"><strong>${escapeHtml(r.category)} · ${escapeHtml(r.key)}</strong></div>${duplicate}<label>Edit before approval</label><textarea class="review-value" data-id="${escapeHtml(r.stableId)}" rows="3">${escapeHtml(r.value)}</textarea><div class="control-sub">Candidate only · ${escapeHtml(r.sourceType || "unknown")}${r.sourceRef ? ` · ref ${escapeHtml(r.sourceRef)}` : ""} · ${Math.round(Number(r.confidence || 0) * 100)}% confidence · ${escapeHtml(r.candidateType || "candidate")} · ID ${escapeHtml(r.stableId)} · ${new Date(Number(r.createdAt || 0)).toLocaleString()}</div><div class="mem-actions"><button class="mini-btn approve-review" data-id="${escapeHtml(r.stableId)}">Approve / Save Edit</button><button class="mini-btn danger reject-review" data-id="${escapeHtml(r.stableId)}">Reject</button></div></div>`;
+              const meta = metaBlock([
+                ["ID", r.stableId || "—"],
+                ["Source", `${r.sourceType || "unknown"}${r.sourceRef ? ` · ${r.sourceRef}` : ""}`],
+                ["Confidence", `${Math.round(Number(r.confidence || 0) * 100)}%`],
+                ["Candidate type", r.candidateType || "candidate"],
+                ["Created", new Date(Number(r.createdAt || 0)).toLocaleString()]
+              ]);
+              return `<div class="mem-item"><div class="mem-head"><strong class="mem-title">${escapeHtml(r.category)} · ${escapeHtml(r.key)}</strong><span class="status-pill warn">Pending</span></div>${duplicate}<label>Edit before approval</label><textarea class="review-value" data-id="${escapeHtml(r.stableId)}" rows="3">${escapeHtml(r.value)}</textarea><div class="mem-actions"><button class="mini-btn approve-review" data-id="${escapeHtml(r.stableId)}">Approve / Save Edit</button><button class="mini-btn danger reject-review" data-id="${escapeHtml(r.stableId)}">Reject</button></div><details class="mem-details"><summary>Details</summary><div class="mem-meta">${meta}</div></details></div>`;
             }).join("") || `<div class="diag-empty">No information is waiting for review.</div>`}</div>
           </div>
 
           <div class="settings-subsection">
-            <div class="section-label">Cloud Dataset Storage · Google Drive archive</div>
+            <div class="section-label">Cloud Datasets · Google Drive</div>
             <div class="mem-item settings-card">
               <strong>Normal Mode dataset editor</strong>
-              <div class="mem-val">Datasets created or imported here use a unique ID, are archived to the dedicated SYNA folder in Google Drive, and are accepted only after remote SHA-256 readback verification. Injection into Permanent Learning Memory is an explicit choice. A retained local copy expires after 7 days.</div>
+              <div class="mem-val">Datasets upload to the dedicated SYNA folder in Google Drive immediately on save or import. A temporary local staging copy is kept for 7 days after the upload is verified by SHA-256 readback, then deleted automatically. The Drive original is authoritative. Injection into Permanent Memory is your explicit choice.</div>
               <label>Dataset name</label>
               <input id="dataset-editor-name" type="text" placeholder="e.g. Project notes" />
               <label>Dataset content (multiline)</label>
               <textarea id="dataset-editor-content" class="memory-editor" rows="5" placeholder="Paste dataset text here..."></textarea>
               <label class="checkbox-row">
                 <input id="dataset-allow-injection" type="checkbox" checked />
-                <span>Inject dataset chunks into Permanent Learning Memory when saved</span>
-              </label>
-              <label class="checkbox-row">
-                <input id="dataset-retain-local" type="checkbox" />
-                <span>Retain local dataset copy for 7 days after verified Drive archive</span>
+                <span>Inject dataset chunks into Permanent Memory when saved</span>
               </label>
               <div class="mem-actions">
                 <button id="dataset-editor-save" class="primary-btn">Save Dataset</button>
-                <button id="dataset-import" class="mini-btn">Import File / Image</button>
+                <button id="dataset-import" class="mini-btn">Import File</button>
               </div>
             </div>
             <div class="memory-list">${datasets.map((d) => {
               const meta = datasetPolicy(d);
-              const localCopyAvailable = d.status !== "archived" || Number(d.sizeBytes || 0) > 0;
-              return `<div class="mem-item"><div class="mem-head"><strong>${escapeHtml(d.name)}</strong><span class="status-pill ${d.status === "archived" ? "ok" : ""}">${escapeHtml(d.status)}</span></div><div class="mem-val">${d.status === "archived" ? "Archived after remote verification" : `${Number(d.remainingDays)} day(s) until archive attempt`} · SHA-256 ${escapeHtml(String(d.sha256 || "").slice(0, 16))}…</div><div class="control-sub">ID ${escapeHtml(d.id)} · ${Number(d.sizeBytes || 0).toLocaleString()} bytes local · saved ${new Date(Number(d.createdAt)).toLocaleString()} · destination ${escapeHtml(d.destination)}${d.remoteId ? ` · verified reference ${escapeHtml(d.remoteId)}` : ""}${d.lastError ? ` · retry: ${escapeHtml(d.lastError)}` : ""}</div><div class="control-sub">Injection: ${meta.allowInjection === false ? "off" : "on"} · Local retention: ${meta.retainLocal ? `retained until ${meta.localRetentionExpiresAt ? new Date(Number(meta.localRetentionExpiresAt)).toLocaleString() : "7-day expiry"}` : "cleared after verified archive"}${meta.localCopyExpired ? " (local copy expired)" : ""}${meta.retainLocalUnavailable ? " (local copy was already cleared)" : ""}</div><div class="mem-actions"><label class="checkbox-row"><input class="dataset-policy-injection" data-id="${escapeHtml(d.id)}" type="checkbox" ${meta.allowInjection !== false ? "checked" : ""}/><span>Inject</span></label><label class="checkbox-row"><input class="dataset-policy-retention" data-id="${escapeHtml(d.id)}" type="checkbox" ${meta.retainLocal ? "checked" : ""} ${localCopyAvailable ? "" : "disabled"}/><span>Retain local 7 days${localCopyAvailable ? "" : " (unavailable)"}</span></label><button class="mini-btn update-dataset-policy" data-id="${escapeHtml(d.id)}">Update Policy</button></div></div>`;
+              const statusLabel = datasetStatusLabel(d.status);
+              const statusClass = datasetStatusClass(d.status);
+              const isVerified = d.status === "archived";
+              const hasLocal = datasetHasLocal(d);
+              const localExpiresAt = Number(d.localCopyExpiresAt || (isVerified ? d.expiresAt : 0) || 0);
+              const metaRows = metaBlock([
+                ["ID", d.id],
+                ["SHA-256", d.sha256 || "—"],
+                ["Local size", `${Number(d.sizeBytes || 0).toLocaleString()} bytes`],
+                ["Saved", new Date(Number(d.createdAt)).toLocaleString()],
+                ["Destination", d.destination || "google_drive"],
+                ["Drive reference", d.remoteId || "not uploaded yet"],
+                ["Upload attempts", Number(d.attempts || 0)],
+                ["Verified", d.verifiedAt ? new Date(Number(d.verifiedAt)).toLocaleString() : (isVerified ? "verified" : "not verified yet")],
+                ["Local staging copy", isVerified ? (hasLocal ? (localExpiresAt ? `expires ${new Date(localExpiresAt).toLocaleString()}` : "retained 7 days") : "deleted") : "starts 7-day retention after verified upload"],
+                ["Last error", d.lastError || "—"]
+              ]);
+              return `<div class="mem-item"><div class="mem-head"><strong class="mem-title">${escapeHtml(d.name)}</strong><span class="status-pill ${statusClass}">${escapeHtml(statusLabel)}</span></div><div class="mem-val">${escapeHtml(datasetSummary(d))}</div>${d.lastError && (d.status === "failed" || d.status === "retry") ? `<div class="control-sub">${escapeHtml(d.lastError)}</div>` : ""}<div class="mem-actions"><label class="checkbox-row"><input class="dataset-policy-injection" data-id="${escapeHtml(d.id)}" type="checkbox" ${meta.allowInjection !== false ? "checked" : ""}/><span>Inject into permanent memory</span></label><button class="mini-btn update-dataset-policy" data-id="${escapeHtml(d.id)}">Update Policy</button><button class="mini-btn danger delete-local-copy" data-id="${escapeHtml(d.id)}" ${isVerified && hasLocal ? "" : "disabled"}>Delete Local Copy</button></div><details class="mem-details"><summary>Details</summary><div class="mem-meta">${metaRows}</div></details></div>`;
             }).join("") || `<div class="diag-empty">No working datasets yet.</div>`}</div>
           </div>
 
           <div class="settings-subsection">
-            <div class="section-label">Verified archive history</div>
-            <div class="memory-list">${archives.map((a) => `<div class="mem-item"><strong>${escapeHtml(a.name)}</strong><div class="mem-val">${a.verified ? "Archived · remote content verified" : "Verification unknown"}</div><div class="control-sub">${new Date(Number(a.archivedAt)).toLocaleString()} · ${escapeHtml(a.destination)} · ${escapeHtml(a.remoteId)}</div>${a.verified && String(a.remoteId).startsWith("drive:") ? `<button class="mini-btn learn-cloud-archive" data-remote="${escapeHtml(a.remoteId)}">Retrieve and review knowledge</button>` : ""}</div>`).join("") || `<div class="diag-empty">No verified archives yet.</div>`}</div>
+            <div class="section-label">Drive Archive History</div>
+            <div class="memory-list">${archives.map((a) => {
+              const meta = metaBlock([
+                ["Archived ID", a.id || "—"],
+                ["Destination", a.destination || "google_drive"],
+                ["Drive reference", a.remoteId || "—"],
+                ["SHA-256", a.sha256 || "—"],
+                ["Archived", new Date(Number(a.archivedAt)).toLocaleString()]
+              ]);
+              return `<div class="mem-item"><div class="mem-head"><strong class="mem-title">${escapeHtml(a.name)}</strong><span class="status-pill ${a.verified ? "ok" : "warn"}">${a.verified ? "Archive Verified" : "Verification Unknown"}</span></div><div class="mem-val">${a.verified ? "Remote content verified by SHA-256 readback." : "Verification status unknown."}</div>${a.verified && String(a.remoteId).startsWith("drive:") ? `<div class="mem-actions"><button class="mini-btn learn-cloud-archive" data-remote="${escapeHtml(a.remoteId)}">Retrieve from Drive</button></div>` : ""}<details class="mem-details"><summary>Details</summary><div class="mem-meta">${meta}</div></details></div>`;
+            }).join("") || `<div class="diag-empty">No verified archives yet.</div>`}</div>
           </div>
 
           <div class="settings-subsection">
-            <div class="section-label">Temporary remembered items · 30-day default; expiry preserved in backup</div>
-            <div class="memory-list">${temporaryItems.map((t) => `<div class="mem-item"><strong>${escapeHtml(t.key)}</strong><div class="mem-val">${escapeHtml(t.value)}</div><div class="control-sub">Expires ${new Date(Number(t.expiresAt)).toLocaleString()}</div><button class="mini-btn danger delete-temp-memory" data-id="${escapeHtml(t.stableId)}">Delete</button></div>`).join("") || `<div class="diag-empty">No active temporary items.</div>`}</div>
+            <div class="section-label">Temporary Items · 30-day default</div>
+            <div class="memory-list">${temporaryItems.map((t) => {
+              const meta = metaBlock([
+                ["ID", t.stableId || "—"],
+                ["Source", t.sourceRef || "—"],
+                ["Created", new Date(Number(t.createdAt || 0)).toLocaleString()],
+                ["Expires", new Date(Number(t.expiresAt)).toLocaleString()]
+              ]);
+              return `<div class="mem-item"><strong class="mem-title">${escapeHtml(t.key)}</strong><div class="mem-val multiline-value">${escapeHtml(t.value)}</div><div class="control-sub">Expires ${new Date(Number(t.expiresAt)).toLocaleString()}</div><div class="mem-actions"><button class="mini-btn danger delete-temp-memory" data-id="${escapeHtml(t.stableId)}">Delete</button></div><details class="mem-details"><summary>Details</summary><div class="mem-meta">${meta}</div></details></div>`;
+            }).join("") || `<div class="diag-empty">No active temporary items.</div>`}</div>
           </div>
 
           <div class="settings-subsection">
-            <div class="section-label">Learning history</div>
-            <div class="memory-list">${learningHistory.map((h) => `<div class="mem-item"><strong>${escapeHtml(h.sourceType)} · ${escapeHtml(h.status)}</strong><div class="mem-val">${Number(h.candidateCount || 0)} candidate(s) · ${Number(h.skippedCount || 0)} skipped</div><div class="control-sub">${new Date(Number(h.updatedAt || 0)).toLocaleString()} · ${escapeHtml(h.sourceRef || "source reference unavailable")}</div></div>`).join("") || `<div class="diag-empty">No learning operations recorded.</div>`}</div>
+            <div class="section-label">Learning History</div>
+            <div class="memory-list">${learningHistory.map((h) => {
+              const meta = metaBlock([
+                ["Operation ID", h.operationId || "—"],
+                ["Source", `${h.sourceType || "unknown"} · ${h.sourceRef || "source reference unavailable"}`],
+                ["Detail", h.detailCode || "—"],
+                ["Updated", new Date(Number(h.updatedAt || 0)).toLocaleString()]
+              ]);
+              return `<div class="mem-item"><strong class="mem-title">${escapeHtml(h.sourceType)} · ${escapeHtml(h.status)}</strong><div class="mem-val">${Number(h.candidateCount || 0)} candidate(s) · ${Number(h.skippedCount || 0)} skipped</div><details class="mem-details"><summary>Details</summary><div class="mem-meta">${meta}</div></details></div>`;
+            }).join("") || `<div class="diag-empty">No learning operations recorded.</div>`}</div>
           </div>
 
           <div class="settings-subsection">
-            <div class="section-label">Retrieval cache · 3-day expiry</div>
-            <div class="mem-item"><strong>${Number(cache.entries || 0)} local cache item(s)</strong><div class="mem-val">Cache expires after three days and deleting it never removes the source archive. Expired cache is cleared before use.</div></div>
-            <div class="memory-list">${cacheEntries.map((c) => `<div class="mem-item"><strong>Source ${escapeHtml(c.sourceDataset || "unspecified")}</strong><div class="mem-val">${Number(c.remainingDays)} day(s) remaining · expires ${new Date(Number(c.expiresAt)).toLocaleString()}</div><div class="control-sub">${Number(c.sizeBytes)} bytes · ${Number(c.accessCount)} access(es)</div></div>`).join("") || `<div class="diag-empty">No active retrieval cache entries.</div>`}</div>
+            <div class="section-label">Drive Retrieval Cache · 3 days</div>
+            <div class="mem-item"><div class="mem-head"><strong>${Number(cache.entries || 0)} temporary local cache item(s)</strong><span class="status-pill warn">3-day cache</span></div><div class="mem-val">Downloaded Drive archives are cached locally for 3 days after a verified download, then deleted automatically. Deleting this cache never removes the Drive original or Permanent Memory.</div></div>
+            <div class="memory-list">${cacheEntries.map((c) => {
+              const meta = metaBlock([
+                ["Remote reference", c.remoteReference || "—"],
+                ["Dataset ID", c.datasetId || "—"],
+                ["MIME type", c.mimeType || "—"],
+                ["SHA-256", c.sha256 || "—"],
+                ["Cached", new Date(Number(c.cachedAt || c.createdAt || 0)).toLocaleString()],
+                ["Expires", new Date(Number(c.expiresAt || 0)).toLocaleString()],
+                ["Last accessed", new Date(Number(c.lastAccessedAt || 0)).toLocaleString()],
+                ["Size", `${Number(c.sizeBytes || 0).toLocaleString()} bytes`],
+                ["Access count", Number(c.accessCount || 0)]
+              ]);
+              return `<div class="mem-item"><div class="mem-head"><strong class="mem-title">${escapeHtml(c.name || c.datasetId || "Drive archive")}</strong><span class="status-pill warn">3-day cache</span></div><div class="mem-val">Temporary local copy · expires in ${Number(c.remainingDays || 0)} day(s) (${new Date(Number(c.expiresAt || 0)).toLocaleString()}).</div><details class="mem-details"><summary>Details</summary><div class="mem-meta">${meta}</div></details></div>`;
+            }).join("") || `<div class="diag-empty">No active retrieval cache entries.</div>`}</div>
           </div>
           <div id="backup-export-status"></div>
           <div id="backup-restore-preview" class="hidden"></div>
@@ -371,7 +465,7 @@ export class SettingsController {
         this.detailEl.querySelector("#s-memory-budget-save").onclick = () => {
           const requestedMb = Number(this.detailEl.querySelector("#s-memory-budget").value);
           const result = JSON.parse(this.bridge.setMemoryStorageBudgetMb(requestedMb));
-          this.showToast(`Memory budget: ${(Number(result.storageBudgetBytes) / (1024 * 1024)).toFixed(0)} MB`);
+          this.showToast(`Memory budget: ${(Number(result.storageBudgetBytes) / (1024 * 1024)).toFixed(0)} MB`, "success");
         };
         this.detailEl.querySelector("#managed-memory-search").addEventListener("input", (e) => renderFactList(e.target.value));
         bindFactButtons(this.detailEl);
@@ -387,29 +481,27 @@ export class SettingsController {
           const value = this.detailEl.querySelector("#managed-memory-editor").value.trim();
           const category = this.detailEl.querySelector("#memory-editor-category").value.trim() || "user";
           const importance = Number(this.detailEl.querySelector("#memory-editor-importance").value || 6);
-          if (!key || !value) { this.showToast("Key and memory content are required"); return; }
+          if (!key || !value) { this.showToast("Key and memory content are required", "warning"); return; }
           const editingExisting = facts.some((item) => item.key === key);
           const res = JSON.parse(this.bridge.saveMemory(JSON.stringify({ category, key, value, importance, sourceType: editingExisting ? "explicit_correction" : "explicit_user", sourceRef: "settings_editor", confidence: 1 })));
-          this.showToast(res.ok ? "Permanent memory saved" : (res.error || "Memory save failed"));
+          this.showToast(res.ok ? "Permanent memory saved" : (res.error || "Memory save failed"), res.ok ? "success" : "error");
           if (res.ok) this.showSection("memory");
         };
 
         this.detailEl.querySelector("#dataset-editor-save").onclick = () => {
           const name = this.detailEl.querySelector("#dataset-editor-name").value.trim() || "Dataset";
           const content = this.detailEl.querySelector("#dataset-editor-content").value.trim();
-          if (!content) { this.showToast("Dataset content is required"); return; }
+          if (!content) { this.showToast("Dataset content is required", "warning"); return; }
           const options = {
-            allowInjection: this.detailEl.querySelector("#dataset-allow-injection").checked,
-            retainLocal: this.detailEl.querySelector("#dataset-retain-local").checked
+            allowInjection: this.detailEl.querySelector("#dataset-allow-injection").checked
           };
           const res = JSON.parse(this.bridge.createTextDataset(name, content, JSON.stringify(options)));
-          this.showToast(res.ok ? "Dataset saved · 7-day archive queue started" : (res.error || "Dataset could not be saved"));
+          this.showToast(res.ok ? "Dataset saved · uploading to Google Drive" : (res.error || "Dataset could not be saved"), res.ok ? "success" : "error");
           if (res.ok) this.showSection("memory");
         };
         this.detailEl.querySelector("#dataset-import").onclick = () => {
           const options = {
-            allowInjection: this.detailEl.querySelector("#dataset-allow-injection").checked,
-            retainLocal: this.detailEl.querySelector("#dataset-retain-local").checked
+            allowInjection: this.detailEl.querySelector("#dataset-allow-injection").checked
           };
           this.bridge.setDatasetImportOptions(JSON.stringify(options));
           this.bridge.requestWorkingDatasetImport();
@@ -417,13 +509,31 @@ export class SettingsController {
         this.detailEl.querySelectorAll(".update-dataset-policy").forEach((button) => button.onclick = () => {
           const id = button.dataset.id;
           const injection = this.detailEl.querySelector(`.dataset-policy-injection[data-id="${CSS.escape(id)}"]`)?.checked ?? false;
-          const retention = this.detailEl.querySelector(`.dataset-policy-retention[data-id="${CSS.escape(id)}"]`)?.checked ?? false;
-          const res = JSON.parse(this.bridge.updateDatasetPolicy(id, JSON.stringify({ allowInjection: injection, retainLocal: retention })));
+          const res = JSON.parse(this.bridge.updateDatasetPolicy(id, JSON.stringify({ allowInjection: injection })));
           const injected = res.injection && res.injection.permanentRecords != null ? ` · ${Number(res.injection.permanentRecords)} record(s) injected` : (res.injection?.unavailable ? ` · ${res.injection.unavailable}` : "");
-          this.showToast(res.ok ? `Dataset policy updated${injected}` : (res.error || "Dataset policy could not be updated"));
+          this.showToast(res.ok ? `Dataset policy updated${injected}` : (res.error || "Dataset policy could not be updated"), res.ok ? "success" : "error");
           if (res.ok) this.showSection("memory");
         });
-        this.detailEl.querySelectorAll(".learn-cloud-archive").forEach((button) => button.onclick = () => this.bridge.learnVerifiedDriveArchive(button.dataset.remote));
+        this.detailEl.querySelectorAll(".delete-local-copy").forEach((button) => button.onclick = () => {
+          const id = button.dataset.id;
+          if (!confirm("Delete the temporary local copy? The verified Google Drive archive and Permanent Memory are not affected.")) return;
+          const res = JSON.parse(this.bridge.deleteWorkingDatasetLocalCopy(id));
+          this.showToast(res.ok ? "Local copy deleted · Drive original preserved" : (res.error || "Local copy could not be deleted"), res.ok ? "success" : "error");
+          if (res.ok) this.showSection("memory");
+        });
+        this.detailEl.querySelectorAll(".learn-cloud-archive").forEach((button) => button.onclick = () => {
+          const originalLabel = button.textContent;
+          button.disabled = true;
+          button.textContent = "Retrieving…";
+          const res = JSON.parse(this.bridge.learnVerifiedDriveArchive(button.dataset.remote));
+          if (!res.ok) {
+            button.disabled = false;
+            button.textContent = originalLabel;
+            this.showToast(res.error || "Drive retrieval could not start", "error");
+          } else {
+            this.showToast("Retrieving verified archive from Drive…", "info");
+          }
+        });
         this.detailEl.querySelectorAll(".delete-temp-memory").forEach((button) => button.onclick = () => { this.bridge.deleteTemporaryMemory(button.dataset.id); this.showSection("memory"); });
         this.detailEl.querySelector("#memory-backup-export").onclick = () => {
           const phrase = window.prompt("Optional backup encryption passphrase. Leave blank for an unencrypted .syna file:") || "";
@@ -439,14 +549,14 @@ export class SettingsController {
           const payload = { stableId: item.stableId, action: isReject ? "reject" : "approve" };
           if (!isReject) {
             const edited = this.detailEl.querySelector(`.review-value[data-id="${CSS.escape(item.stableId)}"]`)?.value.trim() || "";
-            if (!edited) { this.showToast("Candidate value cannot be empty"); return; }
-            if (edited !== item.value && !confirm("Save this edited candidate to Permanent Learning Memory?")) return;
+            if (!edited) { this.showToast("Candidate value cannot be empty", "warning"); return; }
+            if (edited !== item.value && !confirm("Save this edited candidate to Permanent Memory?")) return;
             payload.category = item.category;
             payload.key = item.key;
             payload.value = edited;
           }
           const result = JSON.parse(this.bridge.reviewMemoryCandidate(JSON.stringify(payload)));
-          this.showToast(result.ok ? (isReject ? "Candidate rejected" : "Candidate approved and saved") : (result.error || "Review failed"));
+          this.showToast(result.ok ? (isReject ? "Candidate rejected" : "Candidate approved and saved") : (result.error || "Review failed"), result.ok ? "success" : "error");
           this.showSection("memory");
         });
         break;
@@ -456,32 +566,41 @@ export class SettingsController {
         const cloud = JSON.parse(this.bridge.getCloudConnectionStatus());
         const accounts = cloud.googleDriveAccounts || [];
         const driveConnected = accounts.filter((a) => a.connected).length;
+        const pending = this.cloudAuthPending;
+        const pendingDrive = (account) => Boolean(pending && pending.provider === "google_drive" && Number(pending.account) === Number(account));
+        const pendingPcloud = Boolean(pending && pending.provider === "pcloud");
+        const pendingMessage = pending?.message || "";
         this.detailEl.innerHTML = `
           <div class="settings-hero">
             <div class="settings-hero-title">${iconSvg("cloud")} Cloud Connections</div>
             <div class="settings-hero-sub">Google Drive accounts and pCloud are independent services with separate authorization, tokens and status. A connected account is never implied for the other provider.</div>
           </div>
           <div class="settings-subsection">
-            <div class="section-label">Google Drive · Normal Mode datasets (${driveConnected}/${accounts.length} authorized)</div>
+            <div class="section-label">Google Drive · Normal Mode datasets (${driveConnected}/${accounts.length} connected)</div>
             <div class="mem-item settings-card">
               <strong>${iconSvg("cloud")} Dedicated SYNA folder &amp; versioned manifest</strong>
-              <div class="mem-val">Normal Mode working datasets are uploaded only into the dedicated <code>SYNA</code> folder in the selected account and recorded in the versioned <code>syna-manifest.json</code>. Each dataset uses a unique UUID; upload is accepted only after remote SHA-256 readback matches, and retries are idempotent by dataset UUID. Quota uses the live account storageQuota field plus a 50 MiB safety buffer. Accounts are tried in order 1 → 2 for rotation when quota or authorization is unavailable.</div>
-              <div class="control-sub">Private Mode vault content is never sent to Google Drive. Dataset injection into Permanent Learning Memory is chosen per dataset in Memory &amp; Learning.</div>
+              <div class="mem-val">Datasets upload immediately to the dedicated <code>SYNA</code> folder in the selected account and are recorded in the versioned <code>syna-manifest.json</code>. Each dataset uses a unique UUID; upload is accepted only after remote SHA-256 readback matches, and retries are idempotent by dataset UUID. Quota uses the live account storageQuota field plus a 50 MiB safety buffer. Accounts are tried in order 1 → 2 for rotation when quota or authorization is unavailable.</div>
+              <div class="control-sub">Private Mode vault content is never sent to Google Drive. Dataset injection into Permanent Memory is chosen per dataset in Memory &amp; Learning.</div>
             </div>
-            ${accounts.map((a) => `<div class="control-box settings-card"><div><div class="control-title">${iconSvg("cloud")} Drive Account ${a.account}</div><div class="control-sub">${a.connected ? "Authorized · token held in Keystore-backed storage" : "Not Connected · authorization required"}</div></div><button class="mini-btn connect-drive" data-account="${a.account}">${a.connected ? "Reconnect" : "Connect"}</button></div>`).join("")}
+            ${accounts.map((a) => {
+              const waiting = pendingDrive(a.account);
+              const status = waiting ? (pendingMessage || "Waiting for Google authorization…") : (a.connected ? "Connected · token stored securely" : "Not connected · authorization required");
+              return `<div class="control-box settings-card"><div><div class="control-title">${iconSvg("cloud")} Drive Account ${a.account}</div><div class="control-sub">${escapeHtml(status)}</div></div><button class="mini-btn connect-drive" data-account="${a.account}" ${waiting ? "disabled" : ""}>${waiting ? "Authorizing…" : (a.connected ? "Reconnect" : "Connect")}</button></div>`;
+            }).join("")}
           </div>
           <div class="settings-subsection">
             <div class="section-label">pCloud · encrypted Private Mode archive</div>
             <div class="mem-item settings-card">
               <strong>${iconSvg("lock")} Encrypted before upload</strong>
-              <div class="mem-val">${cloud.pcloudConnected ? "Authorized · pCloud archive is available for Private Mode." : "Not Connected · Private Mode notes remain in the separate encrypted local retry store until pCloud authorization and verified upload succeed."} Private payloads are AES-GCM encrypted on this device before upload; no plaintext private record is sent. An item is shown as archived only after remote readback verification.</div>
+              <div class="mem-val">${escapeHtml(pendingPcloud ? (pendingMessage || "Waiting for pCloud authorization in browser…") : (cloud.pcloudConnected ? "Connected · pCloud archive is available for Private Mode." : "Not connected · Private Mode notes remain in the separate encrypted local retry store until pCloud authorization and verified upload succeed."))} Private payloads are AES-GCM encrypted on this device before upload; no plaintext private record is sent. An item is shown as archived only after remote readback verification.</div>
               <div class="control-sub">pCloud client ID: ${cloud.oauthClientIdsConfigured?.pcloud ? "configured" : "not configured"}. Google Drive authorization uses the app package/signing-certificate OAuth client configured in Google Cloud. Tokens stay in Keystore-backed encrypted storage and are never displayed.</div>
-              <button id="connect-pcloud" class="mini-btn">${cloud.pcloudConnected ? "Reconnect pCloud" : "Connect pCloud"}</button>
+              <div class="mem-actions"><button id="connect-pcloud" class="mini-btn" ${pendingPcloud ? "disabled" : ""}>${pendingPcloud ? "Authorizing…" : (cloud.pcloudConnected ? "Reconnect pCloud" : "Connect pCloud")}</button></div>
             </div>
+            ${pending ? `<div class="control-sub">Authorization is waiting for your input. The loading state clears automatically on success, cancellation, error or timeout.</div>` : ""}
           </div>
         `;
-        this.detailEl.querySelectorAll(".connect-drive").forEach((button) => button.onclick = () => this.bridge.connectCloudAccount("google_drive", Number(button.dataset.account)));
-        this.detailEl.querySelector("#connect-pcloud").onclick = () => this.bridge.connectCloudAccount("pcloud", 1);
+        this.detailEl.querySelectorAll(".connect-drive").forEach((button) => button.onclick = () => this.startCloudAuthorization("google_drive", Number(button.dataset.account)));
+        this.detailEl.querySelector("#connect-pcloud").onclick = () => this.startCloudAuthorization("pcloud", 1);
         break;
       }
 
@@ -583,7 +702,7 @@ export class SettingsController {
         this.detailEl.innerHTML = `
           <div class="mem-item">
             <strong>Reset Application</strong>
-            <div class="mem-val">Clears all saved settings, encrypted API keys, chat history, memories, and diagnostics.</div>
+            <div class="mem-val">Clears all saved settings, encrypted API keys, chat history, memories, working dataset local copies, temporary caches, Private Mode records, and diagnostics. Remote Google Drive or pCloud originals are not deleted.</div>
           </div>
           <button id="do-reset-btn" class="primary-btn" style="background:#f43f5e;color:#fff;margin-top:12px;">Confirm Full Reset</button>
         `;
@@ -697,6 +816,68 @@ export class SettingsController {
     }
   }
 
+  setCloudAuthPending(pending) {
+    if (this.cloudAuthFallbackTimer) {
+      clearTimeout(this.cloudAuthFallbackTimer);
+      this.cloudAuthFallbackTimer = null;
+    }
+    this.cloudAuthPending = pending;
+    if (pending) {
+      // Safety net in case a native callback is never delivered; native also times out.
+      this.cloudAuthFallbackTimer = setTimeout(() => {
+        if (!this.cloudAuthPending) return;
+        this.cloudAuthPending = null;
+        this.cloudAuthFallbackTimer = null;
+        this.showToast("Authorization timed out before a verified result was received. Please try again.", "warning");
+        if (this.activeSection === "cloud") this.showSection("cloud");
+      }, 135000);
+    }
+  }
+
+  startCloudAuthorization(provider, account) {
+    if (this.cloudAuthPending) return;
+    let result;
+    try {
+      result = JSON.parse(this.bridge.connectCloudAccount(provider, Number(account)));
+    } catch (e) {
+      result = { ok: false, error: "Cloud authorization could not start" };
+    }
+    if (!result.ok) {
+      this.showToast(result.error || "Cloud authorization could not start", "error");
+      return;
+    }
+    this.setCloudAuthPending({
+      provider,
+      account: Number(account),
+      message: provider === "google_drive" ? "Waiting for Google authorization…" : "Waiting for pCloud authorization in browser…"
+    });
+    this.showToast("Authorization started. Complete the sign-in prompt.", "info");
+    if (this.activeSection === "cloud") this.showSection("cloud");
+  }
+
+  handleCloudAuthorization(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const provider = String(payload.provider || "");
+    const account = Number(payload.account || 1);
+    if (payload.loading === true || payload.state === "loading") {
+      this.setCloudAuthPending({ provider, account, message: payload.message || "Waiting for authorization…" });
+      if (this.activeSection === "cloud") this.showSection("cloud");
+      return;
+    }
+    this.setCloudAuthPending(null);
+    const ok = payload.ok === true;
+    const state = String(payload.state || (ok ? "success" : "error"));
+    const severity = payload.severity || (ok ? "success" : ((state === "cancelled" || state === "timeout") ? "warning" : "error"));
+    let message = payload.message || payload.error || "";
+    if (!message) {
+      if (ok) message = provider === "pcloud" ? "pCloud connected and verified." : "Google Drive connected and verified.";
+      else if (state === "cancelled" || state === "timeout") message = "Cloud authorization was cancelled or timed out.";
+      else message = "Cloud authorization failed.";
+    }
+    this.showToast(message, severity);
+    if (this.activeSection === "cloud") this.showSection("cloud");
+  }
+
   showBackupPreview(payload) {
     if (this.activeSection !== "memory" || !this.detailEl) return;
     const target = this.detailEl.querySelector("#backup-restore-preview");
@@ -739,11 +920,16 @@ export class SettingsController {
     }
   }
 
-  showToast(msg) {
+  showToast(msg, severity = "success") {
     const toast = document.getElementById("settings-toast");
     if (!toast) return;
-    toast.textContent = msg;
-    toast.classList.remove("hidden");
-    setTimeout(() => toast.classList.add("hidden"), 1500);
+    const tone = ["success", "warning", "error", "info"].includes(severity) ? severity : "success";
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    toast.textContent = String(msg);
+    toast.classList.remove("hidden", "success", "warning", "error", "info");
+    toast.classList.add(tone);
+    toast.setAttribute("role", tone === "error" || tone === "warning" ? "alert" : "status");
+    const duration = tone === "error" ? 5500 : (tone === "warning" ? 4500 : (tone === "info" ? 3200 : 2600));
+    this.toastTimer = setTimeout(() => toast.classList.add("hidden"), duration);
   }
 }

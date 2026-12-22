@@ -37,27 +37,46 @@ class CloudAccountManager(context: Context, private val secure: SecureStorage) {
             .appendQueryParameter("redirect_uri", REDIRECT).appendQueryParameter("state", state).build().toString()
     }
 
+    /** True while a pCloud OAuth handshake with a persisted state nonce is pending. */
+    fun hasPendingAuthorization(): Boolean =
+        prefs.getString("pending_provider", "").orEmpty() == "pcloud" &&
+            prefs.getString("pending_state", "").orEmpty().isNotBlank()
+
+    /** Clears an unfinished OAuth handshake when the user cancels or the flow times out. */
+    fun cancelAuthorization() {
+        prefs.edit().remove("pending_state").remove("pending_provider").remove("pending_account").apply()
+    }
+
     /** Must be invoked on an IO dispatcher. The redirect URI carries only a short-lived OAuth result. */
     fun completeAuthorization(uri: Uri): Boolean {
         if (uri.scheme != "syna" || uri.host != "cloud-oauth") return false
         val expectedState = prefs.getString("pending_state", "").orEmpty()
         val provider = prefs.getString("pending_provider", "").orEmpty()
-        val account = prefs.getInt("pending_account", 1)
         val response = if (uri.fragment.isNullOrBlank()) uri else Uri.parse("https://syna.invalid/?${uri.fragment}")
         val receivedState = response.getQueryParameter("state").orEmpty()
         if (expectedState.isBlank() || receivedState != expectedState || provider != "pcloud") return false
         return when (provider) {
             "pcloud" -> {
-                val token = response.getQueryParameter("access_token").orEmpty()
-                if (token.isBlank()) false else {
+                val token = response.getQueryParameter("access_token").orEmpty().trim()
+                val host = normalizePcloudHost(response.getQueryParameter("hostname"))
+                if (token.isBlank() || host == null || !validatePcloudToken(token, host)) false else {
                     secure.putSecret("cloud_pcloud_access_token", token)
-                    secure.putSecret("cloud_pcloud_api_host", response.getQueryParameter("hostname")?.let { "https://" + it.removePrefix("https://") } ?: "https://api.pcloud.com")
+                    secure.putSecret("cloud_pcloud_api_host", host)
                     prefs.edit().putString("pcloud_location_id", response.getQueryParameter("locationid").orEmpty()).apply()
-                    true
+                    // Verify secure readback before reporting authorization success. Never
+                    // leave an unverified token stored that status() could later report.
+                    if (pcloudToken() != token) {
+                        listOf("cloud_pcloud_access_token", "cloud_pcloud_api_host").forEach(secure::deleteSecret)
+                        false
+                    } else true
                 }
             }
             else -> false
-        }.also { if (it) prefs.edit().remove("pending_state").remove("pending_provider").remove("pending_account").apply() }
+        }.also {
+            // Consume the pending state after any callback attempt so a failed or
+            // replayed redirect cannot be reused; success is determined by readback.
+            prefs.edit().remove("pending_state").remove("pending_provider").remove("pending_account").apply()
+        }
     }
 
     fun driveAccessToken(account: Int): String? {
@@ -77,8 +96,11 @@ class CloudAccountManager(context: Context, private val secure: SecureStorage) {
 
     fun driveAccountName(account: Int): String? = secure.getSecret("cloud_google_drive_${account.coerceIn(1, 2)}_account").takeIf(String::isNotBlank)
 
+    /** True only after a non-blank token and account name were stored and read back from secure storage. */
+    fun isDriveConnected(account: Int): Boolean = driveAccessTokenStatus(account.coerceIn(1, 2))
+
     fun pcloudToken(): String? = secure.getSecret("cloud_pcloud_access_token").takeIf(String::isNotBlank)
-    fun pcloudHost(): String = secure.getSecret("cloud_pcloud_api_host").takeIf(String::isNotBlank) ?: "https://api.pcloud.com"
+    fun pcloudHost(): String = normalizePcloudHost(secure.getSecret("cloud_pcloud_api_host")) ?: "https://api.pcloud.com"
 
     fun disconnect(provider: String, account: Int = 1) {
         if (provider == "google_drive") { val n = account.coerceIn(1, 2); listOf("access", "expires", "account").forEach { secure.deleteSecret("cloud_google_drive_${n}_$it") } }
@@ -91,16 +113,51 @@ class CloudAccountManager(context: Context, private val secure: SecureStorage) {
         .put("googleDrive", true).put("pcloud", secure.getSecret("cloud_pcloud_client_id").isNotBlank()))
 
     private fun driveAccessTokenStatus(account: Int): Boolean = driveAccessToken(account) != null && driveAccountName(account) != null
+
+    /** Verifies a freshly returned pCloud token with the provider before storing or reporting success. */
+    private fun validatePcloudToken(token: String, host: String): Boolean = runCatching {
+        val encodedToken = URLEncoder.encode(token, Charsets.UTF_8.name())
+        val request = Request.Builder().url("${host.trimEnd('/')}/userinfo?access_token=$encodedToken").get().build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use false
+            JSONObject(response.body?.string().orEmpty()).optInt("result", -1) == 0
+        }
+    }.getOrElse { false }
+
     private fun b64(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 
     companion object {
         const val REDIRECT = "syna://cloud-oauth"
         const val DRIVE_SCOPES = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.metadata.readonly"
+
+        /**
+         * Normalizes the pCloud API host returned by OAuth and rejects arbitrary
+         * schemes/hosts so a crafted custom-scheme redirect cannot redirect tokens
+         * or uploads to a non-pCloud endpoint.
+         */
+        internal fun normalizePcloudHost(raw: String?): String? {
+            val candidate = raw?.trim().orEmpty()
+            if (candidate.isEmpty()) return "https://api.pcloud.com"
+            val withScheme = if (candidate.contains("://")) candidate else "https://$candidate"
+            val parsed = runCatching { java.net.URI(withScheme) }.getOrNull() ?: return null
+            if (!parsed.scheme.equals("https", ignoreCase = true)) return null
+            if (parsed.port != -1 && parsed.port != 443) return null
+            if (!parsed.rawUserInfo.isNullOrBlank() || !parsed.rawQuery.isNullOrBlank() || !parsed.rawFragment.isNullOrBlank()) return null
+            if (!parsed.rawPath.isNullOrEmpty() && parsed.rawPath != "/") return null
+            val host = parsed.host?.lowercase() ?: return null
+            if (host != "pcloud.com" && !host.endsWith(".pcloud.com")) return null
+            if (!host.matches(Regex("[a-z0-9.-]+"))) return null
+            return "https://$host"
+        }
     }
 }
 
 /** Uploads Normal Mode datasets only; retains local originals until a full remote SHA-256 readback succeeds. */
-class CloudArchiveService(private val accounts: CloudAccountManager, private val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).build()) {
+class CloudArchiveService(
+    private val accounts: CloudAccountManager,
+    private val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).build(),
+    private val cacheStore: CentralMemory? = null
+) {
     data class VerifiedArchive(val remoteId: String, val sha256: String, val account: Int, val manifestVersion: Int = 0)
     data class RetrievedDataset(val datasetId: String, val name: String, val mimeType: String, val sourceReference: String, val content: ByteArray)
 
@@ -134,19 +191,29 @@ class CloudArchiveService(private val accounts: CloudAccountManager, private val
         return null
     }
 
-    /** Fetches only a previously verified Drive archive and checks its stored digest before learning. */
+    /**
+     * Fetches only a previously verified Drive archive. A verified temporary local cache
+     * may satisfy the request for 3 days; on a miss the file metadata, versioned manifest
+     * and downloaded SHA-256 must all agree before bytes are cached or returned.
+     */
     fun retrieveDriveArchive(remoteReference: String): RetrievedDataset? {
         val parts = remoteReference.split(':', limit = 3)
         if (parts.size != 3 || parts[0] != "drive") return null
         val account = parts[1].toIntOrNull()?.takeIf { it in 1..2 } ?: return null
         val fileId = parts[2].takeIf { it.isNotBlank() && it.length <= 256 } ?: return null
+        cacheStore?.getCloudRetrievalCache(remoteReference)?.let { cached ->
+            return RetrievedDataset(cached.datasetId, cached.name, cached.mimeType, remoteReference, cached.payload)
+        }
         val token = accounts.driveAccessToken(account) ?: return null
-        val metadataRequest = Request.Builder().url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?fields=id,name,mimeType,appProperties")
+        val metadataRequest = Request.Builder().url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?fields=id,name,mimeType,appProperties,parents")
             .header("Authorization", "Bearer $token").get().build()
         val metadata = client.newCall(metadataRequest).execute().use { if (!it.isSuccessful) return null else JSONObject(it.body?.string().orEmpty()) }
         val props = metadata.optJSONObject("appProperties") ?: return null
         val expectedHash = props.optString("synaSha256").takeIf { it.matches(Regex("[a-fA-F0-9]{64}")) } ?: return null
         val datasetId = props.optString("synaDatasetId").takeIf(String::isNotBlank) ?: return null
+        val parentId = metadata.optJSONArray("parents")?.optString(0)?.takeIf(String::isNotBlank) ?: return null
+        val manifest = downloadManifest(token, parentId) ?: return null
+        if (!DriveManifest.verifiedEntry(manifest, datasetId, fileId, expectedHash)) return null
         val download = Request.Builder().url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media")
             .header("Authorization", "Bearer $token").get().build()
         val bytes = client.newCall(download).execute().use { response ->
@@ -156,7 +223,22 @@ class CloudArchiveService(private val accounts: CloudAccountManager, private val
             body.bytes().takeIf { it.size <= 32 * 1024 * 1024 }
         } ?: return null
         if (!sha256(bytes).equals(expectedHash, true)) { bytes.fill(0); return null }
-        return RetrievedDataset(datasetId, metadata.optString("name"), metadata.optString("mimeType", "application/octet-stream"), remoteReference, bytes)
+        val name = metadata.optString("name")
+        val mimeType = metadata.optString("mimeType", "application/octet-stream")
+        cacheStore?.putCloudRetrievalCache(remoteReference, datasetId, name, mimeType, expectedHash, bytes)
+        return RetrievedDataset(datasetId, name, mimeType, remoteReference, bytes)
+    }
+
+    private fun downloadManifest(token: String, folderId: String): JSONObject? {
+        val query = "name='${DriveManifest.driveQueryLiteral(DriveManifest.FILE_NAME)}' and trashed=false and '${DriveManifest.driveQueryLiteral(folderId)}' in parents"
+        val manifestId = listDriveFileIds(token, query)?.firstOrNull() ?: return null
+        val request = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/${enc(manifestId)}?alt=media")
+            .header("Authorization", "Bearer $token").get().build()
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+        }
     }
 
     fun archivePrivate(record: PrivateModeManager.EncryptedPrivateRecord, accounts: CloudAccountManager): String? {
@@ -201,7 +283,16 @@ class CloudArchiveService(private val accounts: CloudAccountManager, private val
     private data class DriveQuota(val used: Long, val limit: Long)
     private fun driveQuota(token: String): DriveQuota? {
         val req = Request.Builder().url("https://www.googleapis.com/drive/v3/about?fields=storageQuota(limit,usage)").header("Authorization", "Bearer $token").get().build()
-        return client.newCall(req).execute().use { r -> if (!r.isSuccessful) null else JSONObject(r.body?.string().orEmpty()).optJSONObject("storageQuota")?.let { DriveQuota(it.optString("usage").toLongOrNull() ?: return@let null, it.optString("limit").toLongOrNull() ?: return@let null) } }
+        return client.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) null else JSONObject(r.body?.string().orEmpty()).optJSONObject("storageQuota")?.let {
+                DriveQuota(
+                    it.optString("usage").toLongOrNull() ?: return@let null,
+                    // Drive may omit `limit` for unlimited storage; treat that as no cap
+                    // so the safety check below does not reject a valid upload.
+                    it.optString("limit").toLongOrNull() ?: 0L
+                )
+            }
+        }
     }
 
     /** Finds or creates the dedicated SYNA folder inside the authorized account's Drive root. */

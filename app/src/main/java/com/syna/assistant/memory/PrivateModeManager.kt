@@ -64,6 +64,12 @@ class PrivateModeManager(context: Context) {
         clearChatRecords()
     }
 
+    /** Destroy all encrypted private records during an explicit Reset Application action. */
+    @Synchronized fun clearAll() {
+        active = false; expiresAt = 0L; expiredSession = false
+        runCatching { db.writableDatabase.delete("private_records", null, null) }
+    }
+
     private fun clearChatRecords() {
         runCatching { db.writableDatabase.delete("private_records", "kind='chat'", null) }
     }

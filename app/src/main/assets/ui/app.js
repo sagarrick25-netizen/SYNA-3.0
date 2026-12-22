@@ -281,16 +281,22 @@ window.onMemoryBackupExport = (payload) => settingsCtrl?.showBackupExport(payloa
 window.onDatasetImported = (payload) => {
   if (payload?.ok) lastUploadedDatasetId = String(payload.id || "");
   settingsCtrl?.showToast(payload?.ok
-    ? `Dataset saved · ${Number(payload.learning?.permanentRecords || 0)} permanent knowledge record(s) indexed · ${payload.allowInjection === false ? "injection off" : "injection on"} · ${payload.retainLocal ? "local copy retained 7 days" : "local copy cleared after verified archive"}`
-    : (payload?.error || "Dataset import failed"));
+    ? `Dataset saved · uploading to Google Drive · ${Number(payload.learning?.permanentRecords || 0)} permanent record(s) indexed · ${payload.allowInjection === false ? "injection off" : "injection on"} · temporary local copy retained for 7 days after verified upload`
+    : (payload?.error || "Dataset import failed"), payload?.ok ? "success" : "error");
   if (payload?.ok && settingsCtrl?.activeSection === "memory") settingsCtrl.showSection("memory");
 };
-window.onCloudLearningResult = (payload) => settingsCtrl?.showToast(payload?.ok ? `${Number(payload.queuedCandidates || 0)} cloud knowledge candidate(s) queued for review` : (payload?.error || "Cloud archive learning failed"));
+window.onCloudLearningResult = (payload) => {
+  if (!settingsCtrl) return;
+  settingsCtrl.showToast(
+    payload?.ok
+      ? `${Number(payload.queuedCandidates || 0)} cloud knowledge candidate(s) queued for review · 3-day local retrieval cache updated`
+      : (payload?.error || "Cloud archive retrieval failed"),
+    payload?.ok ? "success" : "error"
+  );
+  if (settingsCtrl.activeSection === "memory") settingsCtrl.showSection("memory");
+};
 window.onCloudAuthorization = (payload) => {
-  if (settingsCtrl) {
-    settingsCtrl.showToast(payload?.ok ? "Cloud account authorization completed" : (payload?.error || "Cloud authorization failed"));
-    if (payload?.ok && settingsCtrl.activeSection === "cloud") settingsCtrl.showSection("cloud");
-  }
+  if (settingsCtrl) settingsCtrl.handleCloudAuthorization(payload);
 };
 window.onBrainReply = (payload) => {
   const reply = payload && typeof payload === "object" ? payload.reply : payload;

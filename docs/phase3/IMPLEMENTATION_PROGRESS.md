@@ -1,12 +1,14 @@
 # SYNA Phase 3 — Implementation and Completion Record
 
 > Persistent handoff record. No secrets, tokens, user data, or signing material belong in this file.
-> Last updated: 2026-12-21
+> Last updated: 2026-12-21 (historical Phase 3 record)
 > Release version: `3.2.0` / version code `12`
 > Package: `com.syna.assistant`
 > Branch: `main`
 
-## 1. Current status
+> **Post-Phase-3 QA update (2026-12-22):** Sections 1–8 below preserve the original Phase 3 completion snapshot from 2026-12-21. Follow-up hardening changed the database to schema v6, made the 7-day local dataset staging window mandatory after SHA-256-verified Drive upload (no optional keep-or-delete policy), added a separate 3-day Drive retrieval cache, hardened OAuth lifecycle/validation and the responsive Memory UI, and fixed the remaining safe lint warnings. Final current verification is 236 JVM tests across 40 suites and lint at 0 errors / 5 dependency-availability warnings. See [Phase 4 QA Audit](../phase4/QA_AUDIT.md) and Section 9 below for the current state.
+
+## 1. Phase 3 completion snapshot (2026-12-21, historical)
 
 Phase 3 source implementation and automated QA are complete. The tree preserves the earlier uncommitted Phase 3 work and adds the remaining cloud archive, dataset policy, memory UI, Private Mode command/authentication, reliability fixes, and release documentation.
 
@@ -160,3 +162,14 @@ These checks were **NOT EXECUTED** in the automated environment because no Andro
 - Release-signed APK installation and certificate continuity through GitHub Actions with repository signing secrets.
 
 No cloud success, physical hardware behavior, or release-signing continuity is claimed from local build/test success.
+
+## 9. Post-Phase-3 QA hardening summary (2026-12-22)
+
+This section records changes made after the 2026-12-21 snapshot above; the earlier sections are retained as history.
+
+- **Dataset lifecycle**: `CentralMemory` schema upgraded to v6. New/imported datasets enter the immediate Drive upload queue with no pre-verification deletion timer. Failed or unverified uploads retain the local payload for retry. A successful upload starts the mandatory 7-day local staging-copy window only after remote readback SHA-256 verification; users may delete the staging copy early with **Delete Local Copy**. `DatasetStagingCleanupWorker` owns only that staging-copy expiry, while `CloudRetrievalCacheCleanupWorker` independently owns the separate 3-day Google Drive retrieval cache. Neither worker deletes permanent memories or Drive originals.
+- **Archive verification**: Drive retrieval now verifies file metadata, versioned `syna-manifest.json` entry and SHA-256 before caching or returning bytes; cached payloads are hash-validated on read. Storage quota `limit` may be omitted for unlimited accounts without rejecting uploads.
+- **OAuth UX and security**: `MainActivity` handles loading, cancellation, timeout, callback and error states with pending-event replay for cold starts; pCloud redirects are ignored unless a persisted pending handshake exists. pCloud hosts are restricted to `https://pcloud.com` / `https://*.pcloud.com` (including normalization of stored hosts), tokens are validated before storage and read back before reporting success, and Drive token storage verifies readback or disconnects. Silent Drive refresh runs only for expired tokens on resume.
+- **UI and lint**: Memory & Learning and Cloud Connections were rewritten for accurate dataset states/actions, aligned cache metadata, responsive layout and OAuth feedback. Obsolete SDK checks, the static notification context warning and the unused notification-listener description resource warning were fixed safely; notification intelligence is now owned by `SynaApplication` so background capture survives Activity destruction without retaining an Activity. Lint now reports 0 errors and 5 dependency-update warnings.
+- **Reset completeness**: **Reset Application** now clears all local memory/archive/cache tables (including working datasets and the 3-day Drive retrieval cache), encrypted Private Mode records, notification history, pending OAuth state, settings/secrets, chat and diagnostics; remote Drive/pCloud originals are not deleted.
+- **Final automated QA**: 236 JVM tests across 40 suites pass (0 failures/errors/skipped), Kotlin compilation passes, lint passes with 0 errors and 5 dependency-availability warnings, debug APK builds and passes metadata/ZIP/alignment/signature/asset correspondence checks, and JS syntax, XML parsing, bridge parity, secret scans and whitespace checks pass. See [Phase 4 QA Audit](../phase4/QA_AUDIT.md) for command evidence, APK SHA-256 and the blocked hardware/cloud/release-signing checks.

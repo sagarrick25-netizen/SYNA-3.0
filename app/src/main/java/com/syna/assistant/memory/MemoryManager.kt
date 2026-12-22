@@ -37,7 +37,7 @@ class MemoryManager(
             .digest("$normalized|$boundedLimit".toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
         val cacheKey = "facts:$digest"
-        val cached = central.getRetrievalCache(cacheKey)
+        val cached = central.getSearchCache(cacheKey)
         if (cached != null) {
             try { return mergeTemporary(JSONArray(String(cached, Charsets.UTF_8)), query) }
             catch (_: Exception) { /* Rebuild malformed cache entries from the source records. */ }
@@ -45,7 +45,7 @@ class MemoryManager(
         }
         val facts = central.searchFacts(query, boundedLimit)
         val payload = facts.toString().toByteArray(Charsets.UTF_8)
-        try { central.putRetrievalCache(cacheKey, payload, "permanent_learning_memory") }
+        try { central.putSearchCache(cacheKey, payload, "permanent_learning_memory") }
         finally { payload.fill(0) }
         return mergeTemporary(facts, query)
     }

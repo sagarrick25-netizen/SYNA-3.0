@@ -4,6 +4,9 @@ import android.app.Application
 import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.diagnostics.DiagnosticsManager
 import com.syna.assistant.diagnostics.UpdateHistoryManager
+import com.syna.assistant.intelligence.NotificationIntelligence
+import com.syna.assistant.notifications.SynaNotificationListener
+import com.syna.assistant.security.PrivacyController
 import com.syna.assistant.voice.VoiceEngine
 import com.syna.assistant.memory.MemoryReconciliationWorker
 import org.json.JSONObject
@@ -22,6 +25,13 @@ class SynaApplication : Application() {
     lateinit var voiceEngine: VoiceEngine
         private set
 
+    /**
+     * Application-scoped so the notification listener keeps capturing metadata even
+     * when no Activity is alive; it holds only the application context, not an Activity.
+     */
+    lateinit var notificationIntelligence: NotificationIntelligence
+        private set
+
     /** Rebound by MainActivity; null when no UI is attached. */
     @Volatile
     var voiceUiCallback: ((String, String) -> Unit)? = null
@@ -32,6 +42,8 @@ class SynaApplication : Application() {
         updateHistory = UpdateHistoryManager(this)
         updateHistory.detectInstalledVersionChange()
         val settings = SettingsStore(this)
+        notificationIntelligence = NotificationIntelligence(this, PrivacyController(this))
+        SynaNotificationListener.intelligence = notificationIntelligence
         voiceEngine = VoiceEngine(
             context = this,
             settings = settings,

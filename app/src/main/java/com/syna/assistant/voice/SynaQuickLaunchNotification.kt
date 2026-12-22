@@ -5,7 +5,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.syna.assistant.MainActivity
 
@@ -19,14 +18,12 @@ object SynaQuickLaunchNotification {
     private const val NOTIF_ID = 3001
 
     fun post(context: Context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "SYNA 3.2 Assistant",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        }
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "SYNA 3.2 Assistant",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val openIntent = Intent(context, MainActivity::class.java)
         val pending = PendingIntent.getActivity(
             context,

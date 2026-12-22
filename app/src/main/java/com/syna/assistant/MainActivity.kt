@@ -41,7 +41,6 @@ import com.syna.assistant.diagnostics.DiagnosticsManager
 import com.syna.assistant.intelligence.BatteryMonitor
 import com.syna.assistant.intelligence.DeviceIntelligence
 import com.syna.assistant.intelligence.NetworkMonitor
-import com.syna.assistant.intelligence.NotificationIntelligence
 import com.syna.assistant.intelligence.ProactiveScheduler
 import com.syna.assistant.intelligence.RecommendationEngine
 import com.syna.assistant.intelligence.RoutineEngine
@@ -65,11 +64,13 @@ import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 
@@ -78,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val ASSET_HOST = "appassets.androidplatform.net"
         private const val ENTRY_URL = "https://$ASSET_HOST/assets/ui/index.html"
+        private const val CLOUD_AUTH_TIMEOUT_MS = 2L * 60L * 1000L
     }
 
     private lateinit var webView: WebView
@@ -95,6 +97,14 @@ class MainActivity : AppCompatActivity() {
     private val driveRefreshInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     private var pendingDriveAccount = 1
     private var pendingDriveAccountName = ""
+    private var cloudAuthTimeoutJob: Job? = null
+    private var cloudAuthProvider = ""
+    private var cloudAuthAccount = 1
+    private var cloudAuthInteractive = false
+    private var cloudAuthLoadingMessage = ""
+    private var cloudAuthCallbackReceived = false
+    private var pcloudBrowserAwaitingResume = false
+    private var pendingCloudAuthEvent: String? = null
     @Volatile private var webPageReady = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val providerEnvPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -196,24 +206,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val driveAuthorizationResult = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        driveRefreshInFlight.remove(pendingDriveAccount)
+        val slot = pendingDriveAccount.coerceIn(1, 2)
+        driveRefreshInFlight.remove(slot)
         val data = result.data
+        if (result.resultCode == RESULT_CANCELED) {
+            finishInteractiveCloudAuth(false, "google_drive", slot, "cancelled", "warning", "Google Drive authorization was cancelled.")
+            return@registerForActivityResult
+        }
         if (result.resultCode != RESULT_OK || data == null) {
-            emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google Drive authorization was cancelled or returned no result.").toString())
+            finishInteractiveCloudAuth(false, "google_drive", slot, "error", "error", "Google Drive authorization failed or returned no result.")
             return@registerForActivityResult
         }
         runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data) }
-            .onSuccess { saveDriveAuthorization(it, pendingDriveAccount, pendingDriveAccountName) }
-            .onFailure { emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google Drive authorization could not be verified.").toString()) }
+            .onSuccess { saveDriveAuthorization(it, slot, pendingDriveAccountName) }
+            .onFailure { finishInteractiveCloudAuth(false, "google_drive", slot, "error", "error", "Google Drive authorization could not be verified.") }
     }
 
     private val driveAccountPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val slot = pendingDriveAccount.coerceIn(1, 2)
         val data = result.data
         val name = data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME).orEmpty()
         val type = data?.getStringExtra(AccountManager.KEY_ACCOUNT_TYPE).orEmpty()
-        if (result.resultCode != RESULT_OK || name.isBlank() || type != "com.google") {
-            emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google account selection was cancelled.").toString())
-        } else authorizeDrive(pendingDriveAccount, name)
+        if (result.resultCode == RESULT_CANCELED) {
+            finishInteractiveCloudAuth(false, "google_drive", slot, "cancelled", "warning", "Google account selection was cancelled.")
+        } else if (result.resultCode != RESULT_OK || name.isBlank() || type != "com.google") {
+            finishInteractiveCloudAuth(false, "google_drive", slot, "error", "error", "Google account selection failed. Choose a Google account to continue.")
+        } else authorizeDrive(slot, name, interactive = true)
     }
 
     private fun displayName(uri: Uri): String = runCatching {
@@ -259,8 +277,7 @@ class MainActivity : AppCompatActivity() {
         val batteryMonitor = BatteryMonitor(this)
         val storageMonitor = StorageMonitor()
         val networkMonitor = NetworkMonitor(this)
-        val notificationIntelligence = NotificationIntelligence(this, privacy)
-        SynaNotificationListener.intelligence = notificationIntelligence
+        val notificationIntelligence = (application as SynaApplication).notificationIntelligence
 
         val deviceIntelligence = DeviceIntelligence(
             context = this,
@@ -335,6 +352,10 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     webPageReady = true
+                    pendingCloudAuthEvent?.let { pending ->
+                        pendingCloudAuthEvent = null
+                        emitToJs("onCloudAuthorization", pending)
+                    }
                     if (::bridge.isInitialized && bridge.isWakeWordEnabled()) bridge.startWakeWord()
                     val update = updateHistory.consumePendingNotice() ?: return
                     emitToJs("onUpdateDetected", update.toString())
@@ -422,10 +443,17 @@ class MainActivity : AppCompatActivity() {
         requestRuntimePermissions()
         postQuickLaunchNotificationIfAllowed()
         routineScheduler.start()
+        // A cold-start OAuth redirect must still complete even when the process was
+        // recreated while the user was in the browser.
+        handleCloudOAuthIntent(intent)
     }
 
     private fun emitToJs(fnName: String, jsonArg: String) {
         runOnUiThread {
+            if (fnName == "onCloudAuthorization" && (!::webView.isInitialized || !webPageReady)) {
+                pendingCloudAuthEvent = jsonArg
+                return@runOnUiThread
+            }
             if (::webView.isInitialized && webPageReady) {
                 val safeFunction = JSONObject.quote(fnName)
                 val script = "(function(){try{var f=window[$safeFunction];if(typeof f!=='function')return 'missing';f($jsonArg);return 'ok';}catch(e){return {message:e&&e.message||'callback error',stack:e&&e.stack||''};}})()"
@@ -534,26 +562,151 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startCloudAuthorization(provider: String, account: Int) {
-        if (provider == "google_drive") {
-            pendingDriveAccount = account.coerceIn(1, 2)
-            runCatching {
-                val chooser = AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"), "Choose Google Drive archive account", null, null, null)
-                driveAccountPicker.launch(chooser)
-            }.onFailure { emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google account picker could not open.").toString()) }
-            return
+    private fun emitCloudAuthLoading(provider: String, account: Int, message: String) {
+        emitToJs("onCloudAuthorization", JSONObject()
+            .put("ok", false)
+            .put("loading", true)
+            .put("provider", provider)
+            .put("account", account)
+            .put("state", "loading")
+            .put("severity", "info")
+            .put("message", message)
+            .toString())
+    }
+
+    private fun clearCloudAuthFlow() {
+        cloudAuthTimeoutJob?.cancel()
+        cloudAuthTimeoutJob = null
+        cloudAuthProvider = ""
+        cloudAuthAccount = 1
+        cloudAuthInteractive = false
+        cloudAuthLoadingMessage = ""
+        cloudAuthCallbackReceived = false
+        pcloudBrowserAwaitingResume = false
+    }
+
+    private fun finishInteractiveCloudAuth(
+        ok: Boolean,
+        provider: String,
+        account: Int,
+        state: String,
+        severity: String,
+        message: String,
+        status: JSONObject? = null
+    ) {
+        if (provider == "pcloud" && !ok) {
+            // Clear any in-progress OAuth state when the user cancels, times out or fails.
+            runCatching { cloudAccountManager.cancelAuthorization() }
         }
-        runCatching {
-            val url = cloudAccountManager.authorizationUrl(provider, account)
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }.onFailure { error ->
-            emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", provider).put("error", error.message ?: "Cloud authorization could not start").toString())
+        clearCloudAuthFlow()
+        val payload = JSONObject()
+            .put("ok", ok)
+            .put("loading", false)
+            .put("provider", provider)
+            .put("account", account)
+            .put("state", state)
+            .put("severity", severity)
+            .put("message", message)
+        if (!ok) payload.put("error", message)
+        if (status != null) payload.put("status", status)
+        emitToJs("onCloudAuthorization", payload.toString())
+    }
+
+    private fun armCloudAuthTimeout(provider: String, account: Int) {
+        cloudAuthTimeoutJob?.cancel()
+        cloudAuthTimeoutJob = scope.launch {
+            delay(CLOUD_AUTH_TIMEOUT_MS)
+            if (cloudAuthProvider == provider && cloudAuthAccount == account && cloudAuthInteractive) {
+                finishInteractiveCloudAuth(
+                    false, provider, account, "timeout", "warning",
+                    "Authorization timed out before a verified token was received. Please try again."
+                )
+            }
         }
     }
 
-    private fun authorizeDrive(slot: Int, accountName: String) {
+    private fun startInteractiveCloudAuth(provider: String, account: Int, message: String) {
+        cloudAuthProvider = provider
+        cloudAuthAccount = account
+        cloudAuthInteractive = true
+        cloudAuthLoadingMessage = message
+        cloudAuthCallbackReceived = false
+        pcloudBrowserAwaitingResume = false
+        emitCloudAuthLoading(provider, account, message)
+        armCloudAuthTimeout(provider, account)
+    }
+
+    private fun updateCloudAuthLoading(message: String) {
+        if (!cloudAuthInteractive || cloudAuthProvider.isBlank()) return
+        cloudAuthLoadingMessage = message
+        emitCloudAuthLoading(cloudAuthProvider, cloudAuthAccount, message)
+        armCloudAuthTimeout(cloudAuthProvider, cloudAuthAccount)
+    }
+
+    private fun isInteractiveCloudAuth(provider: String, account: Int): Boolean =
+        cloudAuthInteractive && cloudAuthProvider == provider && cloudAuthAccount == account
+
+    private fun startCloudAuthorization(provider: String, account: Int) {
+        val normalizedProvider = provider.trim().lowercase()
+        val requestedAccount = if (normalizedProvider == "google_drive") account.coerceIn(1, 2) else 1
+        if (cloudAuthTimeoutJob?.isActive == true) {
+            // A flow is already waiting for the user; re-emit its loading state instead of
+            // starting a second overlapping request or claiming success.
+            emitCloudAuthLoading(cloudAuthProvider, cloudAuthAccount, cloudAuthLoadingMessage.ifBlank { "Authorization already in progress." })
+            return
+        }
+        val network = NetworkMonitor(this).getState()
+        if (!network.connected) {
+            diagnostics.recordEvent(
+                "EVENT", "WARNING", "CloudAuth", "AuthorizationOffline",
+                "Cloud authorization was not started because the device has no network connection",
+                metadata = JSONObject().put("provider", normalizedProvider).toString()
+            )
+            finishInteractiveCloudAuth(
+                false, normalizedProvider, requestedAccount, "error", "error",
+                "No internet connection. Connect to the internet and try again."
+            )
+            return
+        }
+        if (normalizedProvider == "google_drive") {
+            pendingDriveAccount = requestedAccount
+            startInteractiveCloudAuth("google_drive", requestedAccount, "Waiting for Google account selection…")
+            runCatching {
+                val chooser = AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"), "Choose Google Drive archive account", null, null, null)
+                driveAccountPicker.launch(chooser)
+            }.onFailure {
+                driveRefreshInFlight.remove(requestedAccount)
+                finishInteractiveCloudAuth(false, "google_drive", requestedAccount, "error", "error", "Google account picker could not open.")
+            }
+            return
+        }
+        startInteractiveCloudAuth(normalizedProvider, requestedAccount, "Waiting for pCloud authorization in browser…")
+        runCatching {
+            val url = cloudAccountManager.authorizationUrl(normalizedProvider, requestedAccount)
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            pcloudBrowserAwaitingResume = true
+        }.onFailure { error ->
+            finishInteractiveCloudAuth(false, normalizedProvider, requestedAccount, "error", "error", error.message ?: "Cloud authorization could not start")
+        }
+    }
+
+    private fun authorizeDrive(slot: Int, accountName: String, interactive: Boolean = false) {
         val accountSlot = slot.coerceIn(1, 2)
-        if (!driveRefreshInFlight.add(accountSlot)) return
+        if (!driveRefreshInFlight.add(accountSlot)) {
+            if (interactive) updateCloudAuthLoading("Waiting for Google authorization…")
+            return
+        }
+        val network = NetworkMonitor(this).getState()
+        if (!network.connected) {
+            driveRefreshInFlight.remove(accountSlot)
+            if (interactive || isInteractiveCloudAuth("google_drive", accountSlot)) {
+                finishInteractiveCloudAuth(
+                    false, "google_drive", accountSlot, "error", "error",
+                    "No internet connection. Connect to the internet and try again."
+                )
+            }
+            return
+        }
         val request = AuthorizationRequest.builder().setRequestedScopes(listOf(
             Scope("https://www.googleapis.com/auth/drive.file"),
             Scope("https://www.googleapis.com/auth/drive.metadata.readonly")
@@ -561,63 +714,133 @@ class MainActivity : AppCompatActivity() {
         runCatching { Identity.getAuthorizationClient(this).authorize(request) }
             .onSuccess { task ->
                 task.addOnSuccessListener { authorization ->
+                    val keepInteractive = isInteractiveCloudAuth("google_drive", accountSlot)
                     if (authorization.hasResolution()) {
                         val pending = authorization.pendingIntent
-                        if (pending != null) {
-                            pendingDriveAccount = accountSlot
-                            pendingDriveAccountName = accountName
-                            runCatching { driveAuthorizationResult.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
-                                .onFailure {
-                                    driveRefreshInFlight.remove(accountSlot)
-                                    emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google authorization screen could not be opened.").toString())
-                                }
+                        if (pending == null) {
+                            driveRefreshInFlight.remove(accountSlot)
+                            if (keepInteractive) finishInteractiveCloudAuth(false, "google_drive", accountSlot, "error", "error", "Google authorization screen could not be opened.")
+                            return@addOnSuccessListener
                         }
+                        if (!keepInteractive) {
+                            // Silent resume refresh never opens a consent screen unexpectedly.
+                            driveRefreshInFlight.remove(accountSlot)
+                            diagnostics.recordEvent(
+                                "EVENT", "INFO", "CloudAuth", "DriveSilentRefreshNeedsConsent",
+                                "Google Drive token refresh requires user consent; reconnect from Cloud Connections",
+                                metadata = JSONObject().put("account", accountSlot).toString()
+                            )
+                            return@addOnSuccessListener
+                        }
+                        pendingDriveAccount = accountSlot
+                        pendingDriveAccountName = accountName
+                        updateCloudAuthLoading("Waiting for Google authorization…")
+                        runCatching { driveAuthorizationResult.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
+                            .onFailure {
+                                driveRefreshInFlight.remove(accountSlot)
+                                finishInteractiveCloudAuth(false, "google_drive", accountSlot, "error", "error", "Google authorization screen could not be opened.")
+                            }
                     } else {
                         driveRefreshInFlight.remove(accountSlot)
                         saveDriveAuthorization(authorization, accountSlot, accountName)
                     }
-                }.addOnFailureListener {
+                }.addOnFailureListener { error ->
                     driveRefreshInFlight.remove(accountSlot)
-                    emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google Drive authorization failed. Check Google Play services and account consent.").toString())
+                    if (isInteractiveCloudAuth("google_drive", accountSlot)) {
+                        finishInteractiveCloudAuth(false, "google_drive", accountSlot, "error", "error", "Google Drive authorization failed. Check Google Play services and account consent.")
+                    } else {
+                        diagnostics.recordEvent("EVENT", "WARNING", "CloudAuth", "DriveSilentRefreshFailed", "Google Drive token refresh failed", metadata = JSONObject().put("account", accountSlot).put("failureType", error.javaClass.simpleName).toString())
+                    }
                 }
             }
-            .onFailure {
+            .onFailure { error ->
                 driveRefreshInFlight.remove(accountSlot)
-                emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google Identity Services are unavailable on this device.").toString())
+                if (isInteractiveCloudAuth("google_drive", accountSlot)) {
+                    finishInteractiveCloudAuth(false, "google_drive", accountSlot, "error", "error", "Google Identity Services are unavailable on this device.")
+                } else {
+                    diagnostics.recordEvent("EVENT", "WARNING", "CloudAuth", "DriveSilentRefreshUnavailable", "Google Identity Services are unavailable for silent refresh", metadata = JSONObject().put("account", accountSlot).put("failureType", error.javaClass.simpleName).toString())
+                }
             }
     }
 
     private fun saveDriveAuthorization(result: AuthorizationResult, slot: Int, selectedAccount: String) {
+        val accountSlot = slot.coerceIn(1, 2)
+        val interactive = isInteractiveCloudAuth("google_drive", accountSlot)
         val token = result.accessToken.orEmpty()
         @Suppress("DEPRECATION")
         val accountName = result.toGoogleSignInAccount()?.email ?: selectedAccount
         if (token.isBlank() || accountName.isBlank()) {
-            emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google did not return an authorized account token.").toString())
+            if (interactive) finishInteractiveCloudAuth(false, "google_drive", accountSlot, "error", "error", "Google did not return an authorized account token.")
             return
         }
-        runCatching { cloudAccountManager.storeDriveAccess(slot, token, accountName) }
-            .onSuccess {
-                com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this)
-                emitToJs("onCloudAuthorization", JSONObject().put("ok", true).put("provider", "google_drive").put("status", cloudAccountManager.status()).toString())
+        runCatching {
+            cloudAccountManager.storeDriveAccess(accountSlot, token, accountName)
+            // Validate the secure-storage readback before ever reporting connected.
+            cloudAccountManager.isDriveConnected(accountSlot) && cloudAccountManager.driveAccountName(accountSlot) == accountName
+        }.onSuccess { verified ->
+            if (!verified) {
+                // Never leave a corrupt/unreadable token in place that could later be
+                // reported as connected.
+                runCatching { cloudAccountManager.disconnect("google_drive", accountSlot) }
+                if (interactive) finishInteractiveCloudAuth(false, "google_drive", accountSlot, "error", "error", "Google access token could not be verified after secure storage.")
+                return@onSuccess
             }
-            .onFailure { emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("provider", "google_drive").put("error", "Google access token could not be stored securely.").toString()) }
+            val status = runCatching { cloudAccountManager.status() }.getOrElse { JSONObject() }
+            com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this)
+            if (interactive) {
+                finishInteractiveCloudAuth(
+                    true, "google_drive", accountSlot, "success", "success",
+                    "Google Drive Account $accountSlot connected as $accountName.", status
+                )
+            }
+        }.onFailure { error ->
+            if (interactive) {
+                finishInteractiveCloudAuth(false, "google_drive", accountSlot, "error", "error", "Google access token could not be stored securely.")
+            } else {
+                diagnostics.recordEvent("EVENT", "WARNING", "CloudAuth", "DriveTokenStorageFailed", "Google Drive access token could not be stored", metadata = JSONObject().put("account", accountSlot).put("failureType", error.javaClass.simpleName).toString())
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val callback = intent.data ?: return
+        handleCloudOAuthIntent(intent)
+    }
+
+    private fun handleCloudOAuthIntent(intent: Intent?) {
+        val callback = intent?.data ?: return
+        if (callback.scheme != "syna" || callback.host != "cloud-oauth") return
         if (!::cloudAccountManager.isInitialized) return
-        scope.launch(Dispatchers.IO) {
-            val complete = runCatching { cloudAccountManager.completeAuthorization(callback) }.getOrDefault(false)
+        // Ignore unsolicited or replayed redirects (for example the same launch intent
+        // being redelivered after an Activity recreation); only a live, state-bearing
+        // handshake may produce a success or error status.
+        if (!cloudAccountManager.hasPendingAuthorization()) return
+        cloudAuthCallbackReceived = true
+        pcloudBrowserAwaitingResume = false
+        val provider = cloudAuthProvider.ifBlank { "pcloud" }
+        val account = if (cloudAuthAccount > 0) cloudAuthAccount else 1
+        val response = if (callback.fragment.isNullOrBlank()) callback else Uri.parse("https://syna.invalid/?${callback.fragment}")
+        val errorParam = response.getQueryParameter("error").orEmpty()
+        val cancelled = errorParam.equals("access_denied", true) || errorParam.contains("cancel", true)
+        scope.launch {
+            val complete = runCatching {
+                withContext(Dispatchers.IO) { cloudAccountManager.completeAuthorization(callback) }
+            }.getOrDefault(false)
             val status = runCatching { cloudAccountManager.status() }.getOrElse { JSONObject() }
-            scope.launch {
-                if (complete) {
-                    com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this@MainActivity)
-                    emitToJs("onCloudAuthorization", JSONObject().put("ok", true).put("status", status).toString())
-                } else {
-                    emitToJs("onCloudAuthorization", JSONObject().put("ok", false).put("error", "Cloud authorization could not be verified. Check the redirect state and try again.").toString())
-                }
+            if (complete) {
+                com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this@MainActivity)
+                finishInteractiveCloudAuth(
+                    true, provider, account, "success", "success",
+                    "pCloud authorization completed and token validated.", status
+                )
+            } else if (cancelled) {
+                finishInteractiveCloudAuth(false, provider, account, "cancelled", "warning", "Cloud authorization was cancelled.", status)
+            } else {
+                finishInteractiveCloudAuth(
+                    false, provider, account, "error", "error",
+                    "Cloud authorization could not be verified. Check the redirect state and try again.", status
+                )
             }
         }
     }
@@ -662,8 +885,21 @@ class MainActivity : AppCompatActivity() {
             emitToJs("onPrivateModeChanged", payload.toString())
         }
         com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(this)
+        if (pcloudBrowserAwaitingResume) {
+            pcloudBrowserAwaitingResume = false
+            if (cloudAuthInteractive && cloudAuthProvider == "pcloud" && !cloudAuthCallbackReceived) {
+                // The user returned from the browser without a redirect (back/cancel).
+                finishInteractiveCloudAuth(
+                    false, "pcloud", cloudAuthAccount, "cancelled", "warning",
+                    "pCloud authorization was cancelled before a verified token was received."
+                )
+            }
+        }
         if (::cloudAccountManager.isInitialized) {
-            (1..2).mapNotNull { slot -> cloudAccountManager.driveAccountName(slot)?.let { slot to it } }.forEach { (slot, accountName) -> authorizeDrive(slot, accountName) }
+            (1..2).mapNotNull { slot ->
+                val accountName = cloudAccountManager.driveAccountName(slot) ?: return@mapNotNull null
+                if (cloudAccountManager.driveAccessToken(slot) != null) null else slot to accountName
+            }.forEach { (slot, accountName) -> authorizeDrive(slot, accountName, interactive = false) }
         }
         // The Activity is the only foreground-session authority. VoiceEngine is
         // Application-scoped for bridge continuity, but cannot capture in background.
@@ -693,6 +929,7 @@ class MainActivity : AppCompatActivity() {
         if (::routineScheduler.isInitialized) routineScheduler.stop()
         // Detach UI delivery. The foreground session was already stopped in onPause.
         (application as? SynaApplication)?.voiceUiCallback = null
+        clearCloudAuthFlow()
         scope.cancel()
         super.onDestroy()
     }

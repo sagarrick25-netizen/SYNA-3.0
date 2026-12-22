@@ -150,8 +150,12 @@ class WebAppBridge(
     fun resetApplication(): String {
         return try {
             settings.resetAll()
+            memoryManager.central.clearAllLocalData()
             memoryManager.central.clearMessages()
             memoryManager.central.clearAllFacts()
+            privateMode?.clearAll()
+            runCatching { cloudAccounts.cancelAuthorization() }
+            SynaNotificationListener.intelligence?.clearHistory()
             diagnostics.clearErrors()
             JSONObject().put("ok", true).toString()
         } catch (e: Exception) {
@@ -679,8 +683,12 @@ class WebAppBridge(
     @JavascriptInterface fun getTemporaryMemories(): String = memoryManager.central.findTemporaryMemories().toString()
     @JavascriptInterface fun getLearningEngineStatus(): String = memoryManager.central.getLearningSystemStatus().toString()
     @JavascriptInterface fun deleteTemporaryMemory(id: String): Boolean = memoryManager.central.deleteTemporaryMemory(id)
-    @JavascriptInterface fun getRetrievalCacheStatus(): String = JSONObject().put("entries", memoryManager.central.getRetrievalCacheCount()).toString()
-    @JavascriptInterface fun getRetrievalCacheEntries(): String = memoryManager.central.listRetrievalCacheStatus().toString()
+    @JavascriptInterface fun getRetrievalCacheStatus(): String = JSONObject()
+        .put("entries", memoryManager.central.getCloudRetrievalCacheCount())
+        .put("kind", "drive_retrieval_cache")
+        .put("ttlDays", 3)
+        .toString()
+    @JavascriptInterface fun getRetrievalCacheEntries(): String = memoryManager.central.listCloudRetrievalCacheStatus().toString()
     @JavascriptInterface fun reviewMemoryCandidate(json: String): String = runCatching {
         val item = JSONObject(json); memoryManager.reviewCandidate(item.optString("stableId"), item.optString("action"), item.optString("category").takeIf(String::isNotBlank), item.optString("key").takeIf(String::isNotBlank), item.optString("value").takeIf(String::isNotBlank)).toString()
     }.getOrElse { JSONObject().put("ok", false).put("error", "Invalid review action").toString() }
@@ -688,7 +696,7 @@ class WebAppBridge(
         val obj = JSONObject(json)
         pendingDatasetOptions = JSONObject()
             .put("allowInjection", obj.optBoolean("allowInjection", true))
-            .put("retainLocal", obj.optBoolean("retainLocal", false))
+            .put("retainLocal", true)
         JSONObject().put("ok", true).put("options", pendingDatasetOptions).toString()
     }.getOrElse { JSONObject().put("ok", false).put("error", "Invalid dataset options").toString() }
     @JavascriptInterface fun requestWorkingDatasetImport(): String = runCatching { onRequestWorkingDatasetImport(); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", "Dataset picker could not open").toString() }
@@ -703,9 +711,9 @@ class WebAppBridge(
     @JavascriptInterface fun updateDatasetPolicy(id: String, optionsJson: String): String = runCatching {
         val obj = JSONObject(optionsJson)
         val allowInjection = obj.optBoolean("allowInjection", false)
-        val updated = memoryManager.central.updateDatasetMetadata(id, JSONObject()
-            .put("allowInjection", allowInjection)
-            .put("retainLocal", obj.optBoolean("retainLocal", false)))
+        val patch = JSONObject().put("allowInjection", allowInjection)
+        if (obj.has("retainLocal")) patch.put("retainLocal", obj.optBoolean("retainLocal"))
+        val updated = memoryManager.central.updateDatasetMetadata(id, patch)
         var injection = JSONObject.NULL
         if (updated && allowInjection) {
             val payload = memoryManager.central.getWorkingDataset(id)
@@ -721,6 +729,13 @@ class WebAppBridge(
         }
         JSONObject().put("ok", updated).put("injection", injection).put("error", if (updated) "" else "Dataset was not found").toString()
     }.getOrElse { JSONObject().put("ok", false).put("error", "Invalid dataset policy").toString() }
+    @JavascriptInterface fun deleteWorkingDatasetLocalCopy(id: String): String = runCatching {
+        val deleted = memoryManager.central.deleteWorkingDatasetLocalCopy(id)
+        JSONObject().put("ok", deleted).put("id", id)
+            .put("error", if (deleted) "" else "Local copy could not be deleted; only a verified archive with a local copy can be deleted.")
+            .toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", "Local copy could not be deleted").toString() }
+
     @JavascriptInterface fun requestMemoryBackupExport(passphrase: String): String = runCatching { onRequestBackupExport(passphrase.takeIf(String::isNotEmpty)?.toCharArray()); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup export could not start").toString() }
     @JavascriptInterface fun requestMemoryBackupImport(passphrase: String): String = runCatching { onRequestBackupImport(passphrase.takeIf(String::isNotEmpty)?.toCharArray()); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup restore could not start").toString() }
     @JavascriptInterface fun getCloudConnectionStatus(): String = cloudAccounts.status().toString()
@@ -739,17 +754,18 @@ class WebAppBridge(
      */
     private fun persistNormalDataset(name: String, mimeType: String, bytes: ByteArray, options: JSONObject): JSONObject {
         val allowInjection = options.optBoolean("allowInjection", true)
-        val retainLocal = options.optBoolean("retainLocal", false)
-        val metadata = JSONObject().put("allowInjection", allowInjection).put("retainLocal", retainLocal)
+        val metadata = JSONObject().put("allowInjection", allowInjection)
         val id = memoryManager.central.persistWorkingDataset(name.trim().ifEmpty { "Dataset" }, mimeType, bytes, metadata)
         if (id == null) return JSONObject().put("ok", false).put("error", "Dataset was not saved; check its size and local memory budget.")
         val intake = if (allowInjection) memoryManager.ingestUserDataset(id, name, mimeType, bytes)
         else UnifiedLearningEngine.IntakeResult(0, 0, 0)
+        // Immediate upload attempt; the 7-day staging-retention timer starts only after verified readback.
         com.syna.assistant.memory.MemoryReconciliationWorker.enqueueNow(context)
         val now = System.currentTimeMillis()
         return JSONObject().put("ok", true).put("id", id).put("createdAt", now)
-            .put("expiresAt", MemoryLifecyclePolicy.datasetExpiry(now))
-            .put("allowInjection", allowInjection).put("retainLocal", retainLocal)
+            .put("status", "uploading").put("uploadQueued", true)
+            .put("expiresAt", MemoryLifecyclePolicy.initialDatasetExpiresAt())
+            .put("allowInjection", allowInjection).put("retainLocal", true)
             .put("learning", JSONObject().put("permanentRecords", intake.permanentRecords).put("skipped", intake.skipped).put("injectionEnabled", allowInjection))
     }
 
@@ -762,7 +778,7 @@ class WebAppBridge(
         if (!remoteReference.startsWith("drive:")) return JSONObject().put("ok", false).put("error", "Only verified Normal Mode Drive archives can enter learning.").toString()
         scope.launch(Dispatchers.IO) {
             val status = runCatching {
-                val retrieved = CloudArchiveService(cloudAccounts).retrieveDriveArchive(remoteReference)
+                val retrieved = CloudArchiveService(cloudAccounts, cacheStore = memoryManager.central).retrieveDriveArchive(remoteReference)
                     ?: error("Drive archive could not be retrieved or its integrity check failed.")
                 try {
                     val mime = retrieved.mimeType.lowercase()

@@ -40,6 +40,24 @@ internal object DriveManifest {
             .put("datasets", nextEntries)
     }
 
+    /**
+     * Verifies that the downloaded manifest contains a matching entry for this
+     * dataset file and SHA-256. Retrieval fails closed when the manifest is missing
+     * or does not corroborate the file metadata/hash.
+     */
+    fun verifiedEntry(manifest: JSONObject?, datasetId: String, fileId: String, expectedSha256: String): Boolean {
+        if (manifest == null || datasetId.isBlank() || fileId.isBlank() || expectedSha256.isBlank()) return false
+        val entries = manifest.optJSONArray("datasets") ?: return false
+        for (i in 0 until entries.length()) {
+            val row = entries.optJSONObject(i) ?: continue
+            if (row.optString("datasetId") != datasetId) continue
+            val rowFileId = row.optString("fileId").ifBlank { row.optString("remoteId").substringAfterLast(':') }
+            if (rowFileId != fileId) continue
+            if (row.optString("sha256").equals(expectedSha256, ignoreCase = true)) return true
+        }
+        return false
+    }
+
     /** Escapes a value for a single-quoted Google Drive query literal. */
     fun driveQueryLiteral(value: String): String =
         value.replace("\\", "\\\\").replace("'", "\\'")
