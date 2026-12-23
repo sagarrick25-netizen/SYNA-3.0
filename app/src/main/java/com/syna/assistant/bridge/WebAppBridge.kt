@@ -158,20 +158,36 @@ class WebAppBridge(
         }
     }
 
+    private val resetGate = SafeResetGate()
+
     @JavascriptInterface
-    fun resetApplication(): String {
-        return try {
-            settings.resetAll()
-            memoryManager.central.clearAllLocalData()
-            memoryManager.central.clearMessages()
-            memoryManager.central.clearAllFacts()
-            privateMode?.clearAll()
-            runCatching { cloudAccounts.cancelAuthorization() }
-            SynaNotificationListener.intelligence?.clearHistory()
-            diagnostics.clearErrors()
-            JSONObject().put("ok", true).toString()
-        } catch (e: Exception) {
-            JSONObject().put("ok", false).put("error", e.message ?: "Reset failed").toString()
+    fun resetApplication(confirmation: String?): String {
+        return when (resetGate.begin(confirmation)) {
+            SafeResetGate.BeginResult.INVALID_CONFIRMATION ->
+                JSONObject().put("ok", false).put("error", "Reset cancelled: type RESET exactly to confirm.").toString()
+            SafeResetGate.BeginResult.ALREADY_COMPLETED ->
+                JSONObject().put("ok", false).put("error", "Reset has already been completed on this device.").toString()
+            SafeResetGate.BeginResult.IN_PROGRESS ->
+                JSONObject().put("ok", false).put("error", "Reset is already in progress.").toString()
+            SafeResetGate.BeginResult.STARTED -> {
+                try {
+                    // Local-only destructive reset. Remote Google Drive/pCloud archives
+                    // and all original cloud files are intentionally left untouched.
+                    settings.resetAll()
+                    memoryManager.central.clearAllLocalData()
+                    memoryManager.central.clearMessages()
+                    memoryManager.central.clearAllFacts()
+                    privateMode?.clearAll()
+                    runCatching { cloudAccounts.cancelAuthorization() }
+                    SynaNotificationListener.intelligence?.clearHistory()
+                    diagnostics.clearErrors()
+                    resetGate.finish(true)
+                    JSONObject().put("ok", true).toString()
+                } catch (e: Exception) {
+                    resetGate.finish(false)
+                    JSONObject().put("ok", false).put("error", e.message ?: "Reset failed").toString()
+                }
+            }
         }
     }
 

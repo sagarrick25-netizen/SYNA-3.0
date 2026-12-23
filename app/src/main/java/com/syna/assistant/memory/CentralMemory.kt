@@ -822,7 +822,11 @@ class CentralMemory(
         }
     }.onFailure { reportMemoryIssue("DatasetListFailed", "Dataset status could not be read (${it.javaClass.simpleName}).") } }
 
-    data class DatasetToArchive(val id: String, val name: String, val mimeType: String, val content: ByteArray, val sha256: String, val destination: String, val createdAt: Long)
+    data class DatasetToArchive(
+        val id: String, val name: String, val mimeType: String, val content: ByteArray,
+        val sha256: String, val destination: String, val createdAt: Long,
+        val metadata: JSONObject = JSONObject()
+    )
 
     /** Decodes a versioned lossless container or a legacy raw row and verifies its original SHA-256. */
     private fun decodeDatasetContent(stored: ByteArray, expectedSha256: String): ByteArray? {
@@ -838,7 +842,10 @@ class CentralMemory(
     private fun datasetRowToArchive(c: android.database.Cursor): DatasetToArchive? {
         val stored = c.getBlob(3) ?: return null
         val raw = decodeDatasetContent(stored, c.getString(4)) ?: return null
-        return DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), raw, c.getString(4), c.getString(5), c.getLong(6))
+        val metadata = if (c.columnCount > 7) runCatching {
+            JSONObject(c.getString(7).ifBlank { "{}" })
+        }.getOrDefault(JSONObject()) else JSONObject()
+        return DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), raw, c.getString(4), c.getString(5), c.getLong(6), metadata)
     }
 
     /** Indexes normalized, structure-preserving chunks and vectors without replacing the original payload. */
@@ -866,7 +873,7 @@ class CentralMemory(
     }
 
     fun getWorkingDataset(id: String): DatasetToArchive? = runCatching {
-        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE stable_id=? LIMIT 1", arrayOf(id)).use { c ->
+        readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,destination,created_at,metadata FROM working_datasets WHERE stable_id=? LIMIT 1", arrayOf(id)).use { c ->
             if (!c.moveToFirst()) null else datasetRowToArchive(c)
         }
     }.getOrNull()
@@ -875,7 +882,7 @@ class CentralMemory(
     fun dueDatasets(now: Long = System.currentTimeMillis(), limit: Int = 10): List<DatasetToArchive> = runCatching {
         buildList {
             readableDatabase.rawQuery(
-                "SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE status IN ('uploading','failed','pending_archive','retry') AND length(content)>0 ORDER BY created_at ASC LIMIT ?",
+                "SELECT stable_id,name,mime_type,content,sha256,destination,created_at,metadata FROM working_datasets WHERE status IN ('uploading','failed','pending_archive','retry') AND length(content)>0 ORDER BY created_at ASC LIMIT ?",
                 arrayOf(limit.coerceIn(1, 25).toString())
             ).use { c ->
                 while (c.moveToNext()) datasetRowToArchive(c)?.let { add(it) }
@@ -949,6 +956,102 @@ class CentralMemory(
         }
         true
     }.getOrDefault(false)
+
+    private data class ExistingLocalArchive(
+        val status: String, val contentBytes: Long, val sha256: String, val remoteId: String, val metadata: String
+    )
+
+    /**
+     * Rebuilds local, metadata-only archive index rows from a discovered SYNA cloud
+     * manifest. This is safe after a full local reset or cache loss: it never
+     * downloads payloads, never overwrites retained local staging content, and never
+     * deletes or re-uploads authoritative Drive archives.
+     */
+    internal fun importDiscoveredCloudArchives(account: Int, archives: List<DriveManifest.DiscoveredArchive>): Int {
+        if (account !in 1..2 || archives.isEmpty()) return 0
+        return runCatching { synchronized(writeLock) {
+            val db = writableDatabase
+            var imported = 0
+            db.beginTransaction()
+            try {
+                for (archive in archives) {
+                    val datasetId = archive.datasetId.trim()
+                    val fileId = archive.fileId.trim()
+                    if (datasetId.isBlank() || fileId.isBlank() || !DriveManifest.isSha256(archive.sha256)) continue
+                    if (archive.sourceReference != "drive:$account:$fileId") continue
+                    val now = System.currentTimeMillis()
+                    val archivedAt = archive.archivedAt.takeIf { it > 0L } ?: now
+                    val createdAt = archive.createdAt.takeIf { it > 0L } ?: archivedAt
+                    val cloudMetadata = runCatching { JSONObject(archive.metadata.toString()) }.getOrDefault(JSONObject()).apply {
+                        put("cloudDiscovered", true)
+                        put("cloudAccount", account)
+                        put("cloudFileId", fileId)
+                        put("cloudSourceReference", archive.sourceReference)
+                        put("allowInjection", false)
+                    }
+                    val existing = db.rawQuery(
+                        "SELECT status,length(content),sha256,remote_id,metadata FROM working_datasets WHERE stable_id=? LIMIT 1",
+                        arrayOf(datasetId)
+                    ).use { c ->
+                        if (!c.moveToFirst()) null else ExistingLocalArchive(
+                            c.getString(0), c.getLong(1), c.getString(2), c.getString(3), c.getString(4)
+                        )
+                    }
+                    if (existing == null) {
+                        val inserted = db.insertWithOnConflict("working_datasets", null, ContentValues().apply {
+                            put("stable_id", datasetId); put("name", archive.name.take(240)); put("mime_type", archive.mimeType.take(160))
+                            put("content", byteArrayOf()); put("sha256", archive.sha256.lowercase())
+                            put("created_at", createdAt); put("archive_at", archivedAt); put("expires_at", 0L)
+                            put("status", "archived"); put("destination", "google_drive"); put("remote_id", archive.sourceReference)
+                            put("attempts", 0); put("last_error", ""); put("metadata", cloudMetadata.toString())
+                            put("verified_at", archivedAt); put("local_deleted_at", 0L)
+                        }, SQLiteDatabase.CONFLICT_IGNORE)
+                        if (inserted != -1L) imported++
+                    } else if (existing.status == "archived" && existing.contentBytes == 0L &&
+                        existing.sha256.equals(archive.sha256, true) && existing.remoteId != archive.sourceReference) {
+                        // Update only the cloud slot reference on a metadata-only row after
+                        // the same archive is rediscovered through another account slot.
+                        val existingMeta = runCatching { JSONObject(existing.metadata.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+                        cloudMetadata.keys().forEach { key ->
+                            if (!existingMeta.has(key)) existingMeta.put(key, cloudMetadata.opt(key))
+                        }
+                        existingMeta.put("cloudAccount", account).put("cloudFileId", fileId)
+                            .put("cloudSourceReference", archive.sourceReference).put("cloudDiscovered", true)
+                        val updated = db.update(
+                            "working_datasets",
+                            ContentValues().apply {
+                                put("remote_id", archive.sourceReference)
+                                put("metadata", existingMeta.toString())
+                            },
+                            "stable_id=? AND status='archived' AND length(content)=0",
+                            arrayOf(datasetId)
+                        )
+                        if (updated > 0) imported++
+                    }
+                    val history = db.rawQuery(
+                        "SELECT content_sha256,remote_id FROM archive_history WHERE stable_id=? LIMIT 1",
+                        arrayOf(datasetId)
+                    ).use { c -> if (!c.moveToFirst()) null else c.getString(0) to c.getString(1) }
+                    if (history == null) {
+                        db.insertWithOnConflict("archive_history", null, ContentValues().apply {
+                            put("stable_id", datasetId); put("name", archive.name.take(240)); put("destination", "google_drive")
+                            put("remote_id", archive.sourceReference); put("content_sha256", archive.sha256.lowercase())
+                            put("archived_at", archivedAt); put("verified", 1)
+                        }, SQLiteDatabase.CONFLICT_IGNORE)
+                    } else if (history.first.equals(archive.sha256, true) && history.second != archive.sourceReference) {
+                        db.update(
+                            "archive_history",
+                            ContentValues().apply { put("remote_id", archive.sourceReference) },
+                            "stable_id=? AND content_sha256=?",
+                            arrayOf(datasetId, history.first)
+                        )
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+            imported
+        } }.onFailure { reportMemoryIssue("CloudArchiveIndexImportFailed", "Discovered Drive archive metadata could not be indexed (${it.javaClass.simpleName}).") }.getOrDefault(0)
+    }
 
     // Internal permanent-memory search cache (rebuildable; not the Drive retrieval cache).
     fun putSearchCache(key: String, payload: ByteArray, sourceDataset: String = ""): Boolean {

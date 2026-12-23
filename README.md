@@ -151,7 +151,7 @@ Remaining verification requires user hardware/accounts: physical device/emulator
 
 ## Project status
 
-SYNA is actively being developed. Features, compatibility, and implementation details may change between builds. The repository's build workflow currently documents a source version of **3.2.2** (version code **14**); the public product identity remains **SYNA**.
+SYNA is actively being developed. Features, compatibility, and implementation details may change between builds. The repository's build workflow currently documents a source version of **3.2.3** (version code **15**); the public product identity remains **SYNA**.
 
 ## License
 

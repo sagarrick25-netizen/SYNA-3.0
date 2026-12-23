@@ -42,7 +42,7 @@ class MemoryReconciliationWorker(context: Context, params: WorkerParameters) : C
             accounts.driveAccessToken(slot) != null
         }
         val pcloudConfigured = accounts.pcloudToken() != null
-        val archive = CloudArchiveService(accounts)
+        val archive = CloudArchiveService(accounts, cacheStore = memory)
         // Periodic and one-time reconciliation can be scheduled independently; serialize
         // the upload pass so the same dataset cannot be uploaded concurrently.
         synchronized(archiveRunLock) {
@@ -70,6 +70,21 @@ class MemoryReconciliationWorker(context: Context, params: WorkerParameters) : C
                         memory.recordDatasetArchiveFailure(dataset.id, "No authorized Google Drive account is available. Connect a Drive account to upload; the local staging copy is retained.", countAttempt = false)
                     }
                 }
+            }
+        }
+        if (driveConfigured) {
+            // Rebuild the local metadata index from permanent SYNA Drive manifests after
+            // reconnect/startup. This never downloads payloads or deletes cloud data.
+            val sync = runCatching { archive.syncDriveManifestIndex() }.getOrNull()
+            if (sync != null && sync.optInt("discovered", 0) > 0) {
+                diagnostics.recordEvent(
+                    "EVENT", "INFO", "MemoryArchive", "DriveManifestRediscovered",
+                    "SYNA Drive manifest archives were rediscovered and indexed locally",
+                    metadata = JSONObject().put("accounts", sync.optInt("accounts"))
+                        .put("folders", sync.optInt("folders"))
+                        .put("discovered", sync.optInt("discovered"))
+                        .put("imported", sync.optInt("imported")).toString()
+                )
             }
         }
         if (pcloudConfigured) {

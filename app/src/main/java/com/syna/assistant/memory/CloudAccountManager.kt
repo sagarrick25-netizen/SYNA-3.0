@@ -153,12 +153,38 @@ class CloudAccountManager(context: Context, private val secure: SecureStorage) {
     }
 }
 
+/** Cache surface used by the Drive archive service; CentralMemory implements it in production. */
+internal interface CloudArchiveCacheStore {
+    fun get(remoteReference: String): CentralMemory.CachedCloudDataset?
+    fun put(remoteReference: String, datasetId: String, name: String, mimeType: String, sha256: String, payload: ByteArray): Boolean
+    fun importDiscoveredArchives(account: Int, archives: List<DriveManifest.DiscoveredArchive>): Int
+}
+
+internal class CentralMemoryCloudArchiveCache(private val memory: CentralMemory) : CloudArchiveCacheStore {
+    override fun get(remoteReference: String): CentralMemory.CachedCloudDataset? =
+        memory.getCloudRetrievalCache(remoteReference)
+    override fun put(remoteReference: String, datasetId: String, name: String, mimeType: String, sha256: String, payload: ByteArray): Boolean =
+        memory.putCloudRetrievalCache(remoteReference, datasetId, name, mimeType, sha256, payload)
+    override fun importDiscoveredArchives(account: Int, archives: List<DriveManifest.DiscoveredArchive>): Int =
+        memory.importDiscoveredCloudArchives(account, archives)
+}
+
 /** Uploads Normal Mode datasets only; retains local originals until a full remote SHA-256 readback succeeds. */
-class CloudArchiveService(
-    private val accounts: CloudAccountManager,
-    private val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).build(),
-    private val cacheStore: CentralMemory? = null
+class CloudArchiveService internal constructor(
+    private val tokenProvider: (Int) -> String?,
+    private val client: OkHttpClient = defaultHttpClient(),
+    private val cache: CloudArchiveCacheStore? = null
 ) {
+    constructor(
+        accounts: CloudAccountManager,
+        client: OkHttpClient = defaultHttpClient(),
+        cacheStore: CentralMemory? = null
+    ) : this(
+        tokenProvider = accountTokenProvider(accounts),
+        client = client,
+        cache = cacheStore?.let(::CentralMemoryCloudArchiveCache)
+    )
+
     data class VerifiedArchive(val remoteId: String, val sha256: String, val account: Int, val manifestVersion: Int = 0)
     data class RetrievedDataset(
         val datasetId: String, val name: String, val mimeType: String, val sourceReference: String,
@@ -170,11 +196,19 @@ class CloudArchiveService(
         val fromCache: Boolean, val verified: Boolean = true
     )
 
+    private data class ArchiveCandidate(
+        val account: Int, val folderId: String, val score: Double, val entry: JSONObject
+    )
+    private data class LocatedManifest(val id: String, val json: JSONObject?)
+
+    private fun driveToken(account: Int): String? =
+        runCatching { tokenProvider(account) }.getOrNull()?.takeIf(String::isNotBlank)
+
     fun archiveDataset(dataset: CentralMemory.DatasetToArchive, safetyBufferBytes: Long = 50L * 1024 * 1024): VerifiedArchive? {
         val hash = sha256(dataset.content)
         if (!hash.equals(dataset.sha256, true)) return null
         for (account in 1..2) {
-            val token = runCatching { accounts.driveAccessToken(account) }.getOrNull() ?: continue
+            val token = driveToken(account) ?: continue
             val quota = driveQuota(token) ?: continue
             if (quota.limit > 0 && quota.used + dataset.content.size + safetyBufferBytes > quota.limit) continue
             val folderId = ensureSynaFolder(token) ?: continue
@@ -190,18 +224,19 @@ class CloudArchiveService(
                     .put("index", chunk.index).put("offset", chunk.offset)
                     .put("length", chunk.length).put("sha256", chunk.sha256))
             }
-            val entry = JSONObject()
-                .put("datasetId", dataset.id)
-                .put("name", dataset.name)
-                .put("mimeType", dataset.mimeType)
-                .put("sha256", verified)
-                .put("fileId", id)
-                .put("remoteId", "drive:$account:$id")
-                .put("account", account)
-                .put("archivedAt", now)
-                .put("archivedAtUtc", java.time.Instant.ofEpochMilli(now).toString())
-                .put("chunkSize", ChunkIntegrity.DRIVE_CHUNK_BYTES)
-                .put("chunks", chunkEntries)
+            val entry = DriveManifest.archiveEntry(
+                datasetId = dataset.id,
+                name = dataset.name,
+                mimeType = dataset.mimeType,
+                sha256 = verified,
+                fileId = id,
+                account = account,
+                archivedAt = now,
+                createdAt = dataset.createdAt,
+                chunkSize = ChunkIntegrity.DRIVE_CHUNK_BYTES,
+                chunks = chunkEntries,
+                metadata = DriveManifest.normalizedMetadata(dataset.metadata)
+            )
             val manifestVersion = updateManifest(token, folderId, entry) ?: continue
             return VerifiedArchive("drive:$account:$id", verified, account, manifestVersion)
         }
@@ -210,101 +245,223 @@ class CloudArchiveService(
 
     /**
      * Fetches only a previously verified Drive archive. A verified temporary local cache
-     * may satisfy the request for 3 days; on a miss the file metadata, versioned manifest
-     * and downloaded SHA-256 must all agree before bytes are cached or returned.
+     * may satisfy the request for 3 days; on a miss or expiry the file metadata, versioned
+     * manifest and downloaded SHA-256 must all agree before bytes are cached or returned.
      */
     fun retrieveDriveArchive(remoteReference: String): RetrievedDataset? {
         val parts = remoteReference.split(':', limit = 3)
         if (parts.size != 3 || parts[0] != "drive") return null
         val account = parts[1].toIntOrNull()?.takeIf { it in 1..2 } ?: return null
-        val fileId = parts[2].takeIf { it.isNotBlank() && it.length <= 256 } ?: return null
-        cacheStore?.getCloudRetrievalCache(remoteReference)?.let { cached ->
-            return RetrievedDataset(cached.datasetId, cached.name, cached.mimeType, remoteReference, cached.payload, fromCache = true)
+        val fileId = parts[2].takeIf { it.isNotBlank() && it.length <= 256 && it.none { ch -> ch.isWhitespace() || ch == '/' } } ?: return null
+        cache?.get(remoteReference)?.let { cached ->
+            val cacheValid = cached.remoteReference == remoteReference && cached.payload.isNotEmpty() &&
+                sha256(cached.payload).equals(cached.sha256, true)
+            if (cacheValid) {
+                return RetrievedDataset(cached.datasetId, cached.name, cached.mimeType, remoteReference, cached.payload, fromCache = true)
+            }
+            cached.payload.fill(0)
         }
-        val token = accounts.driveAccessToken(account) ?: return null
-        val metadataRequest = Request.Builder().url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?fields=id,name,mimeType,appProperties,parents")
-            .header("Authorization", "Bearer $token").get().build()
-        val metadata = client.newCall(metadataRequest).execute().use { if (!it.isSuccessful) return null else JSONObject(it.body?.string().orEmpty()) }
+        val token = driveToken(account) ?: return null
+        val metadata = getFileMetadata(token, fileId) ?: return null
+        if (metadata.optBoolean("trashed", false)) return null
         val props = metadata.optJSONObject("appProperties") ?: return null
-        val expectedHash = props.optString("synaSha256").takeIf { it.matches(Regex("[a-fA-F0-9]{64}")) } ?: return null
-        val datasetId = props.optString("synaDatasetId").takeIf(String::isNotBlank) ?: return null
+        val expectedHash = props.optString("synaSha256").trim().takeIf { DriveManifest.isSha256(it) } ?: return null
+        val datasetId = props.optString("synaDatasetId").trim().takeIf(String::isNotBlank) ?: return null
         val parentId = metadata.optJSONArray("parents")?.optString(0)?.takeIf(String::isNotBlank) ?: return null
-        val manifest = downloadManifest(token, parentId) ?: return null
-        if (!DriveManifest.verifiedEntry(manifest, datasetId, fileId, expectedHash)) return null
+        // Only files still living inside a verified SYNA-owned folder are accepted.
+        if (!isSynaOwnedFolder(token, parentId)) return null
+        val manifest = loadManifestForFolder(token, parentId, account, repair = false)
+        val manifestVerified = DriveManifest.verifiedEntry(manifest, datasetId, fileId, expectedHash)
+        if (!manifestVerified) {
+            // Backward compatibility for legacy archives whose manifest entry was missing
+            // or interrupted: accept only the current file's own SYNA metadata, which
+            // carries the same dataset id and SHA-256, inside the verified SYNA folder.
+            val recovered = DriveManifest.recoveredEntryFromDriveMetadata(metadata, account) ?: return null
+            if (recovered.optString("datasetId") != datasetId || recovered.optString("sha256") != expectedHash ||
+                recovered.optString("fileId") != fileId) return null
+        }
         val expectedChunks = DriveManifest.chunkDescriptorsFor(manifest, datasetId, fileId)
         val bytes = downloadDriveChunked(token, fileId, expectedHash, expectedChunks) ?: return null
         if (!sha256(bytes).equals(expectedHash, true)) { bytes.fill(0); return null }
         val name = metadata.optString("name")
         val mimeType = metadata.optString("mimeType", "application/octet-stream")
-        cacheStore?.putCloudRetrievalCache(remoteReference, datasetId, name, mimeType, expectedHash, bytes)
+        cache?.put(remoteReference, datasetId, name, mimeType, expectedHash, bytes)
         return RetrievedDataset(datasetId, name, mimeType, remoteReference, bytes, fromCache = false)
     }
 
     /**
-     * Automatic Drive fallback: searches the versioned manifest index in each
-     * connected account, then downloads only matching archives through the
-     * integrity-verified chunked path. A 3-day local cache hit avoids network;
-     * an expired cache entry is deleted and transparently refetched.
+     * Automatic Drive fallback: discovers SYNA-owned folders/manifests in every connected
+     * account, rebuilds local archive metadata from manifest entries, then downloads only
+     * matching archives through the integrity-verified chunked path. Stored account slots
+     * are ignored for source references; the current account's token is always used.
      */
     fun searchDriveArchives(query: String, maxArchives: Int = 3, maxChunksPerArchive: Int = 4): List<RetrievedChunk> {
         val results = mutableListOf<RetrievedChunk>()
-        val seenRefs = mutableSetOf<String>()
         val archiveLimit = maxArchives.coerceIn(1, 8)
+        val chunksPerArchive = maxChunksPerArchive.coerceIn(1, 12)
+        val candidates = mutableListOf<ArchiveCandidate>()
         for (account in 1..2) {
-            if (results.size >= archiveLimit * maxChunksPerArchive) break
-            val token = runCatching { accounts.driveAccessToken(account) }.getOrNull() ?: continue
-            val folderId = runCatching { findSynaFolder(token) }.getOrNull() ?: continue
-            val manifest = runCatching { downloadManifest(token, folderId) }.getOrNull() ?: continue
-            val entries = DriveManifest.searchEntries(manifest, query, archiveLimit)
-            for (entry in entries) {
-                if (results.size >= archiveLimit * maxChunksPerArchive) break
-                val fileId = entry.optString("fileId").ifBlank { entry.optString("remoteId").substringAfterLast(':') }
-                if (fileId.isBlank()) continue
-                val remoteReference = entry.optString("remoteId").takeIf { it.startsWith("drive:") }
-                    ?: "drive:$account:$fileId"
-                if (!seenRefs.add(remoteReference)) continue
-                val retrieved = runCatching { retrieveDriveArchive(remoteReference) }.getOrNull() ?: continue
-                try {
-                    val mime = retrieved.mimeType.lowercase()
-                    val extension = retrieved.name.substringAfterLast('.', "").lowercase()
-                    val textLike = mime.startsWith("text/") || mime.contains("json") || mime.contains("xml") ||
-                        extension in setOf("txt", "md", "csv", "json", "xml", "log")
-                    if (!textLike) continue
-                    val text = runCatching {
-                        Charsets.UTF_8.newDecoder()
-                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                            .decode(java.nio.ByteBuffer.wrap(retrieved.content)).toString()
-                    }.getOrNull() ?: continue
-                    if (MemoryStoragePolicy.appearsToContainSecret(text)) continue
-                    val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text))
-                    if (!ContentChunker.verify(chunks)) continue
-                    val selected = RelevantChunkSelector.select(chunks, query, maxChunksPerArchive)
-                    for ((chunk, _) in selected) {
-                        if (!ContentChunker.verify(listOf(chunk))) continue
-                        results += RetrievedChunk(
-                            datasetId = retrieved.datasetId,
-                            name = retrieved.name,
-                            mimeType = retrieved.mimeType,
-                            sourceReference = retrieved.sourceReference,
-                            chunkIndex = chunk.index,
-                            text = chunk.text,
-                            chunkSha256 = chunk.sha256,
-                            contentSha256 = sha256(retrieved.content),
-                            fromCache = retrieved.fromCache
-                        )
-                    }
-                } finally {
-                    retrieved.content.fill(0)
+            val token = driveToken(account) ?: continue
+            val folders = runCatching { findSynaFolders(token) }.getOrNull().orEmpty()
+            for (folderId in folders) {
+                val manifest = runCatching { loadManifestForFolder(token, folderId, account, repair = true) }.getOrNull() ?: continue
+                val discovered = DriveManifest.discoverableArchives(manifest, account)
+                if (discovered.isNotEmpty()) {
+                    runCatching { cache?.importDiscoveredArchives(account, discovered) }
                 }
+                val ranked = DriveManifest.rankedEntries(manifest, query, archiveLimit)
+                for ((score, entry) in ranked) {
+                    if (DriveManifest.sourceReferenceFor(entry, account) != null) {
+                        candidates += ArchiveCandidate(account, folderId, score, entry)
+                    }
+                }
+            }
+        }
+        candidates.sortWith(compareByDescending<ArchiveCandidate> { it.score }
+            .thenByDescending { it.entry.optLong("archivedAt", 0L) }
+            .thenBy { it.account }
+            .thenBy { it.entry.optString("datasetId") })
+        val seenRefs = mutableSetOf<String>()
+        val seenDatasets = mutableSetOf<String>()
+        var archivesRetrieved = 0
+        for (candidate in candidates) {
+            if (results.size >= archiveLimit * chunksPerArchive || archivesRetrieved >= archiveLimit) break
+            val remoteReference = DriveManifest.sourceReferenceFor(candidate.entry, candidate.account) ?: continue
+            if (!seenRefs.add(remoteReference)) continue
+            val datasetIdentity = candidate.entry.optString("datasetId") + ":" +
+                candidate.entry.optString("sha256").lowercase()
+            if (!seenDatasets.add(datasetIdentity)) continue
+            val retrieved = runCatching { retrieveDriveArchive(remoteReference) }.getOrNull() ?: continue
+            archivesRetrieved++
+            try {
+                val mime = retrieved.mimeType.lowercase()
+                val extension = retrieved.name.substringAfterLast('.', "").lowercase()
+                val textLike = mime.startsWith("text/") || mime.contains("json") || mime.contains("xml") ||
+                    extension in setOf("txt", "md", "csv", "json", "xml", "log")
+                if (!textLike) continue
+                val text = runCatching {
+                    Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(retrieved.content)).toString()
+                }.getOrNull() ?: continue
+                if (MemoryStoragePolicy.appearsToContainSecret(text)) continue
+                val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text))
+                if (!ContentChunker.verify(chunks)) continue
+                val selected = RelevantChunkSelector.select(chunks, query, chunksPerArchive)
+                val contentSha = sha256(retrieved.content)
+                for ((chunk, _) in selected) {
+                    if (!ContentChunker.verify(listOf(chunk))) continue
+                    results += RetrievedChunk(
+                        datasetId = retrieved.datasetId,
+                        name = retrieved.name,
+                        mimeType = retrieved.mimeType,
+                        sourceReference = retrieved.sourceReference,
+                        chunkIndex = chunk.index,
+                        text = chunk.text,
+                        chunkSha256 = chunk.sha256,
+                        contentSha256 = contentSha,
+                        fromCache = retrieved.fromCache
+                    )
+                }
+            } finally {
+                retrieved.content.fill(0)
             }
         }
         return results
     }
 
-    private fun findSynaFolder(token: String): String? {
-        val query = "name='${DriveManifest.driveQueryLiteral(DriveManifest.FOLDER_NAME)}' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'root' in parents"
-        return listDriveFileIds(token, query)?.firstOrNull()
+    /**
+     * Re-discovers every SYNA manifest in connected accounts and rebuilds local
+     * metadata-only archive index rows. Used after reconnect/startup and is idempotent.
+     */
+    fun syncDriveManifestIndex(): JSONObject {
+        var accountsSynced = 0
+        var foldersScanned = 0
+        var discoveredTotal = 0
+        var importedTotal = 0
+        for (account in 1..2) {
+            val token = driveToken(account) ?: continue
+            val folders = runCatching { findSynaFolders(token) }.getOrNull().orEmpty()
+            if (folders.isEmpty()) continue
+            accountsSynced++
+            for (folderId in folders) {
+                foldersScanned++
+                val manifest = runCatching { loadManifestForFolder(token, folderId, account, repair = true) }.getOrNull() ?: continue
+                val discovered = DriveManifest.discoverableArchives(manifest, account)
+                discoveredTotal += discovered.size
+                importedTotal += runCatching { cache?.importDiscoveredArchives(account, discovered) ?: 0 }.getOrDefault(0)
+            }
+        }
+        return JSONObject().put("accounts", accountsSynced).put("folders", foldersScanned)
+            .put("discovered", discoveredTotal).put("imported", importedTotal)
+    }
+
+    /** Marker-scoped discovery first; legacy root folder is accepted only after verifying SYNA content. */
+    private fun findSynaFolders(token: String): List<String> {
+        val out = LinkedHashSet<String>()
+        listDriveFileIds(token, DriveManifest.folderQuery())?.let { out.addAll(it) }
+        listDriveFileIds(token, DriveManifest.legacyFolderNameQuery())?.forEach { candidate ->
+            if (candidate !in out && isVerifiedLegacySynaFolder(token, candidate)) out.add(candidate)
+        }
+        return out.toList()
+    }
+
+    private fun isVerifiedLegacySynaFolder(token: String, folderId: String): Boolean {
+        // A pre-marker folder named "SYNA" is accepted only when it actually contains
+        // files carrying SYNA's private dataset identity properties. A folder that merely
+        // has the same name (even with an unrelated syna-manifest.json name) is ignored.
+        return listDriveMetadata(token, DriveManifest.datasetFilesQuery(folderId))?.isNotEmpty() == true
+    }
+
+    private fun isSynaOwnedFolder(token: String, folderId: String): Boolean {
+        val meta = getFileMetadata(token, folderId) ?: return false
+        if (meta.optBoolean("trashed", false)) return false
+        if (meta.optString("mimeType") != "application/vnd.google-apps.folder") return false
+        if (meta.optJSONObject("appProperties")?.optString("synaRole") == DriveManifest.FOLDER_ROLE) return true
+        if (meta.optString("name") != DriveManifest.FOLDER_NAME) return false
+        return isVerifiedLegacySynaFolder(token, folderId)
+    }
+
+    private fun locateManifest(token: String, folderId: String): LocatedManifest? {
+        val id = listDriveFileIds(token, DriveManifest.manifestInFolderQuery(folderId))?.firstOrNull()
+            ?: listDriveFileIds(token, DriveManifest.manifestFileNameInFolderQuery(folderId))?.firstOrNull()
+            ?: return null
+        val json = downloadJson(token, id)?.takeIf { DriveManifest.isValidManifest(it) }
+        return LocatedManifest(id, json)
+    }
+
+    private fun loadManifestForFolder(token: String, folderId: String, account: Int, repair: Boolean): JSONObject? {
+        val located = runCatching { locateManifest(token, folderId) }.getOrNull()
+        val manifest = located?.json
+        val recovered = runCatching { recoverEntriesFromFolder(token, folderId, account) }.getOrNull().orEmpty()
+        val merged = if (recovered.isEmpty()) manifest else DriveManifest.mergeRecoveredEntries(manifest, recovered)
+        val changed = merged != null && (manifest == null ||
+            merged.optInt("manifestVersion", 0) > manifest.optInt("manifestVersion", 0))
+        if (changed && repair) {
+            // This folder was already verified as SYNA-owned. Create a discoverable
+            // index if missing, or repair SYNA's own corrupt/interrupted manifest file;
+            // unrelated Drive folders and files are never touched.
+            runCatching { persistManifest(token, folderId, located?.id, merged!!) }
+        }
+        return merged
+    }
+
+    /** Recovers entries whose dataset file exists but whose manifest update was interrupted/missing. */
+    private fun recoverEntriesFromFolder(token: String, folderId: String, account: Int): List<JSONObject> {
+        val files = listDriveMetadata(token, DriveManifest.datasetFilesQuery(folderId)) ?: return emptyList()
+        val byDatasetId = LinkedHashMap<String, JSONObject>()
+        for (meta in files) {
+            val parents = meta.optJSONArray("parents")
+            if (parents != null && (0 until parents.length()).none { parents.optString(it) == folderId }) continue
+            val entry = DriveManifest.recoveredEntryFromDriveMetadata(meta, account) ?: continue
+            val datasetId = entry.optString("datasetId")
+            val prior = byDatasetId[datasetId]
+            if (prior == null || entry.optLong("archivedAt", 0L) >= prior.optLong("archivedAt", 0L)) {
+                byDatasetId[datasetId] = entry
+            }
+        }
+        return byDatasetId.values.toList()
     }
 
     /**
@@ -390,18 +547,6 @@ class CloudArchiveService(
         return full
     }
 
-    private fun downloadManifest(token: String, folderId: String): JSONObject? {
-        val query = "name='${DriveManifest.driveQueryLiteral(DriveManifest.FILE_NAME)}' and trashed=false and '${DriveManifest.driveQueryLiteral(folderId)}' in parents"
-        val manifestId = listDriveFileIds(token, query)?.firstOrNull() ?: return null
-        val request = Request.Builder()
-            .url("https://www.googleapis.com/drive/v3/files/${enc(manifestId)}?alt=media")
-            .header("Authorization", "Bearer $token").get().build()
-        return client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
-        }
-    }
-
     fun archivePrivate(record: PrivateModeManager.EncryptedPrivateRecord, accounts: CloudAccountManager): String? {
         val token = accounts.pcloudToken() ?: return null
         val host = accounts.pcloudHost().trimEnd('/')
@@ -458,12 +603,11 @@ class CloudArchiveService(
 
     /** Finds or creates the dedicated SYNA folder inside the authorized account's Drive root. */
     private fun ensureSynaFolder(token: String): String? {
-        val query = "name='${DriveManifest.driveQueryLiteral(DriveManifest.FOLDER_NAME)}' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'root' in parents"
-        listDriveFileIds(token, query)?.firstOrNull()?.let { return it }
+        findSynaFolders(token).firstOrNull()?.let { return it }
         val metadata = JSONObject()
             .put("name", DriveManifest.FOLDER_NAME)
             .put("mimeType", "application/vnd.google-apps.folder")
-            .put("appProperties", JSONObject().put("synaRole", "dataset_folder"))
+            .put("appProperties", JSONObject().put("synaRole", DriveManifest.FOLDER_ROLE))
         val request = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/files?fields=id")
             .header("Authorization", "Bearer $token")
@@ -476,7 +620,9 @@ class CloudArchiveService(
 
     /** Idempotent upload keyed by the dataset UUID stored in Drive appProperties. */
     private fun upsertDriveFile(token: String, folderId: String, data: CentralMemory.DatasetToArchive, hash: String): String? {
-        val appProperties = JSONObject().put("synaSha256", hash).put("synaDatasetId", data.id)
+        val appProperties = JSONObject()
+            .put("synaSha256", hash).put("synaDatasetId", data.id)
+            .put("synaRole", DriveManifest.DATASET_ROLE)
         val existing = listDriveFileIds(
             token,
             "appProperties has { key='synaDatasetId' and value='${DriveManifest.driveQueryLiteral(data.id)}' } and trashed=false and '${DriveManifest.driveQueryLiteral(folderId)}' in parents"
@@ -516,52 +662,90 @@ class CloudArchiveService(
 
     /** Updates the versioned manifest in the SYNA folder after a verified upload. */
     private fun updateManifest(token: String, folderId: String, entry: JSONObject): Int? {
-        val query = "name='${DriveManifest.driveQueryLiteral(DriveManifest.FILE_NAME)}' and trashed=false and '${DriveManifest.driveQueryLiteral(folderId)}' in parents"
-        val existingId = listDriveFileIds(token, query)?.firstOrNull()
-        val previous = if (existingId != null) {
-            val download = Request.Builder()
-                .url("https://www.googleapis.com/drive/v3/files/${enc(existingId)}?alt=media")
-                .header("Authorization", "Bearer $token").get().build()
-            client.newCall(download).execute().use { response ->
-                if (!response.isSuccessful) return null
-                runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
-            }
-        } else null
-        val next = DriveManifest.nextManifest(previous, entry)
+        val located = locateManifest(token, folderId)
+        if (located != null && located.json == null) return null
+        val next = DriveManifest.nextManifest(located?.json, entry)
+        if (located != null) next.put("manifestId", located.id)
         val version = next.optInt("manifestVersion", 0).takeIf { it > 0 } ?: return null
-        val bytes = next.toString().toByteArray(Charsets.UTF_8)
+        return if (persistManifest(token, folderId, located?.id, next)) version else null
+    }
+
+    private fun persistManifest(token: String, folderId: String, existingId: String?, manifest: JSONObject): Boolean {
+        val version = manifest.optInt("manifestVersion", 0)
+        val bytes = manifest.toString().toByteArray(Charsets.UTF_8)
         return if (existingId != null) {
             val request = Request.Builder()
                 .url("https://www.googleapis.com/upload/drive/v3/files/${enc(existingId)}?uploadType=media&fields=id")
                 .header("Authorization", "Bearer $token")
                 .patch(bytes.toRequestBody(DriveManifest.MIME_TYPE.toMediaType())).build()
-            client.newCall(request).execute().use { if (it.isSuccessful) version else null }
+            client.newCall(request).execute().use { it.isSuccessful }
         } else {
             val metadata = JSONObject()
                 .put("name", DriveManifest.FILE_NAME)
                 .put("mimeType", DriveManifest.MIME_TYPE)
                 .put("parents", JSONArray().put(folderId))
-                .put("appProperties", JSONObject().put("synaRole", "dataset_manifest").put("synaManifestVersion", version))
+                .put("appProperties", JSONObject().put("synaRole", DriveManifest.MANIFEST_ROLE).put("synaManifestVersion", version.toString()))
             val body = MultipartBody.Builder().setType("multipart/related".toMediaType())
                 .addPart(metadata.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .addPart(bytes.toRequestBody(DriveManifest.MIME_TYPE.toMediaType())).build()
             val request = Request.Builder()
                 .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
                 .header("Authorization", "Bearer $token").post(body).build()
-            client.newCall(request).execute().use { if (it.isSuccessful) version else null }
+            client.newCall(request).execute().use { it.isSuccessful }
         }
     }
 
-    private fun listDriveFileIds(token: String, query: String): List<String>? {
+    private fun getFileMetadata(token: String, fileId: String): JSONObject? {
+        val fields = enc("id,name,mimeType,appProperties,parents,trashed,createdTime,modifiedTime")
         val request = Request.Builder()
-            .url("https://www.googleapis.com/drive/v3/files?q=${enc(query)}&pageSize=10&fields=${enc("files(id,name)")}")
+            .url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?fields=$fields")
             .header("Authorization", "Bearer $token").get().build()
         return client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return null
-            val files = JSONObject(response.body?.string().orEmpty()).optJSONArray("files") ?: return emptyList()
-            (0 until files.length()).mapNotNull { files.optJSONObject(it)?.optString("id")?.takeIf(String::isNotBlank) }
+            runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
         }
     }
+
+    private fun downloadJson(token: String, fileId: String): JSONObject? {
+        val request = Request.Builder()
+            .url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media")
+            .header("Authorization", "Bearer $token").get().build()
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+        }
+    }
+
+    private fun listDriveMetadata(token: String, query: String, pageSize: Int = 100): List<JSONObject>? {
+        val out = mutableListOf<JSONObject>()
+        var pageToken: String? = null
+        var pages = 0
+        val fields = enc("nextPageToken,files(id,name,mimeType,appProperties,parents,trashed,createdTime,modifiedTime)")
+        do {
+            val url = buildString {
+                append("https://www.googleapis.com/drive/v3/files?q=").append(enc(query))
+                append("&pageSize=").append(pageSize.coerceIn(1, 1000))
+                append("&fields=").append(fields)
+                if (!pageToken.isNullOrBlank()) append("&pageToken=").append(enc(pageToken))
+            }
+            val request = Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
+            val page = client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body?.string().orEmpty()
+                runCatching { JSONObject(body) }.getOrNull() ?: return null
+            }
+            val files = page.optJSONArray("files")
+            if (files != null) {
+                for (i in 0 until files.length()) files.optJSONObject(i)?.let(out::add)
+            }
+            pageToken = page.optString("nextPageToken").takeIf { it.isNotBlank() }
+            pages++
+        } while (!pageToken.isNullOrBlank() && pages < 20 && out.size < 5_000)
+        return out
+    }
+
+    private fun listDriveFileIds(token: String, query: String): List<String>? =
+        listDriveMetadata(token, query)?.mapNotNull { it.optString("id").takeIf(String::isNotBlank) }
 
     private fun jsonBody(value: JSONObject) =
         value.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -572,4 +756,15 @@ class CloudArchiveService(
     }
     private fun sha256(data: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
     private fun enc(value: String) = URLEncoder.encode(value, Charsets.UTF_8.name())
+
+    companion object {
+        private fun accountTokenProvider(accounts: CloudAccountManager): (Int) -> String? =
+            { account -> runCatching { accounts.driveAccessToken(account) }.getOrNull() }
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
+            .build()
+    }
 }

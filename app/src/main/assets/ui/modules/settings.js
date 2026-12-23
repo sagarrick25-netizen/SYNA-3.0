@@ -51,6 +51,7 @@ export class SettingsController {
     this.cloudAuthPending = null;
     this.cloudAuthFallbackTimer = null;
     this.toastTimer = null;
+    this.resetInProgress = false;
   }
 
   open(initialSection = null) {
@@ -698,22 +699,105 @@ export class SettingsController {
         `;
         break;
 
-      case "reset":
-        this.detailEl.innerHTML = `
-          <div class="mem-item">
-            <strong>Reset Application</strong>
-            <div class="mem-val">Clears all saved settings, encrypted API keys, chat history, memories, working dataset local copies, temporary caches, Private Mode records, and diagnostics. Remote Google Drive or pCloud originals are not deleted.</div>
-          </div>
-          <button id="do-reset-btn" class="primary-btn" style="background:#f43f5e;color:#fff;margin-top:12px;">Confirm Full Reset</button>
-        `;
-        this.detailEl.querySelector("#do-reset-btn").onclick = () => {
-          const res = JSON.parse(this.bridge.resetApplication());
-          if (res.ok) {
-            this.close();
-            this.onResetApp();
-          }
+      case "reset": {
+        const renderResetWarning = () => {
+          this.detailEl.innerHTML = `
+            <div class="mem-item">
+              <strong>Reset Application · Step 1 of 3 · Warning</strong>
+              <div class="mem-val">This permanently clears all local SYNA data on this device: saved settings, encrypted API keys and cloud tokens, chat history, permanent memories, temporary memories, working dataset local copies, retrieval caches, Private Mode records, and diagnostics.</div>
+              <div class="control-sub">Google Drive and pCloud originals are NOT deleted. After reset you must reconnect the same Google account before SYNA can rediscover and retrieve previously uploaded Drive archives.</div>
+              <div class="mem-actions">
+                <button id="reset-cancel-btn" class="mini-btn">Cancel</button>
+                <button id="reset-continue-btn" class="primary-btn" style="background:#f43f5e;color:#fff;">Continue</button>
+              </div>
+            </div>
+          `;
+          this.detailEl.querySelector("#reset-cancel-btn").onclick = () => this.showNav();
+          this.detailEl.querySelector("#reset-continue-btn").onclick = () => renderResetContinue();
         };
+
+        const renderResetContinue = () => {
+          this.detailEl.innerHTML = `
+            <div class="mem-item">
+              <strong>Confirm Local Reset · Step 2 of 3</strong>
+              <div class="mem-val">Are you sure you want to continue? This local reset cannot be undone on this device. Remote cloud archives remain preserved, but local settings and memories cleared here can only be restored from a backup or by reconnecting Google Drive for archived datasets.</div>
+              <div class="control-sub">A separate final confirmation with a typed keyword is required next. Nothing has been deleted yet.</div>
+              <div class="mem-actions">
+                <button id="reset-back-btn" class="mini-btn">Back</button>
+                <button id="reset-cancel-btn" class="mini-btn">Cancel</button>
+                <button id="reset-continue-btn" class="primary-btn" style="background:#f43f5e;color:#fff;">Continue</button>
+              </div>
+            </div>
+          `;
+          this.detailEl.querySelector("#reset-back-btn").onclick = () => renderResetWarning();
+          this.detailEl.querySelector("#reset-cancel-btn").onclick = () => this.showNav();
+          this.detailEl.querySelector("#reset-continue-btn").onclick = () => renderResetFinal();
+        };
+
+        const renderResetFinal = () => {
+          this.detailEl.innerHTML = `
+            <div class="mem-item">
+              <strong>Final Confirmation · Step 3 of 3</strong>
+              <div class="mem-val">Type <code>RESET</code> exactly in uppercase to permanently clear local SYNA data on this device. Google Drive and pCloud originals will not be deleted.</div>
+              <label for="reset-confirm-input">Confirmation text</label>
+              <input id="reset-confirm-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="RESET" />
+              <div id="reset-error" class="control-sub" role="alert"></div>
+              <div class="mem-actions">
+                <button id="reset-back-btn" class="mini-btn">Back</button>
+                <button id="reset-cancel-btn" class="mini-btn">Cancel</button>
+                <button id="reset-execute-btn" class="primary-btn" style="background:#f43f5e;color:#fff;" disabled>Reset This Device</button>
+              </div>
+            </div>
+          `;
+          const input = this.detailEl.querySelector("#reset-confirm-input");
+          const executeBtn = this.detailEl.querySelector("#reset-execute-btn");
+          const errorEl = this.detailEl.querySelector("#reset-error");
+          const syncButton = () => {
+            executeBtn.disabled = this.resetInProgress || input.disabled || input.value !== "RESET";
+          };
+          input.oninput = syncButton;
+          input.onkeydown = (event) => {
+            if (event.key === "Enter" && !executeBtn.disabled) executeBtn.click();
+          };
+          this.detailEl.querySelector("#reset-back-btn").onclick = () => {
+            if (!this.resetInProgress) renderResetContinue();
+          };
+          this.detailEl.querySelector("#reset-cancel-btn").onclick = () => {
+            if (!this.resetInProgress) this.showNav();
+          };
+          executeBtn.onclick = () => {
+            if (this.resetInProgress) return;
+            if (input.value !== "RESET") {
+              errorEl.textContent = "Type RESET exactly in uppercase to continue.";
+              syncButton();
+              return;
+            }
+            this.resetInProgress = true;
+            input.disabled = true;
+            syncButton();
+            let res;
+            try {
+              res = JSON.parse(this.bridge.resetApplication(input.value));
+            } catch (e) {
+              res = { ok: false, error: "Reset failed before completion." };
+            }
+            if (res && res.ok) {
+              this.resetInProgress = false;
+              this.close();
+              this.onResetApp();
+            } else {
+              this.resetInProgress = false;
+              input.disabled = false;
+              syncButton();
+              errorEl.textContent = (res && res.error) || "Reset could not be completed.";
+            }
+          };
+          syncButton();
+        };
+
+        renderResetWarning();
         break;
+      }
     }
   }
 
