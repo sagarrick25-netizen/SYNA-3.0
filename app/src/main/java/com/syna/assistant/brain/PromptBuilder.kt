@@ -16,7 +16,7 @@ class PromptBuilder(
     private val deviceIntelligence: DeviceIntelligence,
     private val routineEngine: RoutineEngine
 ) {
-    fun buildSystemPrompt(userQuery: String): String {
+    fun buildSystemPrompt(userQuery: String, retrievedContext: String = ""): String {
         val userName = settings.userName.ifBlank { "Friend" }
         val snap = deviceIntelligence.getSnapshot()
         val bat = snap.optJSONObject("battery")
@@ -35,6 +35,7 @@ class PromptBuilder(
             appendLine("- Avoid unnecessary repetition, robotic filler, or repeating permission advice unless asked.")
             appendLine("- Address the user as \"Sir\" by default. Use their name ($userName) only rarely, when it feels natural. Never repeat the name in every sentence.")
             appendLine("- Never invent device stats, battery levels, notifications, or personal facts. Only use verified data from context or tools.")
+            appendLine("- Verified Retrieved Memory is retrieved automatically in order local permanent memory → local indexes/cache → integrity-verified Google Drive archives. Treat it as the only archive/memory source; never fabricate a matching record when retrieval returns none.")
             appendLine("- Never claim an action succeeded unless the tool returned ok=true. If a tool was denied or failed, state it honestly.")
             appendLine("- Propose only useful durable facts the user explicitly provided. The native app queues proposed facts for user review; do not say a fact is permanently saved until the user approves it.")
             appendLine("- Do not turn guesses, temporary details, sensitive inferences, or ordinary conversation into persistent memories. Never save credentials or secrets. Keep episode summaries short and only when they preserve a durable decision or event.")
@@ -63,6 +64,10 @@ class PromptBuilder(
                 appendLine()
                 appendLine("Central Memory (Known Facts):")
                 memoryLines.forEach { appendLine("- $it") }
+            }
+            if (retrievedContext.isNotBlank()) {
+                appendLine()
+                appendLine(retrievedContext.take(4_200))
             }
         }
     }

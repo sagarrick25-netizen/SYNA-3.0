@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
@@ -159,7 +160,15 @@ class CloudArchiveService(
     private val cacheStore: CentralMemory? = null
 ) {
     data class VerifiedArchive(val remoteId: String, val sha256: String, val account: Int, val manifestVersion: Int = 0)
-    data class RetrievedDataset(val datasetId: String, val name: String, val mimeType: String, val sourceReference: String, val content: ByteArray)
+    data class RetrievedDataset(
+        val datasetId: String, val name: String, val mimeType: String, val sourceReference: String,
+        val content: ByteArray, val fromCache: Boolean = false
+    )
+    data class RetrievedChunk(
+        val datasetId: String, val name: String, val mimeType: String, val sourceReference: String,
+        val chunkIndex: Int, val text: String, val chunkSha256: String, val contentSha256: String,
+        val fromCache: Boolean, val verified: Boolean = true
+    )
 
     fun archiveDataset(dataset: CentralMemory.DatasetToArchive, safetyBufferBytes: Long = 50L * 1024 * 1024): VerifiedArchive? {
         val hash = sha256(dataset.content)
@@ -175,6 +184,12 @@ class CloudArchiveService(
             downloaded.fill(0)
             if (!verified.equals(hash, true)) continue
             val now = System.currentTimeMillis()
+            val chunkEntries = JSONArray()
+            ChunkIntegrity.plan(dataset.content).forEach { chunk ->
+                chunkEntries.put(JSONObject()
+                    .put("index", chunk.index).put("offset", chunk.offset)
+                    .put("length", chunk.length).put("sha256", chunk.sha256))
+            }
             val entry = JSONObject()
                 .put("datasetId", dataset.id)
                 .put("name", dataset.name)
@@ -185,6 +200,8 @@ class CloudArchiveService(
                 .put("account", account)
                 .put("archivedAt", now)
                 .put("archivedAtUtc", java.time.Instant.ofEpochMilli(now).toString())
+                .put("chunkSize", ChunkIntegrity.DRIVE_CHUNK_BYTES)
+                .put("chunks", chunkEntries)
             val manifestVersion = updateManifest(token, folderId, entry) ?: continue
             return VerifiedArchive("drive:$account:$id", verified, account, manifestVersion)
         }
@@ -202,7 +219,7 @@ class CloudArchiveService(
         val account = parts[1].toIntOrNull()?.takeIf { it in 1..2 } ?: return null
         val fileId = parts[2].takeIf { it.isNotBlank() && it.length <= 256 } ?: return null
         cacheStore?.getCloudRetrievalCache(remoteReference)?.let { cached ->
-            return RetrievedDataset(cached.datasetId, cached.name, cached.mimeType, remoteReference, cached.payload)
+            return RetrievedDataset(cached.datasetId, cached.name, cached.mimeType, remoteReference, cached.payload, fromCache = true)
         }
         val token = accounts.driveAccessToken(account) ?: return null
         val metadataRequest = Request.Builder().url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?fields=id,name,mimeType,appProperties,parents")
@@ -214,19 +231,163 @@ class CloudArchiveService(
         val parentId = metadata.optJSONArray("parents")?.optString(0)?.takeIf(String::isNotBlank) ?: return null
         val manifest = downloadManifest(token, parentId) ?: return null
         if (!DriveManifest.verifiedEntry(manifest, datasetId, fileId, expectedHash)) return null
-        val download = Request.Builder().url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media")
-            .header("Authorization", "Bearer $token").get().build()
-        val bytes = client.newCall(download).execute().use { response ->
-            if (!response.isSuccessful) return null
-            val body = response.body ?: return null
-            if (body.contentLength() > 32L * 1024 * 1024) return null
-            body.bytes().takeIf { it.size <= 32 * 1024 * 1024 }
-        } ?: return null
+        val expectedChunks = DriveManifest.chunkDescriptorsFor(manifest, datasetId, fileId)
+        val bytes = downloadDriveChunked(token, fileId, expectedHash, expectedChunks) ?: return null
         if (!sha256(bytes).equals(expectedHash, true)) { bytes.fill(0); return null }
         val name = metadata.optString("name")
         val mimeType = metadata.optString("mimeType", "application/octet-stream")
         cacheStore?.putCloudRetrievalCache(remoteReference, datasetId, name, mimeType, expectedHash, bytes)
-        return RetrievedDataset(datasetId, name, mimeType, remoteReference, bytes)
+        return RetrievedDataset(datasetId, name, mimeType, remoteReference, bytes, fromCache = false)
+    }
+
+    /**
+     * Automatic Drive fallback: searches the versioned manifest index in each
+     * connected account, then downloads only matching archives through the
+     * integrity-verified chunked path. A 3-day local cache hit avoids network;
+     * an expired cache entry is deleted and transparently refetched.
+     */
+    fun searchDriveArchives(query: String, maxArchives: Int = 3, maxChunksPerArchive: Int = 4): List<RetrievedChunk> {
+        val results = mutableListOf<RetrievedChunk>()
+        val seenRefs = mutableSetOf<String>()
+        val archiveLimit = maxArchives.coerceIn(1, 8)
+        for (account in 1..2) {
+            if (results.size >= archiveLimit * maxChunksPerArchive) break
+            val token = runCatching { accounts.driveAccessToken(account) }.getOrNull() ?: continue
+            val folderId = runCatching { findSynaFolder(token) }.getOrNull() ?: continue
+            val manifest = runCatching { downloadManifest(token, folderId) }.getOrNull() ?: continue
+            val entries = DriveManifest.searchEntries(manifest, query, archiveLimit)
+            for (entry in entries) {
+                if (results.size >= archiveLimit * maxChunksPerArchive) break
+                val fileId = entry.optString("fileId").ifBlank { entry.optString("remoteId").substringAfterLast(':') }
+                if (fileId.isBlank()) continue
+                val remoteReference = entry.optString("remoteId").takeIf { it.startsWith("drive:") }
+                    ?: "drive:$account:$fileId"
+                if (!seenRefs.add(remoteReference)) continue
+                val retrieved = runCatching { retrieveDriveArchive(remoteReference) }.getOrNull() ?: continue
+                try {
+                    val mime = retrieved.mimeType.lowercase()
+                    val extension = retrieved.name.substringAfterLast('.', "").lowercase()
+                    val textLike = mime.startsWith("text/") || mime.contains("json") || mime.contains("xml") ||
+                        extension in setOf("txt", "md", "csv", "json", "xml", "log")
+                    if (!textLike) continue
+                    val text = runCatching {
+                        Charsets.UTF_8.newDecoder()
+                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                            .decode(java.nio.ByteBuffer.wrap(retrieved.content)).toString()
+                    }.getOrNull() ?: continue
+                    if (MemoryStoragePolicy.appearsToContainSecret(text)) continue
+                    val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text))
+                    if (!ContentChunker.verify(chunks)) continue
+                    val selected = RelevantChunkSelector.select(chunks, query, maxChunksPerArchive)
+                    for ((chunk, _) in selected) {
+                        if (!ContentChunker.verify(listOf(chunk))) continue
+                        results += RetrievedChunk(
+                            datasetId = retrieved.datasetId,
+                            name = retrieved.name,
+                            mimeType = retrieved.mimeType,
+                            sourceReference = retrieved.sourceReference,
+                            chunkIndex = chunk.index,
+                            text = chunk.text,
+                            chunkSha256 = chunk.sha256,
+                            contentSha256 = sha256(retrieved.content),
+                            fromCache = retrieved.fromCache
+                        )
+                    }
+                } finally {
+                    retrieved.content.fill(0)
+                }
+            }
+        }
+        return results
+    }
+
+    private fun findSynaFolder(token: String): String? {
+        val query = "name='${DriveManifest.driveQueryLiteral(DriveManifest.FOLDER_NAME)}' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'root' in parents"
+        return listDriveFileIds(token, query)?.firstOrNull()
+    }
+
+    /**
+     * Reads a Drive file in bounded byte ranges. Each range is verified against
+     * manifest chunk digests when present; the reassembled bytes must match the
+     * authoritative full-file SHA-256. Servers that ignore Range fall back to a
+     * single bounded body with the same full-hash check.
+     */
+    private fun downloadDriveChunked(
+        token: String,
+        fileId: String,
+        expectedHash: String,
+        expectedChunks: List<ChunkIntegrity.ByteChunk>
+    ): ByteArray? {
+        if (expectedChunks.isNotEmpty()) {
+            val total = expectedChunks.maxOf { it.offset + it.length }
+            if (total <= 0L || total > 32L * 1024 * 1024) return null
+            val out = ByteArray(total.toInt())
+            for (chunk in expectedChunks) {
+                val end = chunk.offset + chunk.length - 1
+                val request = Request.Builder()
+                    .url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media")
+                    .header("Authorization", "Bearer $token")
+                    .header("Range", "bytes=${chunk.offset}-$end").get().build()
+                val bytes = client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return null
+                    val body = response.body ?: return null
+                    if (body.contentLength() > 32L * 1024 * 1024) return null
+                    if (response.code == 200) {
+                        val whole = body.bytes().takeIf { it.size <= 32 * 1024 * 1024 } ?: return null
+                        if (!sha256(whole).equals(expectedHash, true)) { whole.fill(0); return null }
+                        return whole
+                    }
+                    if (response.code != 206) return null
+                    val part = body.bytes()
+                    if (!ChunkIntegrity.verifyByteChunk(part, chunk)) return null
+                    part
+                } ?: return null
+                if (bytes.size == out.size && chunk.offset == 0L && chunk.index == 0 && bytes.size != chunk.length) {
+                    // 200 response already contains the full verified body.
+                    return bytes
+                }
+                System.arraycopy(bytes, 0, out, chunk.offset.toInt(), bytes.size)
+                bytes.fill(0)
+            }
+            if (!sha256(out).equals(expectedHash, true)) { out.fill(0); return null }
+            return out
+        }
+        val out = ByteArrayOutputStream()
+        var offset = 0L
+        var total = -1L
+        while (total < 0L || offset < total) {
+            val end = offset + ChunkIntegrity.DRIVE_CHUNK_BYTES - 1
+            val request = Request.Builder()
+                .url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media")
+                .header("Authorization", "Bearer $token")
+                .header("Range", "bytes=$offset-$end").get().build()
+            val result = client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body ?: return null
+                if (body.contentLength() > 32L * 1024 * 1024) return null
+                val bytes = body.bytes()
+                if (bytes.size > 32 * 1024 * 1024) return null
+                if (response.code == 200) {
+                    if (offset != 0L) return null
+                    if (!sha256(bytes).equals(expectedHash, true)) { bytes.fill(0); return null }
+                    return bytes
+                }
+                if (response.code != 206 || bytes.isEmpty()) return null
+                val range = response.header("Content-Range").orEmpty()
+                val parsedTotal = range.substringAfter('/', "-").toLongOrNull() ?: return null
+                if (parsedTotal <= 0L || parsedTotal > 32L * 1024 * 1024) return null
+                if (offset + bytes.size > parsedTotal) return null
+                total = parsedTotal
+                bytes
+            } ?: return null
+            out.write(result)
+            result.fill(0)
+            offset += result.size
+        }
+        val full = out.toByteArray()
+        if (!sha256(full).equals(expectedHash, true)) { full.fill(0); return null }
+        return full
     }
 
     private fun downloadManifest(token: String, folderId: String): JSONObject? {

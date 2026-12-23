@@ -22,6 +22,11 @@ import com.syna.assistant.intelligence.RoutineEngine
 import com.syna.assistant.memory.MemoryManager
 import com.syna.assistant.memory.MemoryLifecyclePolicy
 import com.syna.assistant.memory.MemoryBackupManager
+import com.syna.assistant.memory.MemoryStoragePolicy
+import com.syna.assistant.memory.AutomaticMemoryRetriever
+import com.syna.assistant.memory.SensitiveStorageDetector
+import com.syna.assistant.memory.PrivateStorageRequest
+import com.syna.assistant.memory.PrivateSecretRedactor
 import com.syna.assistant.memory.UnifiedLearningEngine
 import com.syna.assistant.memory.PrivateModeManager
 import com.syna.assistant.memory.CloudAccountManager
@@ -76,6 +81,13 @@ class WebAppBridge(
     private val requestStates = RequestCancellationRegistry()
     private val backupManager = MemoryBackupManager(context, memoryManager.central)
     private val cloudAccounts = CloudAccountManager(context, settings.secureStorage)
+    private val automaticRetriever by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AutomaticMemoryRetriever(
+            memory = memoryManager.central,
+            cloudSearch = { query -> CloudArchiveService(cloudAccounts, cacheStore = memoryManager.central).searchDriveArchives(query) },
+            diagnostics = diagnostics
+        )
+    }
     @Volatile private var pendingRestorePreview: MemoryBackupManager.Preview? = null
     @Volatile private var pendingDatasetOptions: JSONObject = JSONObject()
 
@@ -248,13 +260,75 @@ class WebAppBridge(
                         .put("reply", "Private Mode expired after 12 hours. Your message was not stored or sent to an AI provider. Unlock Private Mode and send it again.").toString())
                     return@launch
                 }
+                // Sensitive storage requests are handled entirely on-device before any LLM route.
+                val sensitiveRequest = SensitiveStorageDetector.detect(clean)
+                if (sensitiveRequest != null) {
+                    val appendToPrivateSession = privateActive && privateMode?.isActive() == true
+                    if (appendToPrivateSession) {
+                        privateMode?.appendPrivateChat("user", SensitiveStorageDetector.safePlaceholder(sensitiveRequest))
+                    }
+                    val reply = if (sensitiveRequest.storeRequested) {
+                        storeSensitivePrivate(sensitiveRequest)
+                    } else {
+                        "I detected secret-like content in that message, so I did not send it to any AI provider or save it to Normal Mode. If you want it stored encrypted in Private Mode, explicitly ask me to store it privately."
+                    }
+                    if (appendToPrivateSession) privateMode?.appendPrivateChat("assistant", reply)
+                    currentCoroutineContext().ensureActive()
+                    emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply)
+                        .put("privateMode", appendToPrivateSession).toString())
+                    return@launch
+                }
                 if (privateActive) {
                     val manager = privateMode!!
+                    val privateHistory = manager.privateChatHistory(12)
+                    val archiveContext = buildPrivateArchiveContext(clean, manager)
                     manager.appendPrivateChat("user", clean)
-                    val reply = processPrivateMessage(clean)
-                    manager.appendPrivateChat("assistant", reply)
+                    val privateResult = brain.processPrivateUserMessage(
+                        userText = clean,
+                        privateHistory = privateHistory,
+                        privateArchiveContext = archiveContext,
+                        onStatus = { status ->
+                            emitEvent("onBrainStatus", JSONObject().put("requestId", requestId).put("status", status).toString())
+                        },
+                        requestId = requestId,
+                        onTextDelta = { delta ->
+                            streamPending.append(delta)
+                            if (System.nanoTime() - lastStreamEmit >= 40_000_000L) flushStream()
+                        },
+                        onStreamReset = {
+                            flushStream()
+                            emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "reset").toString())
+                        }
+                    )
                     currentCoroutineContext().ensureActive()
-                    emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).put("privateMode", true).toString())
+                    if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
+                    privateResult.onSuccess { reply ->
+                        flushStream()
+                        val safeReply = if (reply.isBlank() || reply.equals("null", true))
+                            "SYNA could not generate a private reply. Please try again." else reply
+                        if (privateMode?.isActive() == true) manager.appendPrivateChat("assistant", safeReply)
+                        emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", safeReply).put("privateMode", true).toString())
+                    }.onFailure { error ->
+                        flushStream()
+                        if (requestStates.isCancelled(requestId) || isCancellation(error)) {
+                            diagnostics.recordEvent(
+                                "EVENT", "INFO", "WebAppBridge", "RequestCancelled",
+                                "Cancelled private request produced no reply or error bubble",
+                                sessionId = requestId, correlationId = requestId, outcome = "cancelled"
+                            )
+                        } else {
+                            val friendly = userFacingProviderError(error)
+                            if (archiveContext.isNotBlank() && privateMode?.isActive() == true) {
+                                val localReply = "The AI provider is unavailable right now ($friendly). Private Mode stayed local; matching non-secret private archive excerpts:\n$archiveContext"
+                                manager.appendPrivateChat("assistant", localReply)
+                                emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", localReply).put("privateMode", true).toString())
+                            } else {
+                                val message = "Private Mode could not complete the AI conversation. $friendly Nothing was added to Normal Mode."
+                                emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", message).toString())
+                            }
+                            recordRequestFailure(error, requestId)
+                        }
+                    }
                     // Keep private answers on screen only; do not read personal vault content aloud.
                     return@launch
                 }
@@ -267,6 +341,22 @@ class WebAppBridge(
                     if (isVoice) { voice.speak(reply, requestId); voiceSpeechRequested = true } else voice.speak(reply)
                     return@launch
                 }
+                // Automatic retrieval cascade: local permanent memory -> local index/cache -> verified Drive fallback.
+                val retrieved = try {
+                    automaticRetriever.retrieve(clean, requestId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    diagnostics.recordEvent(
+                        "EVENT", "WARNING", "WebAppBridge", "AutomaticRetrievalSkipped",
+                        "Automatic memory retrieval failed; the answer continued without retrieved context",
+                        metadata = JSONObject().put("errorType", error.javaClass.simpleName).toString(),
+                        sessionId = requestId, correlationId = requestId, outcome = "degraded"
+                    )
+                    AutomaticMemoryRetriever.Context(emptyList(), emptyList(), emptyList(), "")
+                }
+                currentCoroutineContext().ensureActive()
+                if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
                 val result = brain.processUserMessage(clean, onStatus = { status ->
                     emitEvent("onBrainStatus", JSONObject().put("requestId", requestId).put("status", status).toString())
                 }, requestId = requestId, onRequestPolicy = { continueWhileBackgrounded ->
@@ -277,7 +367,7 @@ class WebAppBridge(
                 }, onStreamReset = {
                     flushStream()
                     emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "reset").toString())
-                })
+                }, retrievedContext = retrieved.promptContext)
                 currentCoroutineContext().ensureActive()
                 if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
                 result.onSuccess { reply ->
@@ -361,22 +451,50 @@ class WebAppBridge(
         error is CancellationException ||
             (error as? AIProviderRouter.ProviderException)?.kind == AIProviderRouter.ErrorKind.CANCELLED
 
-    /** Private Mode never calls the AI router or permanent memory. Only locally decrypted matches are returned. */
-    private suspend fun processPrivateMessage(text: String): String {
-        val remembered = com.syna.assistant.memory.PrivateCommandParser.legacyRememberContent(text)
-        if (remembered != null) {
-            if (remembered.isBlank()) return "Private Mode is active. Tell me the private information you want stored."
-            return storePrivateNote(remembered).second
+    /** Builds bounded, non-secret private archive excerpts for session AI context. */
+    private fun buildPrivateArchiveContext(text: String, manager: PrivateModeManager): String {
+        if (!manager.isActive()) return ""
+        val matches = runCatching { manager.retrievePrivate(text, 4) }.getOrNull() ?: return ""
+        val lines = mutableListOf<String>()
+        for (i in 0 until matches.length()) {
+            val row = matches.optJSONObject(i) ?: continue
+            val content = row.optString("text")
+            if (content.isBlank() || MemoryStoragePolicy.appearsToContainSecret(content)) continue
+            val redacted = PrivateSecretRedactor.redact(content)
+            // Never forward a record that contained secret-shaped material, even as a placeholder.
+            if (redacted != content) continue
+            val safe = redacted.replace(Regex("\\s+"), " ").trim().take(600)
+            if (safe.isNotBlank()) lines += "• $safe"
+            if (lines.size >= 3) break
         }
-        val matches = findPrivateRecords(text)
-        if (matches.length() == 0) return "I could not find a matching private note in the encrypted local archive. Nothing was sent to an AI provider."
-        return buildString {
-            append("From your encrypted private archive:")
-            for (i in 0 until matches.length()) {
-                val row = matches.optJSONObject(i) ?: continue
-                append("\n• ").append(row.optString("text"))
+        return lines.joinToString("\n")
+    }
+
+    /** Local-only sensitive request storage into the Keystore-encrypted Private archive. */
+    private suspend fun storeSensitivePrivate(request: PrivateStorageRequest): String {
+        val manager = privateMode
+            ?: return "Private Mode archive is unavailable, so nothing was stored or sent to an AI provider."
+        if (request.content.isBlank() || request.content.length > 32_000) {
+            return "That private item could not be stored because its extracted content is empty or too long. Nothing was sent to an AI provider."
+        }
+        val id = manager.rememberSensitivePrivate(request.content)
+            ?: return "Encrypted private storage is unavailable right now. Nothing was sent to an AI provider."
+        if (!manager.verifyPrivateRecord(id, request.content)) {
+            return "Encrypted private storage verification failed, so the item was not confirmed or sent to an AI provider."
+        }
+        val record = manager.pendingEncryptedArchive(id)
+        if (record != null) {
+            val remote = try {
+                if (cloudAccounts.pcloudToken() == null) null
+                else runCatching {
+                    withContext(Dispatchers.IO) { CloudArchiveService(cloudAccounts).archivePrivate(record, cloudAccounts) }
+                }.getOrNull()
+            } finally { record.ciphertext.fill(0) }
+            if (!remote.isNullOrBlank() && manager.markPrivateArchiveUploaded(id, remote, record.ciphertextSha256)) {
+                return "Stored privately: encrypted with Android Keystore, local encrypted readback verified, and the encrypted archive was uploaded to pCloud with SHA-256 verification. Record ID: $id. I will not repeat the secret here, and it was not added to Normal Mode memory or sent to an AI provider."
             }
         }
+        return "Stored privately: encrypted with Android Keystore and local encrypted readback verified. Record ID: $id. pCloud is not connected or the encrypted upload could not be verified, so the encrypted local copy was retained. I will not repeat the secret here, and it was not added to Normal Mode memory or sent to an AI provider."
     }
 
     private suspend fun handlePrivateCommand(command: com.syna.assistant.memory.PrivateCommand): String {
@@ -446,7 +564,10 @@ class WebAppBridge(
         }
         val id = manager.rememberPrivate(note)
             ?: return null to "Private encrypted storage is unavailable right now. No private data was sent to an AI provider."
-        val record = manager.pendingEncryptedArchives(20).firstOrNull { it.id == id }
+        if (!manager.verifyPrivateRecord(id, note)) {
+            return null to "Private encrypted storage verification failed. No private data was sent to an AI provider."
+        }
+        val record = manager.pendingEncryptedArchive(id)
         if (record != null) {
             val remote = try {
                 if (cloudAccounts.pcloudToken() == null) null

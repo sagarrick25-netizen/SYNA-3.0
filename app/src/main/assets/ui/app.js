@@ -263,8 +263,8 @@ window.onPrivateModeChanged = (status) => {
   if (button) button.textContent = active ? "Leave Private" : "Private";
   if (active) {
     if (!wasActive) $("chat-list").replaceChildren();
-    $("msg-input").placeholder = "Private Mode: local encrypted notes only";
-    setStatus("Private Mode · local vault only", "idle");
+    $("msg-input").placeholder = "Private Mode: encrypted session (external AI provider)";
+    setStatus("Private Mode · encrypted locally · replies via configured AI provider", "idle");
   } else if (wasActive || status?.error) {
     if (wasActive) {
       // Private session context is cleared on exit or expiry; restore Normal Mode history.

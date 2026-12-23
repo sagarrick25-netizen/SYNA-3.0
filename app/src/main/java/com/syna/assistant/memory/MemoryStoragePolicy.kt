@@ -31,6 +31,7 @@ internal object MemoryStoragePolicy {
         Regex("(?i)\\bgsk_[A-Za-z0-9_-]{16,}"),
         Regex("(?i)\\b(?:ghp|github_pat|hf|nvapi|xai)-[A-Za-z0-9_-]{16,}"),
         Regex("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{12,}"),
-        Regex("(?i)(api[_ -]?key|password|(?:access|refresh|auth)?[_ -]?token|secret|credential)\\s*[:=]\\s*[^\\s,;]{8,}")
+        Regex("(?i)\\b(?:api[_ -]?key|password|passcode|passphrase|pin|(?:access|refresh|auth)?[_ -]?token|secret|credential|private[_ -]?key|seed phrase|recovery code|bank[ _-]?account(?:[ _-]?number)?|card[ _-]?number|cvv|ssn|social security(?:[ _-]?number)?)\\b\\s*[:=]\\s*[\"']?[^\\s,;]{4,}"),
+        Regex("(?i)\\b(?:api[_ -]?key|password|passcode|passphrase|pin|(?:access|refresh|auth)?[_ -]?token|secret|credential|private[_ -]?key|seed phrase|recovery code|bank[ _-]?account(?:[ _-]?number)?|card[ _-]?number|cvv|ssn|social security(?:[ _-]?number)?)\\b\\s+(?:is|are)\\s+[\"']?(?=[^\\s,;]{4,})(?=[^\\s,;]*(?:[0-9]|(?-i:[A-Z]{2,})|[!@#$%^&*_+=/-]))[^\\s,;]+")
     ).any { it.containsMatchIn(text) }
 }

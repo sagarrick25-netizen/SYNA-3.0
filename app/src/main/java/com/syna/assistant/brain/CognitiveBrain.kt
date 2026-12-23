@@ -62,7 +62,8 @@ class CognitiveBrain(
         requestId: String = UUID.randomUUID().toString(),
         onTextDelta: (String) -> Unit = {},
         onStreamReset: () -> Unit = {},
-        onRequestPolicy: (continueWhileBackgrounded: Boolean) -> Unit = {}
+        onRequestPolicy: (continueWhileBackgrounded: Boolean) -> Unit = {},
+        retrievedContext: String = ""
     ): Result<String> {
         val stableRequestId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
             .ifBlank { UUID.randomUUID().toString() }
@@ -184,7 +185,7 @@ class CognitiveBrain(
         // Approval time is user wait time, not provider latency budget.
         val metrics = RequestMetrics(complexity.requestBudgetMs)
 
-        val systemPrompt = promptBuilder.buildSystemPrompt(effectiveUserText)
+        val systemPrompt = promptBuilder.buildSystemPrompt(effectiveUserText, retrievedContext)
         // Read prior turns before this request is persisted. The current utterance
         // is added in memory so it reaches the provider even if history storage is
         // full or the text is rejected by the secret filter.
@@ -442,6 +443,224 @@ class CognitiveBrain(
         }
         return Result.failure(finalErr)
     }
+
+    /**
+     * Ordinary Private Mode conversation through the existing provider/model routing.
+     * It uses only ephemeral private chat history/archive context, never reads or writes
+     * permanent memory or normal chat history, and never exposes device tools.
+     */
+    fun processPrivateUserMessage(
+        userText: String,
+        privateHistory: List<Pair<String, String>>,
+        privateArchiveContext: String = "",
+        onStatus: (String) -> Unit = {},
+        requestId: String = UUID.randomUUID().toString(),
+        onTextDelta: (String) -> Unit = {},
+        onStreamReset: () -> Unit = {}
+    ): Result<String> {
+        val stableRequestId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
+            .ifBlank { UUID.randomUUID().toString() }
+        if (router.isCancelled(stableRequestId)) {
+            return Result.failure(AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = stableRequestId
+            ))
+        }
+        val classified = TaskClassifier.classify(userText, hasImage = false)
+        // Private Mode is conversation-only: TASK/tool/vision routes are never selected.
+        val taskSpec = classified.copy(
+            primaryRole = if (classified.primaryRole == com.syna.assistant.config.ModelRole.TASK)
+                com.syna.assistant.config.ModelRole.CHAT else classified.primaryRole,
+            additionalRoles = emptySet(),
+            requiredCapabilities = emptySet(),
+            inputModalities = setOf("text"),
+            hasImagePayload = false,
+            taskTier = TaskTier.NORMAL
+        )
+        val targets = router.resolveTargets(taskSpec).filter(router::isTargetEligible)
+        if (targets.isEmpty()) {
+            return Result.failure(AIProviderRouter.ProviderException(
+                AIProviderRouter.ErrorKind.NO_ELIGIBLE_ROUTE,
+                router.explainNoEligibleRoute(taskSpec),
+                "local",
+                requestId = stableRequestId
+            ))
+        }
+        val systemPrompt = buildPrivateSystemPrompt(privateArchiveContext)
+        val boundedHistory = privateHistory.takeLast(12)
+            .filter { (role, text) -> text.isNotBlank() && !MemoryStoragePolicyAppearsSecret(text) }
+        val deadlineNanos = System.nanoTime() + 45_000_000_000L
+        var lastError: Throwable? = null
+        var streamedOutputDelivered = false
+        onStatus("Thinking privately...")
+        for (target in targets) {
+            if (router.isCancelled(stableRequestId)) {
+                return Result.failure(AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = stableRequestId
+                ))
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                lastError = AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.CALL_TIMEOUT,
+                    "SYNA's Private Mode request time budget expired before another route could be attempted.",
+                    target.provider, requestId = stableRequestId
+                )
+                break
+            }
+            if (!router.isTargetEligible(target)) continue
+            val validated = router.validateModelForProvider(target.provider, target.model)
+            if (validated.isFailure) {
+                lastError = validated.exceptionOrNull()
+                val invalid = lastError as? AIProviderRouter.ProviderException
+                router.onTargetResult(target, invalid?.kind ?: AIProviderRouter.ErrorKind.INVALID_MODEL, requestId = stableRequestId)
+                continue
+            }
+            val outputBudget = tokenManager.resolveOutputBudget(target.provider, settings.maxOutputTokens)
+            val trimmedHistory = tokenManager.trimHistory(boundedHistory + ("user" to userText), systemPrompt, target.provider, outputBudget)
+            val res = if (target.provider == "gemini") {
+                runPrivateGemini(
+                    target, systemPrompt, trimmedHistory, outputBudget, stableRequestId, deadlineNanos,
+                    onTextDelta = { delta -> streamedOutputDelivered = true; onTextDelta(delta) },
+                    onStreamReset = onStreamReset
+                )
+            } else {
+                runPrivateOpenAi(
+                    target, systemPrompt, trimmedHistory, outputBudget, stableRequestId, deadlineNanos,
+                    onTextDelta = { delta -> streamedOutputDelivered = true; onTextDelta(delta) },
+                    onStreamReset = onStreamReset
+                )
+            }
+            if (res.isSuccess) {
+                if (router.isCancelled(stableRequestId)) {
+                    return Result.failure(AIProviderRouter.ProviderException(
+                        AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = stableRequestId
+                    ))
+                }
+                router.onTargetResult(target, null, requestId = stableRequestId)
+                return res
+            }
+            lastError = res.exceptionOrNull()
+            val pEx = lastError as? AIProviderRouter.ProviderException
+            router.onTargetResult(target, pEx?.kind, pEx?.retryAfterSeconds ?: 0L, requestId = stableRequestId)
+            val canFallback = !streamedOutputDelivered && pEx != null && AIProviderRouter.isFallbackEligible(pEx.kind)
+            if (!canFallback || target == targets.lastOrNull()) break
+            onStatus("${target.provider} failed. Trying a configured alternate provider privately...")
+        }
+        val finalError = lastError ?: AIProviderRouter.ProviderException(
+            AIProviderRouter.ErrorKind.NO_ELIGIBLE_ROUTE,
+            "No configured provider route is currently eligible for Private Mode conversation.",
+            "local", requestId = stableRequestId
+        )
+        if ((finalError as? AIProviderRouter.ProviderException)?.kind != AIProviderRouter.ErrorKind.CANCELLED) {
+            diagnostics?.recordThrowable("CognitiveBrain", finalError, "processPrivateUserMessage",
+                sessionId = stableRequestId, correlationId = stableRequestId)
+        }
+        return Result.failure(finalError)
+    }
+
+    private fun buildPrivateSystemPrompt(privateArchiveContext: String): String {
+        val userName = settings.userName.ifBlank { "Friend" }
+        return buildString {
+            appendLine("You are SYNA in Private Mode on ${userName}'s Android phone. Answer ordinary conversation naturally and concisely in the user's language (Hindi, Hinglish, or English).")
+            appendLine("- This Private Mode conversation is isolated from Normal Mode memory, chat history, Google Drive, and permanent learning memory.")
+            appendLine("- Local Private Mode storage is AES-GCM encrypted with Android Keystore; its chat context expires after 12 hours or when leaving Private Mode.")
+            appendLine("- Ordinary Private Mode messages are sent to the selected external AI provider through SYNA's configured routing, so that provider may process the message under its own policy. Do not claim end-to-end privacy from the provider; SYNA encrypts local storage only.")
+            appendLine("- Do not call device tools, inspect screens, run automation, or claim a phone action was performed.")
+            appendLine("- Never repeat passwords, API keys, tokens, or other credentials. Sensitive storage requests are handled locally before any model call.")
+            appendLine("- Never invent private archive content. Use only the provided non-secret archive excerpts, and say so if the answer is not available.")
+            if (privateArchiveContext.isNotBlank()) {
+                appendLine()
+                appendLine("Encrypted Private Mode archive excerpts (non-secret; session-only context):")
+                appendLine(privateArchiveContext.take(2_800))
+            }
+        }
+    }
+
+    private fun runPrivateGemini(
+        target: AIProviderRouter.ProviderTarget,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        maxOutputTokens: Int,
+        requestId: String,
+        deadlineNanos: Long,
+        onTextDelta: (String) -> Unit,
+        onStreamReset: () -> Unit
+    ): Result<String> {
+        val url = router.endpointFor(target.provider, target.model, target.apiKey)
+        val contents = JSONArray()
+        for ((role, text) in history) {
+            contents.put(JSONObject().apply {
+                put("role", if (role == "assistant") "model" else "user")
+                put("parts", JSONArray().put(JSONObject().put("text", text)))
+            })
+        }
+        val payload = JSONObject().apply {
+            put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+            put("contents", contents)
+            put("generationConfig", JSONObject().put("maxOutputTokens", maxOutputTokens))
+        }
+        val response = router.postJsonWithRetry(
+            target.provider, url, payload, router.headersFor(target.provider, target.apiKey),
+            requestId = requestId, requestDeadlineNanos = deadlineNanos,
+            onTextDelta = onTextDelta, onStreamReset = onStreamReset, credentialId = target.credentialId
+        )
+        val responseJson = response.getOrElse { return Result.failure(it) }
+        val candidates = responseJson.optJSONArray("candidates")
+            ?: return Result.failure(IllegalStateException("No response candidates from ${target.provider}"))
+        if (candidates.length() == 0) return Result.failure(IllegalStateException("Empty candidates from ${target.provider}"))
+        val contentObj = candidates.getJSONObject(0).optJSONObject("content")
+            ?: return Result.failure(IllegalStateException("Empty content from ${target.provider}"))
+        val parts = contentObj.optJSONArray("parts") ?: JSONArray()
+        val text = buildString {
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                if (part.has("text")) append(part.optString("text"))
+            }
+        }.trim()
+        if (text.isEmpty() || text.equals("null", true)) {
+            return Result.failure(IllegalStateException("Empty reply from ${target.provider}"))
+        }
+        return Result.success(text)
+    }
+
+    private fun runPrivateOpenAi(
+        target: AIProviderRouter.ProviderTarget,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        maxOutputTokens: Int,
+        requestId: String,
+        deadlineNanos: Long,
+        onTextDelta: (String) -> Unit,
+        onStreamReset: () -> Unit
+    ): Result<String> {
+        val url = router.endpointFor(target.provider, target.model, target.apiKey)
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", systemPrompt))
+            for ((role, text) in history) put(JSONObject().put("role", role).put("content", text))
+        }
+        val payload = JSONObject().apply {
+            put("model", target.model)
+            put("messages", messages)
+            put("max_tokens", maxOutputTokens)
+        }
+        val response = router.postJsonWithRetry(
+            target.provider, url, payload, router.headersFor(target.provider, target.apiKey),
+            requestId = requestId, requestDeadlineNanos = deadlineNanos,
+            onTextDelta = onTextDelta, onStreamReset = onStreamReset, credentialId = target.credentialId
+        )
+        val responseJson = response.getOrElse { return Result.failure(it) }
+        val choices = responseJson.optJSONArray("choices")
+            ?: return Result.failure(IllegalStateException("No choices from ${target.provider}"))
+        if (choices.length() == 0) return Result.failure(IllegalStateException("Empty choices from ${target.provider}"))
+        val message = choices.getJSONObject(0).getJSONObject("message")
+        val text = message.optString("content", "").trim()
+        if (text.isEmpty() || text.equals("null", true)) {
+            return Result.failure(IllegalStateException("Empty reply from ${target.provider}"))
+        }
+        return Result.success(text)
+    }
+
+    private fun MemoryStoragePolicyAppearsSecret(text: String): Boolean =
+        com.syna.assistant.memory.MemoryStoragePolicy.appearsToContainSecret(text)
 
     /** Persist a completed turn only after a final answer exists. */
     private fun persistTurn(userText: String, reply: String) {

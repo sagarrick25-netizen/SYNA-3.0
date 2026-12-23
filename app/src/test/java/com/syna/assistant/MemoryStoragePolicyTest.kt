@@ -33,6 +33,12 @@ class MemoryStoragePolicyTest {
     fun `secret-shaped content is rejected before memory persistence`() {
         assertTrue(MemoryStoragePolicy.appearsToContainSecret("api_key=very_secret_token_123456"))
         assertTrue(MemoryStoragePolicy.appearsToContainSecret("Bearer abcdefghijklmnopq"))
+        assertTrue(MemoryStoragePolicy.appearsToContainSecret("This is my password: ABC123"))
+        assertTrue(MemoryStoragePolicy.appearsToContainSecret("My password is ABC123"))
+        assertTrue(MemoryStoragePolicy.appearsToContainSecret("My PIN is 4821"))
+        assertTrue(MemoryStoragePolicy.appearsToContainSecret("token=abcdef123456"))
         assertFalse(MemoryStoragePolicy.appearsToContainSecret("I prefer short code examples"))
+        assertFalse(MemoryStoragePolicy.appearsToContainSecret("My password is weak"))
+        assertFalse(MemoryStoragePolicy.appearsToContainSecret("The secret is wonderful"))
     }
 }

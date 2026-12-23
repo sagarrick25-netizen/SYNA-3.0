@@ -72,4 +72,34 @@ class DriveManifestTest {
         assertEquals(1, second.getJSONArray("datasets").length())
         assertEquals(1, second.getInt("entryCount"))
     }
+
+    @Test fun `manifest search matches metadata keywords and skips invalid entries`() {
+        val manifest = DriveManifest.nextManifest(null, JSONObject()
+            .put("datasetId", "d1").put("name", "Project Atlas notes").put("sha256", "a".repeat(64))
+            .put("fileId", "file-1").put("remoteId", "drive:1:file-1").put("keywords", "alpha beta").put("archivedAt", 10L))
+        val second = DriveManifest.nextManifest(manifest, JSONObject()
+            .put("datasetId", "d2").put("name", "Recipes").put("sha256", "b".repeat(64))
+            .put("fileId", "file-2").put("remoteId", "drive:1:file-2").put("archivedAt", 20L))
+        assertEquals(1, DriveManifest.searchEntries(second, "atlas").size)
+        assertEquals("d2", DriveManifest.searchEntries(second, "recipes").first().getString("datasetId"))
+        assertTrue(DriveManifest.searchEntries(second, "unrelated-term").isEmpty())
+        assertEquals(2, DriveManifest.searchEntries(second, "", 10).size)
+    }
+
+    @Test fun `chunk descriptors are filtered to valid sha256 and usable ranges`() {
+        val bytes = ByteArray(9_000) { (it % 200).toByte() }
+        val plan = ChunkIntegrity.plan(bytes, 4_096)
+        val chunks = JSONArray()
+        plan.forEach { chunk ->
+            chunks.put(JSONObject().put("index", chunk.index).put("offset", chunk.offset)
+                .put("length", chunk.length).put("sha256", chunk.sha256))
+        }
+        chunks.put(JSONObject().put("index", 99).put("offset", 0L).put("length", -1).put("sha256", "not-a-hash"))
+        val manifest = DriveManifest.nextManifest(null, JSONObject()
+            .put("datasetId", "d1").put("fileId", "file-1").put("sha256", "a".repeat(64)).put("chunks", chunks))
+        val descriptors = DriveManifest.chunkDescriptorsFor(manifest, "d1", "file-1")
+        assertEquals(plan.size, descriptors.size)
+        assertEquals(plan.map { it.sha256 }, descriptors.map { it.sha256 })
+        assertTrue(DriveManifest.chunkDescriptorsFor(manifest, "d1", "wrong-file").isEmpty())
+    }
 }

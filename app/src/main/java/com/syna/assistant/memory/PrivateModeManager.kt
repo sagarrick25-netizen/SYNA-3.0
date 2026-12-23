@@ -74,12 +74,10 @@ class PrivateModeManager(context: Context) {
         runCatching { db.writableDatabase.delete("private_records", "kind='chat'", null) }
     }
 
-    fun rememberPrivate(text: String): String? {
-        if (!isActive() || text.isBlank() || text.length > 32_000) return null
-        if (MemoryStoragePolicy.appearsToContainSecret(text)) {
-            // Secret-shaped material remains local and encrypted, but is not sent to a model or ordinary diagnostics.
-            // It is intentionally not presented as a password-manager feature.
-        }
+    fun rememberPrivate(text: String, requireActiveSession: Boolean = true): String? {
+        if ((requireActiveSession && !isActive()) || text.isBlank() || text.length > 32_000) return null
+        // Secret-shaped material remains local and AES-GCM encrypted; callers must not
+        // echo, log, or send it to a model or ordinary diagnostics.
         return runCatching {
             val id = UUID.randomUUID().toString(); val now = System.currentTimeMillis()
             val plain = text.toByteArray(Charsets.UTF_8)
@@ -93,6 +91,54 @@ class PrivateModeManager(context: Context) {
             id
         }.getOrNull()
     }
+
+    /** Local-only encrypted storage for an explicitly requested sensitive private note. */
+    fun rememberSensitivePrivate(text: String): String? =
+        rememberPrivate(text, requireActiveSession = false)
+
+    /**
+     * Verifies a local encrypted record decrypts back to the expected submitted private content.
+     * This readback check is allowed independently of an active UI session; it never exposes
+     * the decrypted record to callers or logs.
+     */
+    fun verifyPrivateRecord(id: String, expectedText: String): Boolean {
+        if (id.isBlank() || expectedText.isEmpty()) return false
+        val stored = runCatching {
+            db.readableDatabase.rawQuery(
+                "SELECT ciphertext FROM private_records WHERE stable_id=? AND kind='private_archive_pending' LIMIT 1",
+                arrayOf(id.trim())
+            ).use { c ->
+                if (!c.moveToFirst()) return@runCatching null
+                val encrypted = c.getBlob(0)
+                val plain = try { decrypt(encrypted) } finally { encrypted.fill(0) } ?: return@runCatching null
+                try { String(plain, Charsets.UTF_8) } finally { plain.fill(0) }
+            }
+        }.getOrNull() ?: return false
+        val a = stored.toByteArray(Charsets.UTF_8)
+        val b = expectedText.toByteArray(Charsets.UTF_8)
+        return try {
+            MessageDigest.isEqual(a, b)
+        } finally {
+            a.fill(0); b.fill(0)
+        }
+    }
+
+    /** Session chat history kept only in the encrypted private vault (never Normal Mode). */
+    fun privateChatHistory(limit: Int = 12): List<Pair<String, String>> = runCatching {
+        val rows = mutableListOf<Pair<String, String>>()
+        db.readableDatabase.rawQuery(
+            "SELECT remote_id,ciphertext FROM private_records WHERE kind='chat' ORDER BY created_at DESC LIMIT ?",
+            arrayOf(limit.coerceIn(1, 40).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val encrypted = c.getBlob(1)
+                val plain = try { decrypt(encrypted) } finally { encrypted.fill(0) } ?: continue
+                val text = try { String(plain, Charsets.UTF_8) } finally { plain.fill(0) }
+                if (text.isNotBlank()) rows += (c.getString(0).ifBlank { "user" } to text)
+            }
+        }
+        rows.asReversed()
+    }.getOrDefault(emptyList())
 
     fun appendPrivateChat(role: String, text: String): Boolean {
         if (!isActive() || text.isBlank() || text.length > 16_000) return false
@@ -180,6 +226,15 @@ class PrivateModeManager(context: Context) {
             }
         }
     }.getOrDefault(emptyList())
+
+    fun pendingEncryptedArchive(id: String): EncryptedPrivateRecord? = runCatching {
+        db.readableDatabase.rawQuery(
+            "SELECT stable_id,ciphertext,content_hash,created_at FROM private_records WHERE stable_id=? AND kind='private_archive_pending' LIMIT 1",
+            arrayOf(id)
+        ).use { c ->
+            if (c.moveToFirst()) EncryptedPrivateRecord(c.getString(0), c.getBlob(1), c.getString(2), c.getLong(3)) else null
+        }
+    }.getOrNull()
 
     fun markPrivateArchiveUploaded(id: String, remoteId: String, verifiedHash: String): Boolean {
         if (remoteId.isBlank()) return false

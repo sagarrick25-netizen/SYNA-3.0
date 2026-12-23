@@ -115,18 +115,23 @@ class UnifiedLearningEngine(private val memory: CentralMemory) {
             memory.recordLearningOperation(operationId, "user_dataset", operationId, "unsupported_format", 0, 1)
             return IntakeResult(0, 0, 1)
         }
-        val chunks = text.split(Regex("\\n\\s*\\n")).map(String::trim).filter(String::isNotBlank).flatMap { para ->
-            if (para.length <= 5_000) listOf(para) else para.chunked(5_000)
-        }.take(2_000)
+        // Structure-preserving chunks keep paragraph/line/sentence boundaries. Exact
+        // normalized duplicates are skipped; semantically similar chunks are retained.
+        val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text), ContentChunker.DEFAULT_MAX_CHARS)
+            .map { TextNormalizer.normalizeForStorage(it.text) }
+            .filter(String::isNotBlank)
+            .take(4_000)
         var saved = 0
         var skipped = 0
         var previousRecordId: String? = null
         chunks.forEachIndexed { index, chunk ->
             if (MemoryStoragePolicy.appearsToContainSecret(chunk)) { skipped++; return@forEachIndexed }
-            val digest = hash(chunk)
-            val key = "dataset_${datasetId.filter(Char::isLetterOrDigit).take(48)}_${index}_$digest".take(120)
+            val dedup = TextNormalizer.dedupKey(chunk)
+            val key = "dataset_chunk_${dedup.take(40)}".take(120)
+            if (memory.stableIdForMemoryKey(key) != null) { skipped++; return@forEachIndexed }
+            val sourceDigest = hash(chunk)
             if (memory.saveFact("imported_dataset", key, chunk, 5, sourceType = "user_injected_dataset",
-                    sourceRef = "dataset:$datasetId/$name#$digest", confidence = 0.8, datasetId = datasetId,
+                    sourceRef = "dataset:$datasetId/$name#$sourceDigest", confidence = 0.8, datasetId = datasetId,
                     verificationStatus = "user_supplied")) {
                 saved++
                 val currentRecordId = memory.stableIdForMemoryKey(key)
@@ -143,10 +148,16 @@ class UnifiedLearningEngine(private val memory: CentralMemory) {
         if (memory.hasLearningOperation(operationId)) return IntakeResult(0, 0, 0)
         var candidates = 0
         var skipped = 0
-        text.split(Regex("\\n\\s*\\n")).map(String::trim).filter { it.length in 24..5_000 }.take(500).forEachIndexed { index, chunk ->
+        val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text), ContentChunker.DEFAULT_MAX_CHARS)
+            .map { TextNormalizer.normalizeForStorage(it.text) }
+            .filter { it.length in 24..4_000 }
+            .take(500)
+        chunks.forEachIndexed { index, chunk ->
             if (MemoryStoragePolicy.appearsToContainSecret(chunk)) { skipped++; return@forEachIndexed }
+            val dedup = TextNormalizer.dedupKey(chunk)
+            val candidate = "cloud_chunk_${dedup.take(40)}".take(120)
+            if (memory.hasLearningReviewCandidate(candidate, chunk)) { skipped++; return@forEachIndexed }
             val digest = hash(chunk)
-            val candidate = "cloud_${datasetId.filter(Char::isLetterOrDigit).take(32)}_${index}_$digest".take(120)
             if (memory.enqueueLearningReview("cloud_knowledge", candidate, chunk, "$sourceReference#$digest", 0.4, 3,
                     "cloud_dataset_unverified", "cloud_import", "unverified", datasetId, candidate) != null) candidates++ else skipped++
         }

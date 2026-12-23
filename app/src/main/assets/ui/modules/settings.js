@@ -623,7 +623,7 @@ export class SettingsController {
         this.detailEl.innerHTML = `
           <div class="mem-item">
             <strong>Private Mode · ${privateStatus.active ? "Active on this device" : "Inactive"}</strong>
-            <div class="mem-val">Separate encrypted storage. Private conversations expire after 12 hours and are cleared when you return to Normal Mode. Private notes are not sent to an AI provider. This is not a password manager.</div>
+            <div class="mem-val">Separate AES-GCM encrypted local storage. Private conversations expire after 12 hours and are cleared when you return to Normal Mode. Ordinary Private Mode messages use your configured external AI provider for normal conversation, so that provider may process them under its own policy; SYNA encrypts local storage and does not send private vault content to Google Drive or Normal Mode memory. Explicit secret-storage requests (for example, storing a password privately) are detected locally and are not sent to an AI provider. This is not a password manager.</div>
             <div class="control-sub">Private archive: ${Number(privateStatus.verifiedRemoteArchives || 0)} verified remote item(s) · ${Number(privateStatus.pendingEncryptedArchives || 0)} encrypted upload(s) pending. Private content is hidden here.</div>
             <button id="private-mode-settings" class="mini-btn">${privateStatus.active ? "Return to Normal Mode" : "Authenticate and open Private Mode"}</button>
           </div>

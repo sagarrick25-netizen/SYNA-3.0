@@ -18,7 +18,7 @@ import java.util.UUID
 class CentralMemory(
     private val appContext: Context,
     private val diagnostics: DiagnosticsManager? = null
-) : SQLiteOpenHelper(appContext, "syna_central_memory.db", null, 6) {
+) : SQLiteOpenHelper(appContext, "syna_central_memory.db", null, 7) {
 
     private val retrievalOrder = "pinned DESC, CASE source_type WHEN 'explicit_correction' THEN 0 WHEN 'explicit_user' THEN 1 WHEN 'assistant_extracted' THEN 2 ELSE 3 END ASC, confidence DESC, importance DESC, updated_at DESC"
 
@@ -47,6 +47,7 @@ class CentralMemory(
         createPhase3Tables(db)
         upgradeUnifiedLearning(db)
         upgradeDatasetLifecycle(db)
+        upgradeContentOptimization(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -70,6 +71,7 @@ class CentralMemory(
         if (oldVersion < 4) createPhase3Tables(db)
         if (oldVersion < 5) upgradeUnifiedLearning(db)
         if (oldVersion < 6) upgradeDatasetLifecycle(db)
+        if (oldVersion < 7) upgradeContentOptimization(db)
     }
 
     private fun createPhase3Tables(db: SQLiteDatabase) {
@@ -100,6 +102,14 @@ class CentralMemory(
         db.execSQL("UPDATE working_datasets SET status='failed', expires_at=0, last_error=CASE WHEN last_error='' THEN 'Local content is missing after restore.' ELSE last_error END WHERE status='restore_content_missing' AND length(content)=0")
         db.execSQL("UPDATE working_datasets SET expires_at=0 WHERE status IN ('uploading','failed') AND expires_at>0")
         db.execSQL("UPDATE working_datasets SET verified_at = COALESCE((SELECT archived_at FROM archive_history WHERE archive_history.stable_id=working_datasets.stable_id LIMIT 1), 0) WHERE status='archived' AND verified_at=0")
+    }
+
+    private fun upgradeContentOptimization(db: SQLiteDatabase) {
+        // Rebuildable chunk metadata/vector index; original dataset bytes remain authoritative
+        // in working_datasets (compressed with a versioned lossless container).
+        db.execSQL("CREATE TABLE IF NOT EXISTS dataset_chunks (dataset_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, chunk_sha256 TEXT NOT NULL, vector BLOB NOT NULL, dimensions INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(dataset_id, chunk_index))")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_dataset_chunks_dataset ON dataset_chunks(dataset_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_dataset_chunks_hash ON dataset_chunks(chunk_sha256)")
     }
 
     private fun upgradeUnifiedLearning(db: SQLiteDatabase) {
@@ -461,6 +471,13 @@ class CentralMemory(
         db.rawQuery("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?", arrayOf(table)).use { it.moveToFirst() }
     }.getOrDefault(false)
 
+    fun hasLearningReviewCandidate(key: String, value: String): Boolean = runCatching {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM learning_review WHERE mem_key=? AND mem_value=? LIMIT 1",
+            arrayOf(key.trim().take(120), value.trim().take(8_000))
+        ).use { it.moveToFirst() }
+    }.getOrDefault(false)
+
     fun enqueueLearningReview(
         category: String, key: String, value: String, sourceRef: String, confidence: Double, importance: Int,
         sourceType: String = "assistant_extracted", candidateType: String = "fact",
@@ -679,19 +696,30 @@ class CentralMemory(
             .put("retainLocal", true)
             .put("stagingRetention", "7_days_after_verified_upload")
             .put("localCopyExpired", false)
+            .put("normalization", "original_bytes_preserved; index_text_nfkc_whitespace_normalized")
         return runCatching { synchronized(writeLock) {
             val db = writableDatabase; val id = UUID.randomUUID().toString(); val now = System.currentTimeMillis()
             val hash = sha256Hex(content)
+            val encoded = LosslessCompressionCodec.encode(content)
+            val storedBytes = encoded.bytes
+            normalizedMetadata
+                .put("contentCodec", encoded.codec)
+                .put("contentFormatVersion", encoded.version)
+                .put("contentContainer", "syna-lossless-container")
+                .put("originalSize", encoded.originalSize)
+                .put("storedSize", storedBytes.size)
+                .put("contentSha256", encoded.sha256)
             db.beginTransaction()
             try {
                 db.insertOrThrow("working_datasets", null, ContentValues().apply {
-                    put("stable_id", id); put("name", name.take(240)); put("mime_type", mimeType.take(160)); put("content", content)
+                    put("stable_id", id); put("name", name.take(240)); put("mime_type", mimeType.take(160)); put("content", storedBytes)
                     put("sha256", hash); put("created_at", now)
                     // First archive attempt is immediate. No 7-day deletion timer exists until verification.
                     put("archive_at", 0L); put("expires_at", MemoryLifecyclePolicy.initialDatasetExpiresAt())
                     put("status", "uploading"); put("destination", "google_drive"); put("metadata", normalizedMetadata.toString())
                     put("verified_at", 0L); put("local_deleted_at", 0L)
                 })
+                indexDatasetChunks(db, id, content, name, mimeType, now)
                 if (durableStorageBytes() > storageBudgetBytes) return@runCatching null
                 db.setTransactionSuccessful(); id
             } finally { db.endTransaction() }
@@ -730,6 +758,7 @@ class CentralMemory(
             arrayOf(id)
         ) == 1
         if (updated) runCatching {
+            db.delete("dataset_chunks", "dataset_id=?", arrayOf(id))
             diagnostics?.recordEvent("EVENT", "INFO", "MemoryArchive", "DatasetLocalCopyDeleted", "Temporary local dataset staging copy was deleted; Drive original was preserved", metadata = JSONObject().put("datasetId", id).put("deletedAt", now).toString())
         }
         updated
@@ -753,12 +782,14 @@ class CentralMemory(
                 if (!MemoryLifecyclePolicy.shouldPurgeDatasetStagingCopy(row[0] as String, row[1] as Long, row[2] as Long, now)) continue
                 val metadata = runCatching { JSONObject((row[3] as String).ifBlank { "{}" }) }.getOrDefault(JSONObject())
                 metadata.put("localCopyExpired", true).put("localCopyDeletedByUser", false).put("localDeletedAt", now)
-                removed += db.update(
+                val purged = db.update(
                     "working_datasets",
                     ContentValues().apply { put("content", byteArrayOf()); put("metadata", metadata.toString()); put("local_deleted_at", now) },
                     "stable_id=? AND status='archived' AND expires_at>0 AND expires_at<=? AND length(content)>0",
                     arrayOf(id, now.toString())
                 )
+                if (purged > 0) db.delete("dataset_chunks", "dataset_id=?", arrayOf(id))
+                removed += purged
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
@@ -773,14 +804,17 @@ class CentralMemory(
         readableDatabase.rawQuery("SELECT stable_id,name,mime_type,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata,length(content),verified_at,local_deleted_at FROM working_datasets ORDER BY created_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
             while (c.moveToNext()) {
                 val status = c.getString(7)
-                val sizeBytes = c.getLong(13)
+                val metadataText = c.getString(12)
+                val meta = runCatching { JSONObject(metadataText.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+                val storedBytes = c.getLong(13)
+                val sizeBytes = if (storedBytes > 0L) meta.optLong("originalSize", storedBytes) else 0L
                 val expiresAt = c.getLong(6)
-                val localRetentionActive = status == "archived" && sizeBytes > 0L && expiresAt > 0L
+                val localRetentionActive = status == "archived" && storedBytes > 0L && expiresAt > 0L
                 out.put(JSONObject().apply {
                     put("id", c.getString(0)); put("name", c.getString(1)); put("mimeType", c.getString(2)); put("sha256", c.getString(3)); put("createdAt", c.getLong(4))
                     put("archiveAt", c.getLong(5)); put("expiresAt", expiresAt); put("status", status); put("destination", c.getString(8)); put("remoteId", c.getString(9))
                     put("attempts", c.getInt(10)); put("lastError", c.getString(11)); put("metadata", c.getString(12)); put("sizeBytes", sizeBytes)
-                    put("verifiedAt", c.getLong(14)); put("localDeletedAt", c.getLong(15)); put("hasLocalCopy", sizeBytes > 0L)
+                    put("verifiedAt", c.getLong(14)); put("localDeletedAt", c.getLong(15)); put("hasLocalCopy", storedBytes > 0L)
                     put("localCopyExpiresAt", if (localRetentionActive) expiresAt else 0L)
                     put("remainingDays", if (localRetentionActive) MemoryLifecyclePolicy.remainingDays(expiresAt, now) else 0)
                 })
@@ -789,9 +823,51 @@ class CentralMemory(
     }.onFailure { reportMemoryIssue("DatasetListFailed", "Dataset status could not be read (${it.javaClass.simpleName}).") } }
 
     data class DatasetToArchive(val id: String, val name: String, val mimeType: String, val content: ByteArray, val sha256: String, val destination: String, val createdAt: Long)
+
+    /** Decodes a versioned lossless container or a legacy raw row and verifies its original SHA-256. */
+    private fun decodeDatasetContent(stored: ByteArray, expectedSha256: String): ByteArray? {
+        if (stored.isEmpty()) return null
+        val raw = LosslessCompressionCodec.decode(stored) ?: return null
+        if (expectedSha256.isNotBlank() && !sha256Hex(raw).equals(expectedSha256, true)) {
+            raw.fill(0)
+            return null
+        }
+        return raw
+    }
+
+    private fun datasetRowToArchive(c: android.database.Cursor): DatasetToArchive? {
+        val stored = c.getBlob(3) ?: return null
+        val raw = decodeDatasetContent(stored, c.getString(4)) ?: return null
+        return DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), raw, c.getString(4), c.getString(5), c.getLong(6))
+    }
+
+    /** Indexes normalized, structure-preserving chunks and vectors without replacing the original payload. */
+    private fun indexDatasetChunks(db: SQLiteDatabase, datasetId: String, raw: ByteArray, name: String, mimeType: String, now: Long) {
+        val extension = name.substringAfterLast('.', "").lowercase()
+        val textLike = mimeType.lowercase().startsWith("text/") || mimeType.lowercase().contains("json") ||
+            mimeType.lowercase().contains("xml") || extension in setOf("txt", "md", "csv", "json", "xml", "log")
+        if (!textLike || raw.size > 8 * 1024 * 1024) return
+        val text = runCatching {
+            Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(raw)).toString()
+        }.getOrNull() ?: return
+        if (MemoryStoragePolicy.appearsToContainSecret(text)) return
+        val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text), ContentChunker.DEFAULT_MAX_CHARS).take(5_000)
+        db.delete("dataset_chunks", "dataset_id=?", arrayOf(datasetId))
+        chunks.forEach { chunk ->
+            db.insertWithOnConflict("dataset_chunks", null, ContentValues().apply {
+                put("dataset_id", datasetId); put("chunk_index", chunk.index); put("start_offset", chunk.start)
+                put("end_offset", chunk.end); put("chunk_sha256", chunk.sha256)
+                put("vector", LocalVectorIndex.encode(chunk.text)); put("dimensions", LocalVectorIndex.DIMENSIONS)
+                put("created_at", now)
+            }, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
     fun getWorkingDataset(id: String): DatasetToArchive? = runCatching {
         readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE stable_id=? LIMIT 1", arrayOf(id)).use { c ->
-            if (!c.moveToFirst()) null else DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getString(5), c.getLong(6))
+            if (!c.moveToFirst()) null else datasetRowToArchive(c)
         }
     }.getOrNull()
 
@@ -802,7 +878,7 @@ class CentralMemory(
                 "SELECT stable_id,name,mime_type,content,sha256,destination,created_at FROM working_datasets WHERE status IN ('uploading','failed','pending_archive','retry') AND length(content)>0 ORDER BY created_at ASC LIMIT ?",
                 arrayOf(limit.coerceIn(1, 25).toString())
             ).use { c ->
-                while (c.moveToNext()) add(DatasetToArchive(c.getString(0), c.getString(1), c.getString(2), c.getBlob(3), c.getString(4), c.getString(5), c.getLong(6)))
+                while (c.moveToNext()) datasetRowToArchive(c)?.let { add(it) }
             }
         }
     }.getOrElse { reportMemoryIssue("DatasetDueReadFailed", "Due upload records could not be read (${it.javaClass.simpleName})."); emptyList() }
@@ -966,6 +1042,102 @@ class CentralMemory(
         }
     }.onFailure { reportMemoryIssue("RetrievalCacheCleanupFailed", "Expired retrieval cache cleanup failed (${it.javaClass.simpleName}).") }.getOrDefault(0)
 
+    data class LocalRetrievedChunk(
+        val datasetId: String, val name: String, val mimeType: String, val sourceReference: String,
+        val chunkIndex: Int, val text: String, val chunkSha256: String, val contentSha256: String,
+        val fromCloudCache: Boolean
+    )
+
+    private fun decodeTextForRetrieval(bytes: ByteArray, name: String, mimeType: String): String? {
+        val mime = mimeType.lowercase()
+        val extension = name.substringAfterLast('.', "").lowercase()
+        val textLike = mime.startsWith("text/") || mime.contains("json") || mime.contains("xml") ||
+            extension in setOf("txt", "md", "csv", "json", "xml", "log")
+        if (!textLike) return null
+        return runCatching {
+            Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        }.getOrNull()
+    }
+
+    /**
+     * Local-index retrieval pass: searches the temporary 3-day verified Drive cache
+     * without network. Expired entries are removed and naturally trigger refetch.
+     */
+    fun searchCloudRetrievalCache(query: String, maxChunks: Int = 4, now: Long = System.currentTimeMillis()): List<LocalRetrievedChunk> {
+        if (query.isBlank()) return emptyList()
+        deleteExpiredCloudRetrievalCache(now)
+        val results = mutableListOf<LocalRetrievedChunk>()
+        runCatching {
+            val rows = mutableListOf<Array<String>>()
+            writableDatabase.rawQuery(
+                "SELECT remote_reference,dataset_id,name,mime_type,sha256 FROM cloud_retrieval_cache WHERE expires_at>? AND cached_at>0 ORDER BY last_accessed_at DESC LIMIT 20",
+                arrayOf(now.toString())
+            ).use { c -> while (c.moveToNext()) rows += arrayOf(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4)) }
+            for (row in rows) {
+                if (results.size >= maxChunks) break
+                val reference = row[0]
+                val payload = writableDatabase.rawQuery("SELECT payload FROM cloud_retrieval_cache WHERE remote_reference=? AND expires_at>?", arrayOf(reference, now.toString())).use { c ->
+                    if (!c.moveToFirst()) null else c.getBlob(0)
+                } ?: continue
+                try {
+                    val expectedSha = row[4]
+                    if (!sha256Hex(payload).equals(expectedSha, true)) {
+                        writableDatabase.delete("cloud_retrieval_cache", "remote_reference=?", arrayOf(reference))
+                        continue
+                    }
+                    val text = decodeTextForRetrieval(payload, row[2], row[3]) ?: continue
+                    if (MemoryStoragePolicy.appearsToContainSecret(text)) continue
+                    val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text))
+                    if (!ContentChunker.verify(chunks)) continue
+                    val selected = RelevantChunkSelector.select(chunks, query, maxChunks - results.size)
+                    for ((chunk, _) in selected) {
+                        results += LocalRetrievedChunk(
+                            datasetId = row[1], name = row[2], mimeType = row[3], sourceReference = reference,
+                            chunkIndex = chunk.index, text = chunk.text, chunkSha256 = chunk.sha256,
+                            contentSha256 = expectedSha, fromCloudCache = true
+                        )
+                    }
+                } finally { payload.fill(0) }
+            }
+        }.onFailure { reportMemoryIssue("RetrievalCacheSearchFailed", "Local retrieval cache search failed (${it.javaClass.simpleName}).") }
+        return results
+    }
+
+    /** Local staging/index pass: searches retained working datasets (decompressed, hash-verified, non-secret text). */
+    fun searchLocalWorkingDatasetChunks(query: String, maxChunks: Int = 3): List<LocalRetrievedChunk> {
+        if (query.isBlank()) return emptyList()
+        val results = mutableListOf<LocalRetrievedChunk>()
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT stable_id,name,mime_type,content,sha256 FROM working_datasets WHERE length(content)>0 ORDER BY created_at DESC LIMIT 12", null
+            ).use { c ->
+                while (c.moveToNext() && results.size < maxChunks) {
+                    val stored = c.getBlob(3) ?: continue
+                    val raw = decodeDatasetContent(stored, c.getString(4)) ?: continue
+                    try {
+                        val text = decodeTextForRetrieval(raw, c.getString(1), c.getString(2)) ?: continue
+                        if (MemoryStoragePolicy.appearsToContainSecret(text)) continue
+                        val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text))
+                        if (!ContentChunker.verify(chunks)) continue
+                        val selected = RelevantChunkSelector.select(chunks, query, maxChunks - results.size)
+                        val contentSha = sha256Hex(raw)
+                        for ((chunk, _) in selected) {
+                            results += LocalRetrievedChunk(
+                                datasetId = c.getString(0), name = c.getString(1), mimeType = c.getString(2),
+                                sourceReference = "local:${c.getString(0)}", chunkIndex = chunk.index,
+                                text = chunk.text, chunkSha256 = chunk.sha256, contentSha256 = contentSha,
+                                fromCloudCache = false
+                            )
+                        }
+                    } finally { raw.fill(0) }
+                }
+            }
+        }.onFailure { reportMemoryIssue("LocalDatasetIndexSearchFailed", "Local dataset index search failed (${it.javaClass.simpleName}).") }
+        return results
+    }
+
     fun getArchiveHistory(limit: Int = 100): JSONArray = JSONArray().also { out -> runCatching {
         readableDatabase.rawQuery("SELECT stable_id,name,destination,remote_id,content_sha256,archived_at,verified FROM archive_history ORDER BY archived_at DESC LIMIT ?", arrayOf(limit.coerceIn(1, 500).toString())).use { c ->
             while (c.moveToNext()) out.put(JSONObject().put("id", c.getString(0)).put("name", c.getString(1)).put("destination", c.getString(2)).put("remoteId", c.getString(3)).put("sha256", c.getString(4)).put("archivedAt", c.getLong(5)).put("verified", c.getInt(6) == 1))
@@ -1080,6 +1252,7 @@ class CentralMemory(
             .put("utilizationPercent", if (budget > 0L) (bytes * 100.0 / budget).coerceAtMost(1000.0) else 0.0)
             .put("memoryRecordCount", countRows(readableDatabase, "memories"))
             .put("messageRecordCount", countRows(readableDatabase, "messages"))
+            .put("datasetChunkIndexCount", countRows(readableDatabase, "dataset_chunks"))
             .put("databaseVersion", readableDatabase.version)
             .put("ftsAvailable", tableExists(readableDatabase, "memories_fts"))
     }.getOrElse {
@@ -1137,7 +1310,7 @@ class CentralMemory(
                     listOf(
                         "messages", "memories", "memory_revisions", "memory_vectors",
                         "retrieval_cache", "cloud_retrieval_cache", "working_datasets",
-                        "archive_history", "learning_review", "learning_history",
+                        "dataset_chunks", "archive_history", "learning_review", "learning_history",
                         "knowledge_relationships", "temporary_memories", "learning_config"
                     ).forEach { db.delete(it, null, null) }
                     val now = System.currentTimeMillis()
@@ -1233,11 +1406,13 @@ class CentralMemory(
         readableDatabase.rawQuery("SELECT stable_id,name,mime_type,content,sha256,created_at,archive_at,expires_at,status,destination,remote_id,attempts,last_error,metadata,verified_at,local_deleted_at FROM working_datasets ORDER BY created_at", null).use { c ->
             while (c.moveToNext()) datasets.put(JSONObject().apply {
                 put("id", c.getString(0)); put("name", c.getString(1)); put("mimeType", c.getString(2))
-                val bytes = c.getBlob(3)
-                if (includeWorkingDatasetContent && bytes.isNotEmpty()) {
-                    val textCandidate = runCatching { String(bytes, Charsets.UTF_8) }.getOrDefault("")
-                    if (!MemoryStoragePolicy.appearsToContainSecret(textCandidate)) put("contentBase64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+                val storedBytes = c.getBlob(3)
+                val rawBytes = if (storedBytes.isNotEmpty()) decodeDatasetContent(storedBytes, c.getString(4)) else null
+                if (includeWorkingDatasetContent && rawBytes != null && rawBytes.isNotEmpty()) {
+                    val textCandidate = runCatching { String(rawBytes, Charsets.UTF_8) }.getOrDefault("")
+                    if (!MemoryStoragePolicy.appearsToContainSecret(textCandidate)) put("contentBase64", android.util.Base64.encodeToString(rawBytes, android.util.Base64.NO_WRAP))
                     else { put("contentOmittedReason", "sensitive_material_detected"); omittedDatasetContent++ }
+                    rawBytes.fill(0)
                 }
                 put("sha256", c.getString(4)); put("createdAt", c.getLong(5)); put("archiveAt", c.getLong(6)); put("expiresAt", c.getLong(7)); put("status", c.getString(8))
                 put("destination", c.getString(9)); put("remoteId", c.getString(10)); put("attempts", c.getInt(11))
@@ -1344,7 +1519,7 @@ class CentralMemory(
             db.beginTransaction()
             try {
                 if (replace) {
-                    listOf("memories", "memory_revisions", "memory_vectors", "messages", "learning_review", "working_datasets", "retrieval_cache", "cloud_retrieval_cache", "archive_history", "learning_history", "knowledge_relationships", "temporary_memories", "learning_config").forEach { db.delete(it, null, null) }
+                    listOf("memories", "memory_revisions", "memory_vectors", "messages", "learning_review", "working_datasets", "dataset_chunks", "retrieval_cache", "cloud_retrieval_cache", "archive_history", "learning_history", "knowledge_relationships", "temporary_memories", "learning_config").forEach { db.delete(it, null, null) }
                 }
                 var factCount = 0
                 for (i in 0 until facts.length()) {
@@ -1397,15 +1572,26 @@ class CentralMemory(
                     val expiresAt = MemoryLifecyclePolicy.restoredDatasetExpiresAt(status, item.optLong("expiresAt", 0L))
                     val createdAt = item.optLong("createdAt")
                     val archiveAt = MemoryLifecyclePolicy.restoredDatasetArchiveAt(status, item.optLong("archiveAt", 0L), createdAt)
-                    db.insertWithOnConflict("working_datasets", null, ContentValues().apply {
-                        put("stable_id", id); put("name", item.optString("name")); put("mime_type", item.optString("mimeType", "application/octet-stream")); put("content", content)
+                    val encodedContent = if (content.isEmpty()) content else LosslessCompressionCodec.encode(content).bytes
+                    val safeMetadataText = safeExportReference(item.optString("metadata", "{}")).let { if (it == "sensitive_reference_redacted") "{}" else it }
+                    val restoredMetadata = runCatching { JSONObject(safeMetadataText.ifBlank { "{}" }) }.getOrDefault(JSONObject()).apply {
+                        if (content.isNotEmpty()) {
+                            val encoded = LosslessCompressionCodec.encode(content)
+                            put("contentCodec", encoded.codec).put("contentFormatVersion", encoded.version)
+                                .put("contentContainer", "syna-lossless-container").put("originalSize", encoded.originalSize)
+                                .put("storedSize", encoded.bytes.size).put("contentSha256", encoded.sha256)
+                        }
+                    }
+                    val inserted = db.insertWithOnConflict("working_datasets", null, ContentValues().apply {
+                        put("stable_id", id); put("name", item.optString("name")); put("mime_type", item.optString("mimeType", "application/octet-stream")); put("content", encodedContent)
                         put("sha256", item.optString("sha256")); put("created_at", createdAt); put("archive_at", archiveAt); put("expires_at", expiresAt)
                         put("status", status)
                         put("destination", item.optString("destination", "google_drive")); put("remote_id", safeExportReference(item.optString("remoteId"))); put("attempts", item.optInt("attempts"))
                         put("last_error", safeExportReference(item.optString("lastError")))
-                        put("metadata", safeExportReference(item.optString("metadata", "{}")).let { if (it == "sensitive_reference_redacted") "{}" else it })
+                        put("metadata", restoredMetadata.toString())
                         put("verified_at", verifiedAt); put("local_deleted_at", item.optLong("localDeletedAt", 0L))
                     }, SQLiteDatabase.CONFLICT_IGNORE)
+                    if (inserted != -1L && content.isNotEmpty()) indexDatasetChunks(db, id, content, item.optString("name"), item.optString("mimeType", "application/octet-stream"), createdAt)
                 }
                 val archives = snapshot.optJSONArray("archiveReferences") ?: JSONArray()
                 for (i in 0 until archives.length()) {
