@@ -14,7 +14,7 @@ internal object MemoryStoragePolicy {
     /** A small FTS expression built only from plain Unicode word tokens. */
     fun ftsMatchExpression(query: String): String? {
         val stopWords = setOf("is", "the", "a", "an", "in", "on", "to", "of", "for", "and", "or")
-        val tokens = Regex("[\\p{L}\\p{N}_-]{2,}")
+        val tokens = Regex("[\\p{L}\\p{M}\\p{N}_-]{2,}")
             .findAll(query)
             .map { it.value.take(64) }
             .filterNot { it.lowercase() in stopWords }

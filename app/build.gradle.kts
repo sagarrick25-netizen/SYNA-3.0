@@ -46,8 +46,8 @@ android {
         applicationId = "com.syna.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "3.2.3"
+        versionCode = 16
+        versionName = "3.2.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

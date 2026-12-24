@@ -280,7 +280,7 @@ internal object DriveManifest {
         val entries = manifest?.optJSONArray("datasets") ?: return emptyList()
         val max = limit.coerceIn(1, 50)
         val normalizedQuery = query.trim().lowercase()
-        val terms = Regex("[\\p{L}\\p{N}_-]{2,}").findAll(normalizedQuery)
+        val terms = Regex("[\\p{L}\\p{M}\\p{N}_-]{2,}").findAll(normalizedQuery)
             .map { it.value }.filterNot { it in stopWords }.distinct().take(12).toList()
         val rows = mutableListOf<Pair<Double, JSONObject>>()
         for (i in 0 until entries.length()) {

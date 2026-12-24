@@ -94,6 +94,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cloudAccountManager: CloudAccountManager
     private var pendingBackupPassphrase: CharArray? = null
     private var pendingRestorePassphrase: CharArray? = null
+    private var pendingBackupScope: String = "personal"
+    private var pendingRestoreScope: String = "personal"
     private val driveRefreshInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     private var pendingDriveAccount = 1
     private var pendingDriveAccountName = ""
@@ -168,11 +170,12 @@ class MainActivity : AppCompatActivity() {
 
     private val backupExportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.syna.memory-backup")) { uri: Uri? ->
         val passphrase = pendingBackupPassphrase; pendingBackupPassphrase = null
+        val backupScope = pendingBackupScope; pendingBackupScope = "personal"
         if (uri == null || !::bridge.isInitialized) { passphrase?.fill(0.toChar()); return@registerForActivityResult }
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
                 val output = contentResolver.openOutputStream(uri) ?: error("Backup file destination could not be opened")
-                val report = output.use { bridge.exportMemoryBackup(it, passphrase) }
+                val report = output.use { bridge.exportMemoryBackup(it, passphrase, backupScope) }
                 val size = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { cursor ->
                     if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
                 } ?: -1L
@@ -186,11 +189,12 @@ class MainActivity : AppCompatActivity() {
 
     private val backupImportPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         val passphrase = pendingRestorePassphrase; pendingRestorePassphrase = null
+        val restoreScope = pendingRestoreScope; pendingRestoreScope = "personal"
         if (uri == null || !::bridge.isInitialized) { passphrase?.fill(0.toChar()); return@registerForActivityResult }
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
                 val bytes = readBounded(uri, 192 * 1024 * 1024)
-                try { bridge.prepareMemoryBackup(bytes, passphrase).also { if (it.optBoolean("ok")) it.put("fileSizeBytes", bytes.size) } } finally { bytes.fill(0) }
+                try { bridge.prepareMemoryBackup(bytes, passphrase, restoreScope).also { if (it.optBoolean("ok")) it.put("fileSizeBytes", bytes.size) } } finally { bytes.fill(0) }
             }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup validation failed") }
             passphrase?.fill(0.toChar())
             emitToJs("onMemoryBackupPreview", result.toString())
@@ -410,8 +414,8 @@ class MainActivity : AppCompatActivity() {
             privateMode = privateModeManager,
             onRequestPrivateMode = { runOnUiThread { requestPrivateModeAuthentication() } },
             onRequestWorkingDatasetImport = { runOnUiThread { datasetPicker.launch(arrayOf("*/*")) } },
-            onRequestBackupExport = { phrase -> runOnUiThread { pendingBackupPassphrase = phrase; backupExportPicker.launch("SYNA_Memory_Backup.syna") } },
-            onRequestBackupImport = { phrase -> runOnUiThread { pendingRestorePassphrase = phrase; backupImportPicker.launch(arrayOf("application/vnd.syna.memory-backup", "application/octet-stream", "*/*")) } },
+            onRequestBackupExport = { phrase, scope -> runOnUiThread { pendingBackupPassphrase = phrase; pendingBackupScope = scope; backupExportPicker.launch(if (scope == "public") "SYNA_Public_Memory_Export.syna" else "SYNA_Memory_Backup.syna") } },
+            onRequestBackupImport = { phrase, scope -> runOnUiThread { pendingRestorePassphrase = phrase; pendingRestoreScope = scope; backupImportPicker.launch(arrayOf("application/vnd.syna.memory-backup", "application/octet-stream", "*/*")) } },
             onRequestCloudAuthorization = { provider, account -> runOnUiThread { startCloudAuthorization(provider, account) } }
         )
 

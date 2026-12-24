@@ -71,14 +71,15 @@ class WebAppBridge(
     private val privateMode: PrivateModeManager? = null,
     private val onRequestPrivateMode: () -> Unit = {},
     private val onRequestWorkingDatasetImport: () -> Unit = {},
-    private val onRequestBackupExport: (CharArray?) -> Unit = {},
-    private val onRequestBackupImport: (CharArray?) -> Unit = {},
+    private val onRequestBackupExport: (CharArray?, String) -> Unit = { _, _ -> },
+    private val onRequestBackupImport: (CharArray?, String) -> Unit = { _, _ -> },
     private val onRequestCloudAuthorization: (String, Int) -> Unit = { _, _ -> }
 ) {
     private val activeRequests = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val voiceRequestIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val backgroundAutomationRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val requestStates = RequestCancellationRegistry()
+    private val recentRequestQueries = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val backupManager = MemoryBackupManager(context, memoryManager.central)
     private val cloudAccounts = CloudAccountManager(context, settings.secureStorage)
     private val automaticRetriever by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -89,6 +90,7 @@ class WebAppBridge(
         )
     }
     @Volatile private var pendingRestorePreview: MemoryBackupManager.Preview? = null
+    @Volatile private var pendingRestoreTargetScope: String = com.syna.assistant.memory.DataExportPolicy.PERSONAL
     @Volatile private var pendingDatasetOptions: JSONObject = JSONObject()
 
     @JavascriptInterface
@@ -348,6 +350,10 @@ class WebAppBridge(
                     // Keep private answers on screen only; do not read personal vault content aloud.
                     return@launch
                 }
+                // Feedback query linkage is normal-chat-only; Private Mode, sensitive
+                // storage and /private commands never place query text in normal memory.
+                if (recentRequestQueries.size > 80) recentRequestQueries.clear()
+                recentRequestQueries[requestId] = clean.take(2_000)
                 val temporaryId = memoryManager.saveTemporaryRequest(clean, requestId)
                 if (temporaryId != null) {
                     val reply = "I’ll keep that temporarily for ${memoryManager.temporaryMemoryTtlDays()} days. You can ask me about it before it expires."
@@ -480,7 +486,12 @@ class WebAppBridge(
             // Never forward a record that contained secret-shaped material, even as a placeholder.
             if (redacted != content) continue
             val safe = redacted.replace(Regex("\\s+"), " ").trim().take(600)
-            if (safe.isNotBlank()) lines += "• $safe"
+            if (safe.isNotBlank()) {
+                val wrapped = com.syna.assistant.memory.ExternalContentBoundary.wrapUntrusted(
+                    "private_archive", row.optLong("createdAt", System.currentTimeMillis()), safe, 650
+                ).first
+                lines += "• $wrapped"
+            }
             if (lines.size >= 3) break
         }
         return lines.joinToString("\n")
@@ -812,6 +823,32 @@ class WebAppBridge(
     @JavascriptInterface
     fun getMemoryStorageStatus(): String = memoryManager.central.getStorageSnapshot().toString()
 
+    @JavascriptInterface
+    fun submitMessageFeedback(json: String): String = runCatching {
+        val obj = JSONObject(json)
+        val requestId = obj.optString("requestId").take(120)
+        val targetId = obj.optString("messageId", requestId).take(160)
+        val signal = obj.optString("signal", "").take(240)
+        val correctionText = obj.optString("correctionText", obj.optString("correction", "")).take(2_000)
+        val targetMemoryId = obj.optString("memoryId", obj.optString("stableId", "")).take(160)
+        val query = recentRequestQueries.remove(requestId).orEmpty()
+        val result = memoryManager.recordFeedback(
+            requestId = requestId, targetType = obj.optString("targetType", "answer").take(40),
+            targetId = targetId, targetMemoryId = targetMemoryId, query = query,
+            signal = signal, correctionText = correctionText
+        )
+        result.toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", "Feedback payload was invalid").toString() }
+
+    @JavascriptInterface fun getCorrectionFeedback(): String = memoryManager.feedbackHistory(100).toString()
+    @JavascriptInterface fun getMemoryHistory(key: String): String = memoryManager.memoryHistory(key, 40).toString()
+    @JavascriptInterface fun getOpenMemoryConflicts(query: String = ""): String = memoryManager.openConflicts(query, 20).toString()
+    @JavascriptInterface fun exportMemoriesWithScope(scope: String): String = runCatching {
+        memoryManager.exportScoped(scope).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", "Export failed").toString() }
+    @JavascriptInterface fun importMemoriesWithScope(json: String, scope: String): String =
+        memoryManager.importJson(json, scope).toString()
+
     @JavascriptInterface fun getLearningReviewQueue(): String = memoryManager.reviewQueue().toString()
     @JavascriptInterface fun getWorkingDatasets(): String = memoryManager.central.listWorkingDatasets().toString()
     @JavascriptInterface fun getMemoryArchiveHistory(): String = memoryManager.central.getArchiveHistory().toString()
@@ -873,8 +910,20 @@ class WebAppBridge(
             .toString()
     }.getOrElse { JSONObject().put("ok", false).put("error", "Local copy could not be deleted").toString() }
 
-    @JavascriptInterface fun requestMemoryBackupExport(passphrase: String): String = runCatching { onRequestBackupExport(passphrase.takeIf(String::isNotEmpty)?.toCharArray()); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup export could not start").toString() }
-    @JavascriptInterface fun requestMemoryBackupImport(passphrase: String): String = runCatching { onRequestBackupImport(passphrase.takeIf(String::isNotEmpty)?.toCharArray()); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup restore could not start").toString() }
+    @JavascriptInterface fun requestMemoryBackupExport(passphrase: String): String =
+        requestMemoryBackupExportWithScope(passphrase, com.syna.assistant.memory.DataExportPolicy.PERSONAL)
+    @JavascriptInterface fun requestMemoryBackupExportWithScope(passphrase: String, scope: String): String = runCatching {
+        val normalized = com.syna.assistant.memory.DataExportPolicy.normalizeScope(scope)
+        onRequestBackupExport(passphrase.takeIf(String::isNotEmpty)?.toCharArray(), normalized)
+        JSONObject().put("ok", true).put("exportScope", normalized).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup export could not start").toString() }
+    @JavascriptInterface fun requestMemoryBackupImport(passphrase: String): String =
+        requestMemoryBackupImportWithScope(passphrase, com.syna.assistant.memory.DataExportPolicy.PERSONAL)
+    @JavascriptInterface fun requestMemoryBackupImportWithScope(passphrase: String, targetScope: String): String = runCatching {
+        val normalized = com.syna.assistant.memory.DataExportPolicy.normalizeScope(targetScope)
+        onRequestBackupImport(passphrase.takeIf(String::isNotEmpty)?.toCharArray(), normalized)
+        JSONObject().put("ok", true).put("targetScope", normalized).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup restore could not start").toString() }
     @JavascriptInterface fun getCloudConnectionStatus(): String = cloudAccounts.status().toString()
     @JavascriptInterface fun connectCloudAccount(provider: String, account: Int): String = runCatching { onRequestCloudAuthorization(provider, account); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Cloud authorization could not start").toString() }
 
@@ -934,16 +983,18 @@ class WebAppBridge(
         return JSONObject().put("ok", true).put("state", "verification_started").toString()
     }
 
-    fun prepareMemoryBackup(bytes: ByteArray, passphrase: CharArray?): JSONObject {
-        val preview = backupManager.preview(bytes.inputStream(), passphrase)
+    fun prepareMemoryBackup(bytes: ByteArray, passphrase: CharArray?, targetScope: String = "personal"): JSONObject {
+        val normalizedTarget = com.syna.assistant.memory.DataExportPolicy.normalizeScope(targetScope)
+        val preview = backupManager.preview(bytes.inputStream(), passphrase, normalizedTarget)
         pendingRestorePreview = preview.takeIf { it.valid }
+        if (preview.valid) pendingRestoreTargetScope = normalizedTarget
         return if (preview.valid) JSONObject().put("ok", true).put("manifest", preview.manifest)
             else JSONObject().put("ok", false).put("error", preview.error)
     }
 
-    fun restoreMemoryBackup(replace: Boolean): JSONObject {
+    fun restoreMemoryBackup(replace: Boolean, targetScope: String = pendingRestoreTargetScope): JSONObject {
         val preview = pendingRestorePreview ?: return JSONObject().put("ok", false).put("error", "No validated backup is ready to restore.")
-        val result = backupManager.restore(preview, replace)
+        val result = backupManager.restore(preview, replace, targetScope)
         if (result.optBoolean("ok")) {
             val preferences = preview.snapshot?.optJSONObject("nonSecretPreferences")
             if (preferences != null) runCatching {
@@ -956,23 +1007,29 @@ class WebAppBridge(
         return result
     }
 
-    fun exportMemoryBackup(output: java.io.OutputStream, passphrase: CharArray?): JSONObject = runCatching {
-        val snapshot = completeBackupSnapshot()
+    fun exportMemoryBackup(output: java.io.OutputStream, passphrase: CharArray?, scope: String = "personal"): JSONObject = runCatching {
+        val snapshot = completeBackupSnapshot(scope)
         backupManager.exportSnapshotTo(output, snapshot, passphrase)
         JSONObject().put("ok", true).put("createdAt", System.currentTimeMillis()).put("facts", snapshot.optJSONArray("facts")?.length() ?: 0)
             .put("messages", snapshot.optJSONArray("messages")?.length() ?: 0).put("datasets", snapshot.optJSONArray("workingDatasets")?.length() ?: 0)
             .put("learningReview", snapshot.optJSONArray("learningReview")?.length() ?: 0)
+            .put("exportScope", snapshot.optString("exportScope", "personal"))
+            .put("sanitizationAudit", snapshot.optJSONObject("sanitizationAudit") ?: JSONObject())
     }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup export failed") }
 
-    private fun completeBackupSnapshot(): JSONObject {
-        val snapshot = memoryManager.central.exportCompleteSnapshot(includeWorkingDatasetContent = true)
-        val current = settings.toJson()
-        val safeKeys = listOf("userName", "preferredLanguage", "voiceLanguage", "autoSpeak", "reducedMotion", "soundEffects", "vibrationFeedback", "behaviorMode", "quietHoursStart", "quietHoursEnd")
-        val preferences = JSONObject()
-        safeKeys.forEach { key -> if (current.has(key)) preferences.put(key, current.opt(key)) }
-        preferences.put("memoryBudgetBytes", memoryManager.central.storageBudgetBytes)
-        preferences.put("privacy", privacy.toJson())
-        snapshot.put("nonSecretPreferences", preferences)
+    private fun completeBackupSnapshot(scope: String = "personal"): JSONObject {
+        val normalizedScope = com.syna.assistant.memory.DataExportPolicy.normalizeScope(scope)
+        val snapshot = memoryManager.central.exportCompleteSnapshot(includeWorkingDatasetContent = true, scope = normalizedScope)
+        // Public/portable exports must not carry user-specific preferences or privacy metadata.
+        if (normalizedScope != com.syna.assistant.memory.DataExportPolicy.PUBLIC) {
+            val current = settings.toJson()
+            val safeKeys = listOf("userName", "preferredLanguage", "voiceLanguage", "autoSpeak", "reducedMotion", "soundEffects", "vibrationFeedback", "behaviorMode", "quietHoursStart", "quietHoursEnd")
+            val preferences = JSONObject()
+            safeKeys.forEach { key -> if (current.has(key)) preferences.put(key, current.opt(key)) }
+            preferences.put("memoryBudgetBytes", memoryManager.central.storageBudgetBytes)
+            preferences.put("privacy", privacy.toJson())
+            snapshot.put("nonSecretPreferences", preferences)
+        }
         return snapshot
     }
 
@@ -992,6 +1049,8 @@ class WebAppBridge(
     @JavascriptInterface fun requestPrivateMode(): String = beginPrivateModeAuth()
     @JavascriptInterface fun leavePrivateMode(): String = setPrivateMode(false)
     @JavascriptInterface fun confirmRestoreMemoryBackup(replace: Boolean): String = restoreMemoryBackup(replace).toString()
+    @JavascriptInterface fun confirmRestoreMemoryBackupWithScope(replace: Boolean, targetScope: String): String =
+        restoreMemoryBackup(replace, com.syna.assistant.memory.DataExportPolicy.normalizeScope(targetScope)).toString()
 
     @JavascriptInterface
     fun setMemoryStorageBudgetMb(megabytes: Int): String {
@@ -1022,7 +1081,7 @@ class WebAppBridge(
     fun deleteMemory(key: String): String = memoryManager.deleteFact(key).toString()
 
     @JavascriptInterface
-    fun exportMemories(): String = memoryManager.exportJson()
+    fun exportMemories(): String = memoryManager.exportJson(com.syna.assistant.memory.DataExportPolicy.PERSONAL)
 
     @JavascriptInterface
     fun importMemories(rawJson: String): String = memoryManager.importJson(rawJson).toString()

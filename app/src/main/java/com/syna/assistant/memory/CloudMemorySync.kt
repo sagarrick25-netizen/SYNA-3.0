@@ -37,7 +37,15 @@ class CloudMemorySync(
             )
         }
 
-        val snapshot = memory.exportSnapshot().toString()
+        // Export through the scoped/sanitized snapshot boundary: credentials,
+        // Private Mode content and secret-shaped fields never leave the device.
+        val snapshot = memory.exportCompleteSnapshot(includeWorkingDatasetContent = false, scope = DataExportPolicy.PERSONAL).toString()
+        diagnostics?.recordEvent(
+            "EVENT", "INFO", "CloudMemorySync", "CloudUploadPrepared",
+            "Sanitized personal memory snapshot prepared for cloud transport",
+            metadata = JSONObject().put("payloadChars", snapshot.length).put("scope", "personal")
+                .put("privateModeIncluded", false).put("credentialsIncluded", false).toString()
+        )
         return try {
             when (provider) {
                 "google_drive" -> uploadToGoogleDrive(apiKey, snapshot)

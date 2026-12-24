@@ -88,15 +88,23 @@ internal object LocalVectorIndex {
     private val stopWords = setOf("a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "with", "you")
 
     fun encode(text: String): ByteArray {
-        val tokens = Regex("[\\p{L}\\p{N}_]+")
+        val tokens = Regex("[\\p{L}\\p{M}\\p{N}_]+")
             .findAll(text.lowercase())
-            .map { it.value }
+            .map { QueryUnderstanding.canonical(it.value) }
             .filter { it.length > 1 && it !in stopWords }
-            .take(512)
+            .distinct()
+            .take(256)
             .toList()
         val features = ArrayList<String>(tokens.size * 2)
         features.addAll(tokens)
         tokens.zipWithNext().forEach { (a, b) -> features.add("$a $b") }
+        // Add a bounded number of canonical synonyms so Hindi/Hinglish/paraphrases
+        // share lexical dimensions with English memory records.
+        tokens.take(32).forEach { token ->
+            QueryUnderstanding.aliasesFor(token).take(4).forEach { alias ->
+                features.add("syn:$alias")
+            }
+        }
         if (features.isEmpty()) return ByteArray(DIMENSIONS)
         val values = DoubleArray(DIMENSIONS)
         val digest = MessageDigest.getInstance("SHA-256")

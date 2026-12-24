@@ -159,7 +159,10 @@ class PrivateModeManager(context: Context) {
     fun retrievePrivate(query: String, limit: Int = 8): JSONArray {
         val out = JSONArray()
         if (!isActive()) return out
-        val terms = Regex("[\\p{L}\\p{N}]{2,}").findAll(query.lowercase()).map { it.value }.toSet()
+        val profile = QueryUnderstanding.analyze(query)
+        val terms = profile.terms.ifEmpty {
+            Regex("[\\p{L}\\p{M}\\p{N}]{2,}").findAll(query.lowercase()).map { QueryUnderstanding.canonical(it.value) }.filter { it !in setOf("what", "when", "where", "which", "who", "how", "the", "and", "for", "with") }.distinct().take(12).toList()
+        }
         runCatching {
             db.readableDatabase.rawQuery("SELECT stable_id,ciphertext,created_at FROM private_records WHERE kind='private_archive_pending' ORDER BY created_at DESC LIMIT 500", null).use { c ->
                 val matches = mutableListOf<Pair<Int, JSONObject>>()
@@ -167,7 +170,8 @@ class PrivateModeManager(context: Context) {
                     val encrypted = c.getBlob(1)
                     val plain = try { decrypt(encrypted) } finally { encrypted.fill(0) } ?: continue
                     val text = String(plain, Charsets.UTF_8); plain.fill(0)
-                    val score = terms.count { it in text.lowercase() }
+                    val lower = text.lowercase()
+                    val score = terms.count { QueryUnderstanding.textMatchesTerm(lower, it) }
                     if (query.isBlank() || score > 0) matches += score to JSONObject()
                         .put("id", c.getString(0))
                         .put("stableId", c.getString(0))

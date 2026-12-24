@@ -184,12 +184,15 @@ internal object ContentChunker {
 
 /** Selects query-relevant passages without inventing or merging semantically distinct records. */
 internal object RelevantChunkSelector {
-    private val tokenRegex = Regex("[\\p{L}\\p{N}_]{2,}")
+    private val tokenRegex = Regex("[\\p{L}\\p{M}\\p{N}_]{2,}")
     private val stop = setOf("a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "with", "you")
 
     fun select(chunks: List<ContentChunker.TextChunk>, query: String, limit: Int = 4): List<Pair<ContentChunker.TextChunk, Double>> {
         if (chunks.isEmpty()) return emptyList()
-        val terms = tokenRegex.findAll(query.lowercase()).map { it.value }.filter { it !in stop }.distinct().take(12).toList()
+        val profile = QueryUnderstanding.analyze(query)
+        val terms = profile.terms.ifEmpty {
+            tokenRegex.findAll(query.lowercase()).map { QueryUnderstanding.canonical(it.value) }.filter { it !in stop }.distinct().take(12).toList()
+        }
         val max = limit.coerceIn(1, 20)
         if (terms.isEmpty()) return chunks.take(max).map { it to 1.0 }
         val queryVector = LocalVectorIndex.encode(query)
@@ -197,9 +200,10 @@ internal object RelevantChunkSelector {
         return chunks.mapNotNull { chunk ->
             if (chunk.text.isBlank()) return@mapNotNull null
             val lower = chunk.text.lowercase()
-            val overlap = terms.count { lower.contains(it) }
+            val overlap = terms.count { QueryUnderstanding.textMatchesTerm(lower, it) }
+            val dateBonus = if (profile.dates.isNotEmpty() && profile.dates.any { it in lower }) 0.8 else 0.0
             val vector = LocalVectorIndex.cosine(queryVector, LocalVectorIndex.encode(chunk.text))
-            val score = overlap * 2.0 + vector
+            val score = overlap * 2.0 + vector + dateBonus
             if (score <= 0.05) null else chunk to score
         }.sortedWith(compareByDescending<Pair<ContentChunker.TextChunk, Double>> { it.second }
             .thenBy { it.first.index })

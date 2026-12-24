@@ -30,6 +30,15 @@ class MemoryManager(
     fun saveTemporaryRequest(text: String, sourceRef: String): String? = learningEngine.saveTemporaryRequest(text, sourceRef)
     fun temporaryMemoryTtlDays(): Int = central.getLearningConfig().optString("temporary_ttl_days", "30").toIntOrNull()?.coerceIn(1, 365) ?: 30
 
+    fun recordFeedback(requestId: String, targetType: String, targetId: String, targetMemoryId: String, query: String, signal: String, correctionText: String = ""): JSONObject =
+        learningEngine.processFeedback(requestId, targetType, targetId, targetMemoryId, query, signal, correctionText)
+
+    fun feedbackHistory(limit: Int = 100): JSONArray = central.getCorrectionFeedback(limit)
+
+    fun memoryHistory(key: String, limit: Int = 40): JSONArray = central.getMemoryHistory(key, limit)
+
+    fun openConflicts(query: String = "", limit: Int = 20): JSONArray = if (query.isBlank()) central.openConflictsForQuery("", limit) else central.openConflictsForQuery(query, limit)
+
     fun listFacts(query: String = "", limit: Int = 60): JSONArray {
         val boundedLimit = limit.coerceIn(1, 80)
         val normalized = query.trim().lowercase().take(500)
@@ -100,13 +109,30 @@ class MemoryManager(
         return JSONObject().put("ok", deleted).put("key", key)
     }
 
-    fun exportJson(): String = central.exportSnapshot().toString(2)
+    fun exportJson(scope: String = DataExportPolicy.PERSONAL): String {
+        val complete = central.exportCompleteSnapshot(includeWorkingDatasetContent = false, scope = scope)
+        return complete.toString(2)
+    }
 
-    fun importJson(rawJson: String): JSONObject {
+    fun exportScoped(scope: String = DataExportPolicy.PERSONAL): JSONObject =
+        central.exportCompleteSnapshot(includeWorkingDatasetContent = false, scope = scope)
+
+    fun importJson(rawJson: String, targetScope: String = DataExportPolicy.PERSONAL): JSONObject {
         return try {
             val obj = JSONObject(rawJson)
+            val snapshotScope = DataExportPolicy.normalizeScope(obj.optString("exportScope", DataExportPolicy.PERSONAL))
+            val normalizedTarget = DataExportPolicy.normalizeScope(targetScope)
+            if (!DataExportPolicy.isCompatibleRestore(snapshotScope, normalizedTarget)) {
+                return JSONObject().put("ok", false).put("error", "Export scope '$snapshotScope' is incompatible with target scope '$normalizedTarget'")
+                    .put("snapshotScope", snapshotScope).put("targetScope", normalizedTarget)
+            }
+            if (obj.has("schemaVersion") || obj.has("sanitizationAudit")) {
+                val restored = central.restoreCompleteSnapshot(obj, replace = false, targetScope = normalizedTarget)
+                if (restored.optBoolean("ok")) return restored.put("scopeCompatible", true)
+                return restored
+            }
             val count = central.importSnapshot(obj)
-            JSONObject().put("ok", true).put("imported", count)
+            JSONObject().put("ok", true).put("imported", count).put("scopeCompatible", true)
         } catch (e: Exception) {
             JSONObject().put("ok", false).put("error", e.message ?: "Invalid memory JSON")
         }

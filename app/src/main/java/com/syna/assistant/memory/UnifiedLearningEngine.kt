@@ -13,7 +13,9 @@ data class LearningCandidate(
     val confidence: Double,
     val verificationStatus: String,
     val candidateType: String,
-    val datasetId: String = ""
+    val datasetId: String = "",
+    val memoryType: String = "semantic",
+    val tags: String = "[]"
 )
 
 /** Conservative local extraction: API output becomes attributed review candidates, never verified facts. */
@@ -66,7 +68,8 @@ internal object LearningCandidateExtractor {
         MemoryConsolidator.extract(text).map { fact ->
             val id = stableHash("$sourceReference|${fact.key}|${fact.value}")
             LearningCandidate(id, fact.category, fact.key, fact.value, "conversation_candidate", sourceReference,
-                fact.confidence, "user_review_required", "explicit_user_fact")
+                fact.confidence, "user_review_required", "explicit_user_fact", memoryType = fact.memoryType,
+                tags = "[]")
         }
 
     private fun safeLabel(value: String): String = value.trim().take(80).replace(Regex("[^A-Za-z0-9._:/-]"), "_").ifBlank { "unknown" }
@@ -93,7 +96,24 @@ class UnifiedLearningEngine(private val memory: CentralMemory) {
         if (memory.hasLearningOperation(operationId)) return IntakeResult(0, 0, 0)
         var candidates = 0
         var skipped = 0
+        val queuedSignatures = mutableSetOf<String>()
+        // Explicit correction wording is routed through structured feedback learning so
+        // it is linked to the affected memory/key and tracks repeated corrections.
+        val correctionAnalysis = CorrectionLearningPolicy.analyze(userText, userText)
+        if (correctionAnalysis.shouldQueueFactReview && correctionAnalysis.extractedKey != null) {
+            val feedback = memory.recordCorrectionFeedback(
+                requestId = requestId, targetType = "conversation", targetId = requestId,
+                targetMemoryId = memory.stableIdForMemoryKey(correctionAnalysis.extractedKey).orEmpty(),
+                query = userText, signal = "conversation_correction", correctionText = userText
+            )
+            if (feedback.optBoolean("queuedForReview")) {
+                candidates++
+                queuedSignatures += "${correctionAnalysis.extractedKey?.lowercase()}|${correctionAnalysis.extractedValue?.lowercase()?.replace(Regex("\\s+"), " ")}"
+            }
+        }
         LearningCandidateExtractor.fromUserConversation(userText, operationId).forEach { item ->
+            val signature = "${item.key.lowercase()}|${item.value.lowercase().replace(Regex("\\s+"), " ")}"
+            if (signature in queuedSignatures) return@forEach
             if (memory.enqueueLearningReview(item.category, item.key, item.value, item.sourceReference,
                     item.confidence, importanceFor(item), item.sourceType, item.candidateType,
                     item.verificationStatus, datasetId = item.datasetId, stableId = item.stableId) != null) candidates++ else skipped++
@@ -106,6 +126,22 @@ class UnifiedLearningEngine(private val memory: CentralMemory) {
         memory.recordLearningOperation(operationId, "conversation", operationId, "completed", candidates, skipped)
         return IntakeResult(candidates, 0, skipped)
     }
+
+    /**
+     * Record user feedback/correction and route explicit factual corrections to the
+     * review inbox. Negative reactions stay non-factual until context is provided.
+     */
+    fun processFeedback(
+        requestId: String,
+        targetType: String,
+        targetId: String,
+        targetMemoryId: String,
+        query: String,
+        signal: String,
+        correctionText: String = ""
+    ) = memory.recordCorrectionFeedback(requestId, targetType, targetId, targetMemoryId, query, signal, correctionText)
+
+    fun feedbackHistory(limit: Int = 100) = memory.getCorrectionFeedback(limit)
 
     /** User-selected text datasets are preserved as permanent, source-linked records. */
     fun ingestUserDataset(datasetId: String, name: String, mimeType: String, bytes: ByteArray): IntakeResult {

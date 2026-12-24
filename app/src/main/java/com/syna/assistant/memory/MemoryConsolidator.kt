@@ -7,7 +7,8 @@ data class ConsolidatedMemoryFact(
     val value: String,
     val importance: Int,
     val confidence: Double,
-    val sourceType: String
+    val sourceType: String,
+    val memoryType: String = MemoryTypePolicy.infer(category, key, value)
 )
 
 /**
@@ -25,6 +26,17 @@ internal object MemoryConsolidator {
     private val projectPattern = Regex("(?i)^(?:i am working on|i'm working on|i am building|i'm building|my project is|the project is)\\s+(.{2,220})$", RegexOption.IGNORE_CASE)
     private val goalPattern = Regex("(?i)^(?:my (?:long[- ]term )?goal is|i want to)\\s+([^.!?]{2,220})[.!?]?$", RegexOption.IGNORE_CASE)
     private val interestPattern = Regex("(?i)^(?:i am interested in|i'm interested in)\\s+([^.!?]{2,220})[.!?]?$", RegexOption.IGNORE_CASE)
+    private val decisionPattern = Regex("(?i)^(?:we|i) (?:have )?decided(?: to| that)?\\s+(.{2,240})$", RegexOption.IGNORE_CASE)
+    private val projectPurposePattern = Regex("(?i)^(?:project|app|product)\\s+([\\p{L}\\p{M}\\p{N}_. -]{2,80}?)\\s+(?:is|means|exists to|serves to|is for|is about)\\s+(.{2,240})$", RegexOption.IGNORE_CASE)
+    private val developmentStatusPattern = Regex("(?i)^(?:the )?(?:current )?(?:development|project|build|release)?\\s*status(?: of ([\\p{L}\\p{M}\\p{N}_. -]{2,80}))?\\s*(?:is|:)\\s*(.{2,240})$", RegexOption.IGNORE_CASE)
+    private val procedurePattern = Regex("(?i)^(?:when i say|when i ask for|if i ask for|for my workflow|my procedure for)\\s+(.{2,120}?)\\s*[,:-]?\\s*(?:always\\s+)?(?:do|use|run|follow|remember to)\\s+(.{2,240})$", RegexOption.IGNORE_CASE)
+    private val negativePattern = Regex("(?i)^(?:i\\s+(?:do not|don't|never)\\s+(?:use|want|need|recommend|suggest)|i\\s+(?:avoid|exclude)|(?:do not|don't|never)\\s+(?:recommend|suggest|use|remember)|remember\\s+(?:to\\s+)?(?:avoid|exclude))\\s+(.{2,220})$", RegexOption.IGNORE_CASE)
+    private val negativeHinglishPattern = Regex("(?i)^mujhe\\s+(.{2,100}?)\\s+pasand nahi(?: hai)?$", RegexOption.IGNORE_CASE)
+    private val negativeHindiPattern = Regex("^मुझे\\s+(.{2,100}?)\\s+पसंद नहीं(?: है)?$")
+    private val negativeLikePattern = Regex("(?i)^i\\s+(?:really\\s+)?(?:don't|do not|never)\\s+like\\s+(.{2,220})$", RegexOption.IGNORE_CASE)
+    private val episodePattern = Regex("(?i)^(?:today|yesterday|last week|this week|aaj|kal)\\s+(.{4,260})$", RegexOption.IGNORE_CASE)
+    private val assistantIdentityPattern = Regex("(?i)^(?:your name is|i(?:'ll| will)? call you|call yourself)\\s+([\\p{L}\\p{M}\\p{N}_. -]{1,60})[.!?]?$", RegexOption.IGNORE_CASE)
+    private val recurringInstructionPattern = Regex("(?i)^(?:always|from now on|recurring instruction[:,-]?)\\s+(.{3,240})$", RegexOption.IGNORE_CASE)
 
     fun extract(userText: String): List<ConsolidatedMemoryFact> {
         val source = userText.trim().take(MAX_SOURCE_CHARS)
@@ -46,9 +58,14 @@ internal object MemoryConsolidator {
                 candidates += fact("preference", "communication_preference", preference, 8, corrected)
             }
             likePattern.matchEntire(sentence)?.let { match ->
-                val action = match.groupValues[1].lowercase().replace(Regex("[^a-z]+"), "_").trim('_')
+                val verb = match.groupValues[1].lowercase()
                 val value = match.groupValues[2].trim()
-                candidates += fact("preference", "preference_$action", value, 6, corrected)
+                if (verb in setOf("dislike", "don't like", "do not like")) {
+                    candidates += negativeFact(value.trimEnd('.', '!', '?'), corrected)
+                } else {
+                    val action = verb.replace(Regex("[^a-z]+"), "_").trim('_')
+                    candidates += fact("preference", "preference_$action", value, 6, corrected)
+                }
             }
             goalPattern.matchEntire(sentence)?.groupValues?.getOrNull(1)?.trim()?.let { goal ->
                 candidates += fact("goal", "long_term_goal", goal, 8, corrected)
@@ -60,16 +77,79 @@ internal object MemoryConsolidator {
                 val projectSlug = slug(detail)
                 if (projectSlug.isNotBlank()) candidates += fact("project", "project_${projectSlug}_context", detail, 7, corrected)
             }
+            projectPurposePattern.matchEntire(sentence)?.let { match ->
+                val project = slug(match.groupValues[1])
+                val purpose = match.groupValues[2].trim().trimEnd('.', '!', '?')
+                if (project.isNotBlank() && purpose.isNotBlank()) {
+                    candidates += fact("project", "project_${project}_purpose", purpose, 9, corrected, MemoryTypePolicy.SEMANTIC)
+                }
+            }
+            developmentStatusPattern.matchEntire(sentence)?.let { match ->
+                val scope = slug(match.groupValues[1]).ifBlank { "project" }
+                val status = match.groupValues[2].trim().trimEnd('.', '!', '?')
+                if (status.isNotBlank()) candidates += fact("development", "development_${scope}_status", status, 8, corrected, MemoryTypePolicy.SEMANTIC)
+            }
+            decisionPattern.matchEntire(sentence)?.let { match ->
+                val value = match.groupValues[1].trim().trimEnd('.', '!', '?')
+                if (value.isNotBlank()) candidates += fact("decision", "decision_${slug(value)}", value, 8, corrected, MemoryTypePolicy.EPISODIC)
+            }
+            procedurePattern.matchEntire(sentence)?.let { match ->
+                val trigger = match.groupValues[1].trim().trimEnd(',', ':', '-')
+                val action = match.groupValues[2].trim().trimEnd('.', '!', '?')
+                if (trigger.isNotBlank() && action.isNotBlank()) {
+                    candidates += fact("procedure", "procedure_${slug(trigger)}", "When I ask for $trigger, $action", 8, corrected, MemoryTypePolicy.PROCEDURAL)
+                }
+            }
+            recurringInstructionPattern.matchEntire(sentence)?.let { match ->
+                val instruction = match.groupValues[1].trim().trimEnd('.', '!', '?')
+                if (instruction.isNotBlank()) {
+                    candidates += fact("instruction", "recurring_instruction_${slug(instruction)}", instruction, 8, corrected, MemoryTypePolicy.PROCEDURAL)
+                }
+            }
+            assistantIdentityPattern.matchEntire(sentence)?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', '!', '?')?.let { name ->
+                if (name.isNotBlank()) candidates += fact("assistant_identity", "assistant_name", name, 10, corrected, MemoryTypePolicy.SEMANTIC)
+            }
+            negativePattern.matchEntire(sentence)?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', '!', '?')?.let { excluded ->
+                if (excluded.isNotBlank()) candidates += negativeFact(excluded, corrected)
+            }
+            negativeLikePattern.matchEntire(sentence)?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', '!', '?')?.let { excluded ->
+                if (excluded.isNotBlank()) candidates += negativeFact(excluded, corrected)
+            }
+            negativeHinglishPattern.matchEntire(sentence)?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', '!', '?')?.let { excluded ->
+                if (excluded.isNotBlank()) candidates += negativeFact(excluded, corrected)
+            }
+            negativeHindiPattern.matchEntire(sentence)?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', '!', '?')?.let { excluded ->
+                if (excluded.isNotBlank()) candidates += negativeFact(excluded, corrected)
+            }
+            episodePattern.matchEntire(sentence)?.let { match ->
+                val event = match.groupValues[1].trim().trimEnd('.', '!', '?')
+                if (event.length >= 4 && Regex("(?i)\\b(?:decided|met|launched|finished|completed|shipped|visited|started|fixed|learned)\\b").containsMatchIn(event)) {
+                    val dayToken = sentence.substringBefore(' ', "").lowercase()
+                    candidates += fact("episode", "episode_${slug(dayToken + "_" + event)}", "$dayToken: $event", 5, corrected, MemoryTypePolicy.EPISODIC)
+                }
+            }
         }
         return candidates.distinctBy { "${it.key.lowercase()}|${it.value.lowercase().replace(Regex("\\s+"), " ")}" }
     }
 
-    private fun fact(category: String, key: String, value: String, importance: Int, correction: Boolean) =
-        ConsolidatedMemoryFact(category, key, value.take(MAX_FACT_CHARS), importance,
-            if (correction) 0.97 else 0.82,
-            if (correction) "explicit_correction" else "explicit_user")
+    private fun negativeFact(excluded: String, correction: Boolean): ConsolidatedMemoryFact {
+        val value = excluded.trim().take(MAX_FACT_CHARS)
+        return fact("negative", "negative_${slug(value)}", "Exclude: $value", 8, correction, MemoryTypePolicy.NEGATIVE)
+    }
 
-    private fun slug(value: String): String = value.lowercase().split(Regex("[^\\p{L}\\p{N}]+"))
+    private fun fact(
+        category: String,
+        key: String,
+        value: String,
+        importance: Int,
+        correction: Boolean,
+        memoryType: String = MemoryTypePolicy.infer(category, key, value)
+    ) = ConsolidatedMemoryFact(category, key, value.take(MAX_FACT_CHARS), importance,
+        if (correction) 0.97 else 0.82,
+        if (correction) "explicit_correction" else "explicit_user",
+        memoryType)
+
+    private fun slug(value: String): String = value.lowercase().split(Regex("[^\\p{L}\\p{M}\\p{N}]+"))
         .filter(String::isNotBlank).take(4).joinToString("_").take(48)
 }
 
@@ -113,7 +193,7 @@ internal object MemoryRetentionPolicy {
         lastAccessedAt: Long,
         now: Long
     ): Boolean {
-        if (pinned || importance > 2 || sourceType in setOf("explicit_user", "explicit_correction")) return false
+        if (pinned || importance > 2 || sourceType in setOf("explicit_user", "explicit_correction", "user_supplied", "user_verified")) return false
         val oldEnough = now - maxOf(updatedAt, lastAccessedAt) >= MIN_AGE_MS
         return oldEnough && sourceType in setOf("legacy_unknown", "unverified", "imported_unverified", "assistant_extracted") && confidence <= 0.5
     }

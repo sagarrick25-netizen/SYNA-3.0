@@ -33,11 +33,11 @@ class MemoryBackupManager(context: Context, private val memory: CentralMemory) {
 
     data class Preview(val valid: Boolean, val manifest: JSONObject, val snapshot: JSONObject?, val error: String = "")
 
-    fun createBackup(passphrase: CharArray? = null, includeWorkingDatasets: Boolean = true): File {
+    fun createBackup(passphrase: CharArray? = null, includeWorkingDatasets: Boolean = true, scope: String = DataExportPolicy.PERSONAL): File {
         backupDir.mkdirs()
         val finalFile = File(backupDir, "SYNA_Memory_Backup.syna")
         val tempFile = File(backupDir, "${finalFile.name}.tmp")
-        val snapshot = memory.exportCompleteSnapshot(includeWorkingDatasets)
+        val snapshot = memory.exportCompleteSnapshot(includeWorkingDatasets, scope)
         val payload = snapshot.toString().toByteArray(Charsets.UTF_8)
         try {
             require(payload.size <= MAX_BACKUP_BYTES) { "Backup exceeds the supported 192 MiB size." }
@@ -58,17 +58,23 @@ class MemoryBackupManager(context: Context, private val memory: CentralMemory) {
         }
     }
 
-    fun preview(input: InputStream, passphrase: CharArray? = null): Preview = try {
+    fun preview(input: InputStream, passphrase: CharArray? = null, targetScope: String = DataExportPolicy.PERSONAL): Preview = try {
         runCatching {
             val decoded = readBackup(input, passphrase)
             val manifest = decoded.first
             val snapshot = try { JSONObject(String(decoded.second, Charsets.UTF_8)) } finally { decoded.second.fill(0) }
             require(snapshot.optInt("schemaVersion", -1) == 1) { "Unsupported memory backup schema." }
+            val snapshotScope = DataExportPolicy.normalizeScope(snapshot.optString("exportScope", DataExportPolicy.PERSONAL))
+            val normalizedTarget = DataExportPolicy.normalizeScope(targetScope)
+            require(DataExportPolicy.isCompatibleRestore(snapshotScope, normalizedTarget)) { "Backup export scope '$snapshotScope' is incompatible with target scope '$normalizedTarget'." }
             require(snapshot.optInt("learningEngineVersion", 1) <= SUPPORTED_LEARNING_ENGINE_VERSION) { "Backup learning engine version is newer than this app supports." }
             require(snapshot.optInt("databaseSchemaVersion", memory.currentSchemaVersion()) <= memory.currentSchemaVersion()) { "Backup memory database schema is newer than this app supports." }
             val facts = snapshot.optJSONArray("facts") ?: error("Backup is missing its facts section.")
             val messages = snapshot.optJSONArray("messages") ?: error("Backup is missing chat history metadata.")
             Preview(true, manifest, snapshot, "").also {
+                manifest.put("exportScope", snapshotScope)
+                manifest.put("targetScope", normalizedTarget)
+                manifest.put("sanitizationAudit", snapshot.optJSONObject("sanitizationAudit") ?: JSONObject())
                 // Count the validated contents, not untrusted manifest claims.
                 manifest.put("recordCounts", JSONObject()
                     .put("facts", facts.length()).put("messages", messages.length())
@@ -82,9 +88,15 @@ class MemoryBackupManager(context: Context, private val memory: CentralMemory) {
         }.getOrElse { Preview(false, JSONObject(), null, it.message ?: "Backup validation failed.") }
     } finally { passphrase?.fill('\u0000') }
 
-    fun restore(preview: Preview, replace: Boolean): JSONObject {
+    fun restore(preview: Preview, replace: Boolean, targetScope: String = DataExportPolicy.PERSONAL): JSONObject {
         if (!preview.valid || preview.snapshot == null) return JSONObject().put("ok", false).put("error", "Validate a backup before restore.")
-        return memory.restoreCompleteSnapshot(preview.snapshot, replace)
+        val snapshotScope = DataExportPolicy.normalizeScope(preview.snapshot.optString("exportScope", DataExportPolicy.PERSONAL))
+        val normalizedTarget = DataExportPolicy.normalizeScope(targetScope)
+        if (!DataExportPolicy.isCompatibleRestore(snapshotScope, normalizedTarget)) {
+            return JSONObject().put("ok", false).put("error", "Backup export scope '$snapshotScope' is incompatible with target scope '$normalizedTarget'")
+                .put("snapshotScope", snapshotScope).put("targetScope", normalizedTarget)
+        }
+        return memory.restoreCompleteSnapshot(preview.snapshot, replace, normalizedTarget)
     }
 
     fun exportSnapshotTo(output: OutputStream, snapshot: JSONObject, passphrase: CharArray? = null) {
@@ -111,6 +123,9 @@ class MemoryBackupManager(context: Context, private val memory: CentralMemory) {
             .put("relationships", snapshot.optJSONArray("knowledgeRelationships")?.length() ?: 0)
             .put("memoryRevisions", snapshot.optJSONArray("memoryRevisions")?.length() ?: 0))
         put("privateContentIncluded", false); put("credentialsIncluded", false); put("modelWeightsIncluded", false)
+        put("exportScope", DataExportPolicy.normalizeScope(snapshot.optString("exportScope", DataExportPolicy.PERSONAL)))
+        put("containsPersonalOnlyData", snapshot.optBoolean("containsPersonalOnlyData", true))
+        put("sanitizationAudit", snapshot.optJSONObject("sanitizationAudit") ?: JSONObject())
     }
 
     private fun writeBackup(output: OutputStream, payload: ByteArray, manifest: JSONObject, passphrase: CharArray?) {
