@@ -4,7 +4,6 @@ import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.intelligence.DeviceIntelligence
 import com.syna.assistant.intelligence.RoutineEngine
 import com.syna.assistant.memory.CentralMemory
-import com.syna.assistant.memory.RetrievalEvidencePolicy
 import org.json.JSONArray
 
 /**
@@ -25,11 +24,18 @@ class PromptBuilder(
         val net = snap.optJSONObject("network")
         // Query-relevant local facts and Drive fallback are already retrieved once by
         // AutomaticMemoryRetriever and injected as evidence-tagged retrievedContext.
-        // PromptBuilder contributes only bounded, evidence-tagged continuity records
-        // plus open conflicts, avoiding duplicate raw query-fact injection.
-        val coreFacts = memory.searchFacts("", 32)
-        val memoryLines = mergeUniqueFacts(JSONArray(), coreFacts, maxFacts = if (retrievedContext.isNotBlank()) 10 else 14)
-        val conflicts = memory.openConflictsForQuery(userQuery, 3)
+        // Ordinary chat does not pay for another full memory/conflict scan here;
+        // continuity facts are loaded only for explicit profile/preference turns
+        // and filtered to query-relevant, evidence-tagged records.
+        val includeContinuity = PromptContinuityPolicy.needsContinuity(userQuery)
+        val needFallbackFacts = includeContinuity && (
+            retrievedContext.isBlank() || PromptContinuityPolicy.isBroadMemoryQuery(userQuery)
+        )
+        val memoryLines = if (needFallbackFacts) {
+            val coreFacts = memory.searchFacts("", 12)
+            PromptContinuityPolicy.selectLines(userQuery, coreFacts, retrievedContext.isNotBlank())
+        } else emptyList()
+        val conflicts = if (includeContinuity) memory.openConflictsForQuery(userQuery, 3) else JSONArray()
 
         return buildString {
             appendLine("You are SYNA 3.2, a sharp, natural, personal AI assistant running on ${userName}'s Android phone.")
@@ -84,46 +90,5 @@ class PromptBuilder(
                 appendLine(retrievedContext.take(4_200))
             }
         }
-    }
-
-    private fun mergeUniqueFacts(a: JSONArray, b: JSONArray, maxFacts: Int = 16): List<String> {
-        val seen = linkedSetOf<String>()
-        val continuity = mutableListOf<String>()
-        val other = mutableListOf<String>()
-        fun collect(arr: JSONArray) {
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val key = obj.optString("key")
-                val value = obj.optString("value")
-                val cat = obj.optString("category")
-                val sourceType = obj.optString("sourceType", "legacy_unknown")
-                val confidence = obj.optDouble("confidence", 0.5)
-                val verification = obj.optString("verificationStatus", "unknown")
-                val type = obj.optString("memoryType", "semantic")
-                if (key.isBlank() || value.isBlank()) continue
-                val authoritative = sourceType in setOf("explicit_user", "explicit_correction", "user_supplied", "user_verified", "user_approved_ai", "user_approved_cloud")
-                val evidence = if (!authoritative || verification == "unverified" || confidence < 0.8) {
-                    " (unverified provenance=$sourceType, verification=$verification, confidence=${"%.2f".format(confidence)})"
-                } else " (source=$sourceType, confidence=${"%.2f".format(confidence)})"
-                val evidenceTags = obj.optJSONArray("evidenceTags")?.let { arr -> (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }.joinToString(",") }.orEmpty()
-                val tagText = if (evidenceTags.isBlank()) "structured" else evidenceTags.take(40)
-                val line = "[$type/$cat · priority=${obj.optInt("importance", 5)} · evidence=$tagText] $key: $value$evidence".take(420)
-                if (seen.add(line)) {
-                    if (RetrievalEvidencePolicy.isContinuityFact(cat, key, type)) continuity += line else other += line
-                }
-            }
-        }
-        collect(a)
-        collect(b)
-        val ordered = continuity + other
-        val selected = mutableListOf<String>()
-        var used = 0
-        for (fact in ordered) {
-            if (used + fact.length > 3_600) break
-            selected += fact
-            used += fact.length
-            if (selected.size >= maxFacts) break
-        }
-        return selected
     }
 }

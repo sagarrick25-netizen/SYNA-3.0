@@ -24,11 +24,13 @@ sealed class WeatherIntent {
  */
 object WeatherIntentParser {
 
-    private val weatherWord = Regex("(?i)\\b(?:weather|temperature|forecast|mausam|मौसम|तापमान)\\b")
+    private val weatherWord = Regex(
+        "(?i)(?<![\\p{L}\\p{M}\\p{N}_])(?:weather|temperature|forecast|mausam|मौसम|तापमान)(?![\\p{L}\\p{M}\\p{N}_])"
+    )
 
     /** A cue that the utterance asks for weather rather than mentioning it. */
     private val requestCue = Regex(
-        "(?i)(?:^|\\b)(?:(?:what(?:'s| is)?|how(?:'s| is)?|check|get|want|need|batao|kaisa|kaisi)\\b|" +
+        "(?i)(?:^|(?<![\\p{L}\\p{M}\\p{N}_]))(?:(?:what(?:'s| is)?|how(?:'s| is)?|check|get|want|need|batao|kaisa|kaisi)(?![\\p{L}\\p{M}\\p{N}_])|" +
             "tell\\s+me|show\\s+me|give\\s+me|bata\\s+do|kya\\s+hai|कैसा|कैसी|क्या\\s*है)"
     )
 
@@ -49,7 +51,7 @@ object WeatherIntentParser {
     )
 
     private val weatherPrepositionCue = Regex(
-        "(?i)\\b(?:weather|temperature|forecast|mausam|मौसम|तापमान)\\s+(?:in|at|of|for)\\b"
+        "(?i)(?<![\\p{L}\\p{M}\\p{N}_])(?:weather|temperature|forecast|mausam|मौसम|तापमान)\\s+(?:in|at|of|for)(?![\\p{L}\\p{M}\\p{N}_])"
     )
 
     private val bareWeather = Regex(

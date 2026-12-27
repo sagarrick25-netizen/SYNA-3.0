@@ -12,9 +12,11 @@ import android.os.Debug
 import android.webkit.WebView
 import com.syna.assistant.brain.AIProviderRouter
 import com.syna.assistant.brain.CognitiveBrain
+import com.syna.assistant.brain.GreetingFastPath
 import com.syna.assistant.control.PhoneController
 import com.syna.assistant.control.SynaAccessibilityService
 import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.diagnostics.RequestLatencyTrace
 import com.syna.assistant.diagnostics.UpdateHistoryManager
 import com.syna.assistant.intelligence.DeviceIntelligence
 import com.syna.assistant.intelligence.RecommendationEngine
@@ -34,6 +36,7 @@ import com.syna.assistant.memory.CloudArchiveService
 import com.syna.assistant.notifications.SynaNotificationListener
 import com.syna.assistant.security.ActionApprovalManager
 import com.syna.assistant.security.PrivacyController
+import com.syna.assistant.voice.StreamingSpeechBuffer
 import com.syna.assistant.voice.VoiceEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -212,6 +215,30 @@ class WebAppBridge(
     fun sendVoiceMessage(text: String, requestId: String): String =
         submitMessage(text, requestId.take(80).ifBlank { java.util.UUID.randomUUID().toString() }, true)
 
+    /**
+     * Accepts only a sanitized request id and bounded monotonic DOM update duration.
+     * No user text, response text or DOM content can enter diagnostics through this API.
+     */
+    @JavascriptInterface
+    fun reportUiRenderTiming(requestId: String, durationMs: Double): String {
+        val safeId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
+        val safeMs = durationMs.takeIf { it.isFinite() && it >= 0.0 }
+            ?.coerceAtMost(60_000.0)?.toLong()
+            ?: return JSONObject().put("ok", false).toString()
+        diagnostics.recordEvent(
+            category = "PERFORMANCE",
+            severity = "INFO",
+            component = "RequestLatency",
+            eventType = "UiRenderTiming",
+            message = "DOM response update measured with monotonic client timer",
+            metadata = JSONObject().put("uiRenderMs", safeMs).toString(),
+            sessionId = safeId,
+            correlationId = safeId,
+            outcome = "rendered"
+        )
+        return JSONObject().put("ok", true).toString()
+    }
+
     private fun submitMessage(text: String, requestId: String, isVoice: Boolean): String {
         val clean = text.trim()
         if (clean.isEmpty()) {
@@ -227,15 +254,53 @@ class WebAppBridge(
         }
         if (isVoice) voiceRequestIds.add(requestId)
         val job = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val latencyTrace = RequestLatencyTrace(requestId, diagnostics)
+            latencyTrace.recordFlag("voiceRequest", isVoice)
+            var latencyOutcome = "completed"
             val streamPending = StringBuilder()
             var lastStreamEmit = System.nanoTime()
             var voiceSpeechRequested = false
+            var speechBuffer: StreamingSpeechBuffer? = null
+            var speechStreamToken = 0L
+            var speechStreamStarted = false
+            var speechStreamUnavailable = false
+            var speechStreamingUsed = false
             fun flushStream() {
                 if (streamPending.isEmpty()) return
                 val delta = streamPending.toString()
                 streamPending.setLength(0)
                 lastStreamEmit = System.nanoTime()
                 emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "delta").put("text", delta).toString())
+            }
+            fun emitSpeechChunk(chunk: String) {
+                if (chunk.isBlank() || speechStreamUnavailable) return
+                if (!speechStreamStarted) {
+                    if (speechStreamToken == 0L) speechStreamToken = voice.newSpeechStreamToken()
+                    if (voice.beginSpeechStream(speechStreamToken, requestId, chunk)) {
+                        speechStreamStarted = true
+                        speechStreamingUsed = true
+                        voiceSpeechRequested = true
+                    } else {
+                        speechStreamUnavailable = true
+                        speechStreamToken = 0L
+                    }
+                } else {
+                    voice.appendSpeechStreamChunk(speechStreamToken, chunk)
+                }
+            }
+            fun resetSpeechStreaming() {
+                speechBuffer?.reset()
+                if (speechStreamStarted && speechStreamToken > 0L) voice.resetSpeechStream(speechStreamToken)
+                speechStreamStarted = false
+                speechStreamToken = 0L
+                speechStreamUnavailable = false
+            }
+            fun abortSpeechStreaming() {
+                if (speechStreamStarted && speechStreamToken > 0L) voice.abortSpeechStream(speechStreamToken)
+                speechStreamStarted = false
+                speechStreamToken = 0L
+                speechStreamUnavailable = true
+                speechBuffer?.reset()
             }
             try {
                 // /private ... commands are always handled locally. They are never sent
@@ -301,6 +366,8 @@ class WebAppBridge(
                     val privateHistory = manager.privateChatHistory(12)
                     val archiveContext = buildPrivateArchiveContext(clean, manager)
                     manager.appendPrivateChat("user", clean)
+                    val privateStartedNanos = System.nanoTime()
+                    var privateFirstDeltaRecorded = false
                     val privateResult = brain.processPrivateUserMessage(
                         userText = clean,
                         privateHistory = privateHistory,
@@ -310,14 +377,20 @@ class WebAppBridge(
                         },
                         requestId = requestId,
                         onTextDelta = { delta ->
+                            if (!privateFirstDeltaRecorded) {
+                                privateFirstDeltaRecorded = true
+                                latencyTrace.addDuration("firstTokenMs", System.nanoTime() - privateStartedNanos)
+                            }
                             streamPending.append(delta)
                             if (System.nanoTime() - lastStreamEmit >= 40_000_000L) flushStream()
                         },
                         onStreamReset = {
                             flushStream()
                             emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "reset").toString())
-                        }
+                        },
+                        latencyTrace = latencyTrace
                     )
+                    latencyTrace.addDuration("fullGenerationMs", System.nanoTime() - privateStartedNanos)
                     currentCoroutineContext().ensureActive()
                     if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
                     privateResult.onSuccess { reply ->
@@ -329,12 +402,14 @@ class WebAppBridge(
                     }.onFailure { error ->
                         flushStream()
                         if (requestStates.isCancelled(requestId) || isCancellation(error)) {
+                            latencyOutcome = "cancelled"
                             diagnostics.recordEvent(
                                 "EVENT", "INFO", "WebAppBridge", "RequestCancelled",
                                 "Cancelled private request produced no reply or error bubble",
                                 sessionId = requestId, correlationId = requestId, outcome = "cancelled"
                             )
                         } else {
+                            latencyOutcome = "failed"
                             val friendly = userFacingProviderError(error)
                             if (archiveContext.isNotBlank() && privateMode?.isActive() == true) {
                                 val localReply = "The AI provider is unavailable right now ($friendly). Private Mode stayed local; matching non-secret private archive excerpts:\n$archiveContext"
@@ -348,6 +423,25 @@ class WebAppBridge(
                         }
                     }
                     // Keep private answers on screen only; do not read personal vault content aloud.
+                    return@launch
+                }
+                // Instant local greeting fast path: placed after /private, expiry,
+                // sensitive storage and Private Mode branches so those behaviors stay
+                // untouched. Simple social phrases never run memory retrieval, Drive
+                // lookup, indexing, learning or a provider call.
+                val greetingStartedNanos = System.nanoTime()
+                val greetingKind = GreetingFastPath.match(clean)
+                latencyTrace.addDuration("intentClassificationMs", System.nanoTime() - greetingStartedNanos)
+                if (greetingKind != null) {
+                    latencyTrace.recordFlag("greetingFastPath", true)
+                    val reply = GreetingFastPath.reply(greetingKind, settings.userName)
+                    brain.clearPendingWeather(requestId)
+                    memoryManager.central.appendMessage("user", clean)
+                    memoryManager.central.appendMessage("assistant", reply)
+                    currentCoroutineContext().ensureActive()
+                    if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
+                    emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).toString())
+                    if (isVoice) { voice.speak(reply, requestId); voiceSpeechRequested = true } else voice.speak(reply)
                     return@launch
                 }
                 // Feedback query linkage is normal-chat-only; Private Mode, sensitive
@@ -365,7 +459,7 @@ class WebAppBridge(
                 }
                 // Automatic retrieval cascade: local permanent memory -> local index/cache -> verified Drive fallback.
                 val retrieved = try {
-                    automaticRetriever.retrieve(clean, requestId)
+                    automaticRetriever.retrieve(clean, requestId, latencyTrace)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Throwable) {
@@ -379,17 +473,28 @@ class WebAppBridge(
                 }
                 currentCoroutineContext().ensureActive()
                 if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
+                speechBuffer = StreamingSpeechBuffer()
+                val normalStartedNanos = System.nanoTime()
+                var normalFirstDeltaRecorded = false
                 val result = brain.processUserMessage(clean, onStatus = { status ->
                     emitEvent("onBrainStatus", JSONObject().put("requestId", requestId).put("status", status).toString())
                 }, requestId = requestId, onRequestPolicy = { continueWhileBackgrounded ->
                     if (continueWhileBackgrounded) backgroundAutomationRequests.add(requestId)
                 }, onTextDelta = { delta ->
+                    if (!normalFirstDeltaRecorded) {
+                        normalFirstDeltaRecorded = true
+                        latencyTrace.addDuration("firstTokenMs", System.nanoTime() - normalStartedNanos)
+                    }
                     streamPending.append(delta)
                     if (System.nanoTime() - lastStreamEmit >= 40_000_000L) flushStream()
+                    val chunks = speechBuffer?.append(delta).orEmpty()
+                    for (chunk in chunks) emitSpeechChunk(chunk)
                 }, onStreamReset = {
                     flushStream()
                     emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "reset").toString())
-                }, retrievedContext = retrieved.promptContext)
+                    resetSpeechStreaming()
+                }, retrievedContext = retrieved.promptContext, latencyTrace = latencyTrace)
+                latencyTrace.addDuration("fullGenerationMs", System.nanoTime() - normalStartedNanos)
                 currentCoroutineContext().ensureActive()
                 if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
                 result.onSuccess { reply ->
@@ -397,7 +502,16 @@ class WebAppBridge(
                     val safeReply = if (reply.isBlank() || reply.equals("null", true))
                         "SYNA could not generate a response. Please try again." else reply
                     emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", safeReply).toString())
-                    if (isVoice) { voice.speak(safeReply, requestId); voiceSpeechRequested = true } else voice.speak(safeReply)
+                    if (speechStreamStarted && speechStreamToken > 0L) {
+                        val tail = speechBuffer?.finish(safeReply).orEmpty()
+                        voice.finishSpeechStream(speechStreamToken, tail)
+                        voiceSpeechRequested = true
+                    } else {
+                        speechBuffer?.reset()
+                        if (!speechStreamUnavailable) {
+                            if (isVoice) { voice.speak(safeReply, requestId); voiceSpeechRequested = true } else voice.speak(safeReply)
+                        }
+                    }
                     val route = brain.consumeSuccessfulRoute(requestId)
                     // User facts and provider responses enter one attributed, review-only
                     // pipeline after the visible answer; no generated claim is auto-approved.
@@ -426,13 +540,17 @@ class WebAppBridge(
                     }
                 }.onFailure { error ->
                     flushStream()
+                    abortSpeechStreaming()
                     if (requestStates.isCancelled(requestId) || isCancellation(error)) {
+                        latencyOutcome = "cancelled"
+                        if (isVoice) voice.cancelRequest(requestId)
                         diagnostics.recordEvent(
                             "EVENT", "INFO", "WebAppBridge", "RequestCancelled",
                             "Cancelled request produced no reply or error bubble",
                             sessionId = requestId, correlationId = requestId, outcome = "cancelled"
                         )
                     } else {
+                        latencyOutcome = "failed"
                         val friendly = userFacingProviderError(error)
                         emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
                         if (isVoice) voice.onCommandPipelineFailure(friendly, requestId)
@@ -440,9 +558,14 @@ class WebAppBridge(
                     }
                 }
             } catch (cancelled: CancellationException) {
+                latencyOutcome = "cancelled"
+                abortSpeechStreaming()
+                if (isVoice) voice.cancelRequest(requestId)
                 throw cancelled
             } catch (error: Throwable) {
                 flushStream()
+                abortSpeechStreaming()
+                latencyOutcome = "failed"
                 if (!requestStates.isCancelled(requestId) && !isCancellation(error)) {
                     val friendly = userFacingProviderError(error)
                     emitEvent("onBrainError", JSONObject().put("requestId", requestId).put("message", friendly).toString())
@@ -450,6 +573,8 @@ class WebAppBridge(
                     recordRequestFailure(error, requestId)
                 }
             } finally {
+                latencyTrace.recordFlag("streamingSpeech", speechStreamingUsed)
+                latencyTrace.finish(latencyOutcome)
                 router.clearCancellation(requestId)
                 requestStates.finish(requestId)
                 activeRequests.remove(requestId)

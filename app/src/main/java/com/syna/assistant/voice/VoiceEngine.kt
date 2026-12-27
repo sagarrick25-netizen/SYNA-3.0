@@ -40,18 +40,21 @@ class VoiceEngine(
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private val ttsInitStartedNanos = System.nanoTime()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             mainHandler.post {
-                if (activeTtsUtteranceId != null) {
-                    activeTtsUtteranceId = null
+                if (activeTtsUtteranceId != null || activeSpeechStream != null) {
+                    val interruptedRequestId = activeSpeechStream?.requestId.orEmpty()
+                    clearActiveSpeechState()
                     runCatching { tts?.stop() }
                     ttsFailureCount.incrementAndGet()
                     lastVoiceError = "Speech interrupted by audio focus loss"
                     diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.audioFocus")
-                    requestGate.activeId()?.let(requestGate::finish)
+                    if (interruptedRequestId.isNotBlank()) requestGate.finish(interruptedRequestId)
+                    else requestGate.activeId()?.let(requestGate::finish)
                     commandSessionActive.set(false)
                     abandonAudioFocus()
                     transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
@@ -197,6 +200,24 @@ class VoiceEngine(
     private val commandSessionActive = AtomicBoolean(false)
     private val ttsGeneration = java.util.concurrent.atomic.AtomicLong(0)
     @Volatile private var activeTtsUtteranceId: String? = null
+    // Streaming TTS state. All mutable collections are only touched on the main Handler.
+    private data class SpeechStreamState(
+        val token: Long,
+        val requestId: String,
+        val utteranceIds: LinkedHashSet<String> = linkedSetOf(),
+        var finalized: Boolean = false,
+        var enqueuedCount: Int = 0,
+        var firstUtteranceId: String? = null,
+        val startedAtMs: Long = System.currentTimeMillis()
+    )
+    private val speechStreamCounter = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var activeSpeechStreamToken: Long = 0L
+    @Volatile private var activeSpeechRequestId: String = ""
+    private var activeSpeechStream: SpeechStreamState? = null
+    private val pendingUtteranceIds = linkedSetOf<String>()
+    private val utteranceStartNanos = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private var firstUtteranceOfSession: String? = null
+    private var streamWatchdog: Runnable? = null
     private val wakeUnavailableNoticeShown = AtomicBoolean(false)
 
     @Volatile private var activeCommandSession: Long? = null
@@ -217,38 +238,29 @@ class VoiceEngine(
         tts = TextToSpeech(context.applicationContext) { status ->
             ttsReady = (status == TextToSpeech.SUCCESS)
             if (ttsReady) {
+                val initMs = ((System.nanoTime() - ttsInitStartedNanos).coerceAtLeast(0L)) / 1_000_000L
+                diagnostics?.recordEvent(
+                    category = "PERFORMANCE",
+                    severity = "INFO",
+                    component = "VoiceEngine",
+                    eventType = "TTSInitialized",
+                    message = "Text-to-speech engine initialized",
+                    metadata = org.json.JSONObject().put("ttsInitMs", initMs).toString(),
+                    outcome = "success"
+                )
                 tts?.language = Locale.forLanguageTag(settings.voiceLanguage)
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) = Unit
+                    override fun onStart(utteranceId: String?) {
+                        if (utteranceId == null) return
+                        mainHandler.post { reportFirstUtteranceStartOnMain(utteranceId) }
+                    }
                     override fun onDone(utteranceId: String?) {
-                        if (utteranceId != null && utteranceId == activeTtsUtteranceId) mainHandler.post {
-                            if (utteranceId != activeTtsUtteranceId) return@post
-                            activeTtsUtteranceId = null
-                            ttsSuccessCount.incrementAndGet()
-                            lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
-                            diagnostics?.recordEvent("EVENT", "INFO", "VoiceEngine", "TTSCompleted", "Speech playback completed",
-                                metadata = org.json.JSONObject().put("latencyMs", lastTtsLatencyMs).toString(), outcome = "success")
-                            if (commandSessionActive.getAndSet(false)) {
-                                transitionTo(WakeWordState.RETURNING_TO_WAKE)
-                                transitionTo(WakeWordState.DISABLED)
-                            }
-                            requestGate.activeId()?.let(requestGate::finish)
-                            abandonAudioFocus()
-                        }
+                        if (utteranceId == null) return
+                        mainHandler.post { handleUtteranceDoneOnMain(utteranceId) }
                     }
                     override fun onError(utteranceId: String?) {
-                        if (utteranceId != null && utteranceId == activeTtsUtteranceId) mainHandler.post {
-                            if (utteranceId != activeTtsUtteranceId) return@post
-                            activeTtsUtteranceId = null
-                            ttsFailureCount.incrementAndGet()
-                            lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
-                            lastVoiceError = "Text-to-speech playback failed"
-                            diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.onUtteranceError")
-                            commandSessionActive.set(false)
-                            requestGate.activeId()?.let(requestGate::finish)
-                            abandonAudioFocus()
-                            transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
-                        }
+                        if (utteranceId == null) return
+                        mainHandler.post { handleUtteranceErrorOnMain(utteranceId) }
                     }
                 })
             } else {
@@ -334,7 +346,7 @@ class VoiceEngine(
                 return@post
             }
             tts?.stop()
-            activeTtsUtteranceId = null
+            clearActiveSpeechState()
             runCatching { recognizer?.cancel() }
             recognizer?.destroy()
             val createdRecognizer = try {
@@ -494,13 +506,16 @@ class VoiceEngine(
     }
 
     fun cancelRequest(requestId: String) {
-        if (!requestGate.finish(requestId)) return
+        val gateFinished = requestGate.finish(requestId)
+        val streamCancelled = requestId.isNotBlank() && activeSpeechRequestId == requestId
+        if (!gateFinished && !streamCancelled) return
         commandSessionActive.set(false)
-        lastVoiceError = "Voice request cancelled"
-        diagnostics?.recordEvent("EVENT", "WARNING", "VoiceEngine", "VoiceRequestCancelled", lastVoiceError,
+        lastVoiceError = if (streamCancelled) "Streaming speech cancelled" else "Voice request cancelled"
+        diagnostics?.recordEvent("EVENT", "WARNING", "VoiceEngine",
+            if (streamCancelled) "TTSStreamCancelled" else "VoiceRequestCancelled", lastVoiceError,
             sessionId = requestId, correlationId = requestId, outcome = "cancelled")
         mainHandler.post {
-            activeTtsUtteranceId = null
+            clearActiveSpeechState()
             runCatching { tts?.stop() }
             abandonAudioFocus()
             // Cancellation is not an error: return to idle without adding an error bubble.
@@ -534,7 +549,7 @@ class VoiceEngine(
                 runCatching { recognizer?.destroy() }
                 recognizer = null
                 commandSessionActive.set(false)
-                activeTtsUtteranceId = null
+                clearActiveSpeechState()
                 requestGate.clear()
                 runCatching { tts?.stop() }
                 transitionTo(WakeWordState.STOPPED, "Activity left foreground")
@@ -563,6 +578,9 @@ class VoiceEngine(
             if (!hostForeground || (requestId.isNotBlank() && !requestGate.isCurrent(requestId))) return@post
             if (ttsReady) {
                 try {
+                    val replacingActiveSpeech = activeTtsUtteranceId != null || activeSpeechStream != null
+                    clearActiveSpeechState()
+                    if (replacingActiveSpeech) runCatching { tts?.stop() }
                     if (!requestAudioFocus()) {
                         ttsFailureCount.incrementAndGet()
                         lastVoiceError = "Audio focus unavailable for speech"
@@ -580,10 +598,16 @@ class VoiceEngine(
                         commandSessionActive.set(true)
                         val utteranceId = "syna_tts_${ttsGeneration.incrementAndGet()}"
                         activeTtsUtteranceId = utteranceId
+                        pendingUtteranceIds.add(utteranceId)
+                        utteranceStartNanos[utteranceId] = System.nanoTime()
+                        firstUtteranceOfSession = utteranceId
                         ttsStartedAtMs = System.currentTimeMillis()
                         mainHandler.postDelayed({
                             if (activeTtsUtteranceId == utteranceId) {
                                 activeTtsUtteranceId = null
+                                pendingUtteranceIds.remove(utteranceId)
+                                utteranceStartNanos.remove(utteranceId)
+                                if (firstUtteranceOfSession == utteranceId) firstUtteranceOfSession = null
                                 runCatching { tts?.stop() }
                                 ttsFailureCount.incrementAndGet()
                                 lastVoiceError = "Text-to-speech playback timed out"
@@ -598,6 +622,9 @@ class VoiceEngine(
                         val result = tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                         if (result != TextToSpeech.SUCCESS) {
                             activeTtsUtteranceId = null
+                            pendingUtteranceIds.remove(utteranceId)
+                            utteranceStartNanos.remove(utteranceId)
+                            if (firstUtteranceOfSession == utteranceId) firstUtteranceOfSession = null
                             ttsFailureCount.incrementAndGet()
                             lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
                             lastVoiceError = "Text-to-speech request rejected"
@@ -619,7 +646,7 @@ class VoiceEngine(
                     }
                 } catch (e: Exception) {
                     diagnostics?.recordThrowable("TTS", e, "VoiceEngine.speak")
-                    activeTtsUtteranceId = null
+                    clearActiveSpeechState()
                     // TTS failure must never crash the app — response is already shown in chat
                     commandSessionActive.set(false)
                     if (requestId.isNotBlank()) requestGate.finish(requestId)
@@ -642,11 +669,302 @@ class VoiceEngine(
         }
     }
 
+    /** Allocates a stream identity for incremental sentence/chunk speech. */
+    fun newSpeechStreamToken(): Long = speechStreamCounter.incrementAndGet()
+
+    /**
+     * Starts speaking the first chunk of a streamed response using QUEUE_FLUSH.
+     * Returns false when speech output is disabled, not foreground, or another
+     * voice request owns the active gate. Subsequent chunks use [appendSpeechStreamChunk].
+     */
+    fun beginSpeechStream(token: Long, requestId: String, firstChunk: String): Boolean {
+        if (token <= 0L || firstChunk.isBlank()) return false
+        if (!canStreamFor(requestId)) return false
+        if (!hostForeground) {
+            if (requestId.isNotBlank() && requestGate.isCurrent(requestId)) requestGate.finish(requestId)
+            return false
+        }
+        if (!settings.autoSpeak) {
+            if (requestId.isNotBlank() && requestGate.isCurrent(requestId)) requestGate.finish(requestId)
+            if (commandSessionActive.getAndSet(false)) {
+                mainHandler.postDelayed({
+                    transitionTo(WakeWordState.DISABLED, "autoSpeak disabled")
+                }, 500)
+            }
+            return false
+        }
+        mainHandler.post {
+            val replacingActiveSpeech = activeTtsUtteranceId != null || activeSpeechStream != null
+            clearActiveSpeechState()
+            if (replacingActiveSpeech) runCatching { tts?.stop() }
+            val stream = SpeechStreamState(token = token, requestId = requestId)
+            activeSpeechStream = stream
+            activeSpeechStreamToken = token
+            activeSpeechRequestId = requestId
+            enqueueStreamChunkOnMain(stream, firstChunk, isFinal = false)
+        }
+        return true
+    }
+
+    /** Appends a complete, ordered speech chunk using QUEUE_ADD. */
+    fun appendSpeechStreamChunk(token: Long, chunk: String) {
+        if (token <= 0L || chunk.isBlank()) return
+        mainHandler.post {
+            val stream = activeSpeechStream ?: return@post
+            if (stream.token != token) return@post
+            enqueueStreamChunkOnMain(stream, chunk, isFinal = false)
+        }
+    }
+
+    /** Marks the stream complete, optionally enqueuing the remaining tail as the final chunk. */
+    fun finishSpeechStream(token: Long, finalTail: String = "") {
+        mainHandler.post {
+            val stream = activeSpeechStream ?: return@post
+            if (stream.token != token) return@post
+            if (finalTail.isNotBlank()) {
+                enqueueStreamChunkOnMain(stream, finalTail, isFinal = true)
+            } else {
+                stream.finalized = true
+                maybeCompleteStreamOnMain(stream)
+            }
+        }
+    }
+
+    /** Drops queued speech for a replaced/reset stream without finishing its request gate. */
+    fun resetSpeechStream(token: Long) {
+        mainHandler.post {
+            val stream = activeSpeechStream ?: return@post
+            if (stream.token != token) return@post
+            clearActiveSpeechState()
+            runCatching { tts?.stop() }
+            abandonAudioFocus()
+            if (commandSessionActive.get()) {
+                transitionTo(WakeWordState.COMMAND_PROCESSING, "speech reset for replacement response")
+            }
+        }
+    }
+
+    /** Stops an active speech stream after a failed/cancelled response without raising an error bubble. */
+    fun abortSpeechStream(token: Long) {
+        mainHandler.post {
+            val stream = activeSpeechStream ?: return@post
+            if (stream.token != token) return@post
+            clearActiveSpeechState()
+            runCatching { tts?.stop() }
+            abandonAudioFocus()
+            if (commandSessionActive.getAndSet(false)) {
+                transitionTo(WakeWordState.DISABLED, "speech aborted")
+            }
+        }
+    }
+
+    private fun canStreamFor(requestId: String): Boolean {
+        if (requestId.isBlank()) return true
+        val activeGate = requestGate.activeId() ?: return true
+        return activeGate == requestId && requestGate.isCurrent(requestId)
+    }
+
+    private fun enqueueStreamChunkOnMain(stream: SpeechStreamState, chunk: String, isFinal: Boolean) {
+        if (activeSpeechStream !== stream) return
+        if (!hostForeground) {
+            failSpeechStreamOnMain(stream, "Text-to-speech playback interrupted", "VoiceEngine.streamForeground", "Speech interrupted by leaving foreground")
+            return
+        }
+        if (!ttsReady) {
+            failSpeechStreamOnMain(stream, "TextToSpeech not ready; response shown in chat without speech", "VoiceEngine.stream", "TTS not ready")
+            return
+        }
+        try {
+            if (!ensureAudioFocusForStream(stream)) return
+            val speechText = prepareSpeechText(chunk)
+            if (speechText.isBlank()) {
+                if (isFinal) {
+                    stream.finalized = true
+                    maybeCompleteStreamOnMain(stream)
+                }
+                return
+            }
+            if (stream.enqueuedCount == 0) {
+                transitionTo(WakeWordState.SPEAKING, "speaking streamed AI response")
+                tts?.language = resolveSpeechLocale(chunk)
+            }
+            commandSessionActive.set(true)
+            val utteranceId = "syna_tts_${ttsGeneration.incrementAndGet()}"
+            if (stream.firstUtteranceId == null) {
+                stream.firstUtteranceId = utteranceId
+                firstUtteranceOfSession = utteranceId
+            }
+            stream.utteranceIds.add(utteranceId)
+            pendingUtteranceIds.add(utteranceId)
+            activeTtsUtteranceId = utteranceId
+            utteranceStartNanos[utteranceId] = System.nanoTime()
+            ttsStartedAtMs = System.currentTimeMillis()
+            val mode = if (stream.enqueuedCount == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val result = tts?.speak(speechText, mode, null, utteranceId)
+            if (result != TextToSpeech.SUCCESS) {
+                stream.utteranceIds.remove(utteranceId)
+                pendingUtteranceIds.remove(utteranceId)
+                utteranceStartNanos.remove(utteranceId)
+                if (stream.utteranceIds.isEmpty()) activeTtsUtteranceId = null
+                failSpeechStreamOnMain(stream, "Text-to-speech request rejected", "VoiceEngine.speakChunk", "TTS rejected")
+                return
+            }
+            stream.enqueuedCount += 1
+            if (isFinal) stream.finalized = true
+            scheduleStreamWatchdog(stream)
+            if (isFinal) maybeCompleteStreamOnMain(stream)
+        } catch (e: Exception) {
+            diagnostics?.recordThrowable("TTS", e, "VoiceEngine.speakChunk")
+            failSpeechStreamOnMain(stream, "Text-to-speech failed", "VoiceEngine.speakChunk", "TTS exception")
+        }
+    }
+
+    private fun ensureAudioFocusForStream(stream: SpeechStreamState): Boolean {
+        if (audioFocusRequest != null) return true
+        if (requestAudioFocus()) return true
+        ttsFailureCount.incrementAndGet()
+        failSpeechStreamOnMain(stream, "Audio focus unavailable for speech", "VoiceEngine.audioFocus", "Audio focus unavailable")
+        return false
+    }
+
+    private fun failSpeechStreamOnMain(stream: SpeechStreamState, message: String, source: String, stateDetail: String) {
+        if (activeSpeechStream !== stream) return
+        clearActiveSpeechState()
+        runCatching { tts?.stop() }
+        ttsFailureCount.incrementAndGet()
+        lastTtsLatencyMs = System.currentTimeMillis() - stream.startedAtMs
+        lastVoiceError = message
+        diagnostics?.recordError("TTS", message, source,
+            sessionId = stream.requestId, correlationId = stream.requestId)
+        commandSessionActive.set(false)
+        if (stream.requestId.isNotBlank()) requestGate.finish(stream.requestId)
+        else requestGate.activeId()?.let(requestGate::finish)
+        abandonAudioFocus()
+        transitionTo(WakeWordState.ERROR_RECOVERY, stateDetail)
+    }
+
+    private fun scheduleStreamWatchdog(stream: SpeechStreamState) {
+        streamWatchdog?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            if (activeSpeechStream?.token != stream.token) return@Runnable
+            failSpeechStreamOnMain(stream, "Text-to-speech playback timed out", "VoiceEngine.watchdog", "Speech playback timed out")
+        }
+        streamWatchdog = runnable
+        mainHandler.postDelayed(runnable, 180_000L)
+    }
+
+    private fun maybeCompleteStreamOnMain(stream: SpeechStreamState) {
+        if (activeSpeechStream !== stream) return
+        if (!stream.finalized || stream.utteranceIds.isNotEmpty()) return
+        clearActiveSpeechState()
+        ttsSuccessCount.incrementAndGet()
+        lastTtsLatencyMs = System.currentTimeMillis() - stream.startedAtMs
+        diagnostics?.recordEvent("EVENT", "INFO", "VoiceEngine", "TTSCompleted", "Speech playback completed",
+            metadata = org.json.JSONObject()
+                .put("latencyMs", lastTtsLatencyMs)
+                .put("utterances", stream.enqueuedCount)
+                .put("streamed", true).toString(),
+            sessionId = stream.requestId, correlationId = stream.requestId, outcome = "success")
+        if (commandSessionActive.getAndSet(false)) {
+            transitionTo(WakeWordState.RETURNING_TO_WAKE)
+            transitionTo(WakeWordState.DISABLED)
+        }
+        if (stream.requestId.isNotBlank()) requestGate.finish(stream.requestId)
+        else requestGate.activeId()?.let(requestGate::finish)
+        abandonAudioFocus()
+    }
+
+    private fun handleUtteranceDoneOnMain(utteranceId: String) {
+        val stream = activeSpeechStream
+        if (stream != null && utteranceId in stream.utteranceIds) {
+            stream.utteranceIds.remove(utteranceId)
+            pendingUtteranceIds.remove(utteranceId)
+            utteranceStartNanos.remove(utteranceId)
+            activeTtsUtteranceId = stream.utteranceIds.lastOrNull()
+            maybeCompleteStreamOnMain(stream)
+            return
+        }
+        if (stream != null) return
+        if (utteranceId != activeTtsUtteranceId || utteranceId !in pendingUtteranceIds) return
+        pendingUtteranceIds.remove(utteranceId)
+        utteranceStartNanos.remove(utteranceId)
+        if (firstUtteranceOfSession == utteranceId) firstUtteranceOfSession = null
+        activeTtsUtteranceId = null
+        ttsSuccessCount.incrementAndGet()
+        lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
+        diagnostics?.recordEvent("EVENT", "INFO", "VoiceEngine", "TTSCompleted", "Speech playback completed",
+            metadata = org.json.JSONObject().put("latencyMs", lastTtsLatencyMs).toString(), outcome = "success")
+        if (commandSessionActive.getAndSet(false)) {
+            transitionTo(WakeWordState.RETURNING_TO_WAKE)
+            transitionTo(WakeWordState.DISABLED)
+        }
+        requestGate.activeId()?.let(requestGate::finish)
+        abandonAudioFocus()
+    }
+
+    private fun handleUtteranceErrorOnMain(utteranceId: String) {
+        val stream = activeSpeechStream
+        if (stream != null && utteranceId in stream.utteranceIds) {
+            failSpeechStreamOnMain(stream, "Text-to-speech playback failed", "VoiceEngine.onUtteranceError", "Text-to-speech playback failed")
+            return
+        }
+        if (stream != null) return
+        if (utteranceId != activeTtsUtteranceId || utteranceId !in pendingUtteranceIds) return
+        pendingUtteranceIds.remove(utteranceId)
+        utteranceStartNanos.remove(utteranceId)
+        if (firstUtteranceOfSession == utteranceId) firstUtteranceOfSession = null
+        activeTtsUtteranceId = null
+        ttsFailureCount.incrementAndGet()
+        lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
+        lastVoiceError = "Text-to-speech playback failed"
+        diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.onUtteranceError")
+        commandSessionActive.set(false)
+        requestGate.activeId()?.let(requestGate::finish)
+        abandonAudioFocus()
+        transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
+    }
+
+    private fun reportFirstUtteranceStartOnMain(utteranceId: String) {
+        val startedNanos = utteranceStartNanos[utteranceId] ?: return
+        if (firstUtteranceOfSession != utteranceId) return
+        val elapsedMs = ((System.nanoTime() - startedNanos).coerceAtLeast(0L)) / 1_000_000L
+        val requestId = activeSpeechStream?.requestId ?: activeSpeechRequestId
+        // onStart is the closest Android TTS callback available for audible onset;
+        // it measures speak dispatch to first synthesis/playback start.
+        diagnostics?.recordEvent(
+            category = "PERFORMANCE",
+            severity = "INFO",
+            component = "VoiceEngine",
+            eventType = "TTSPlaybackStarted",
+            message = "First speech utterance started after monotonic speech dispatch",
+            metadata = org.json.JSONObject()
+                .put("ttsFirstAudibleMs", elapsedMs)
+                .put("streamed", activeSpeechStream != null).toString(),
+            sessionId = requestId, correlationId = requestId, outcome = "started"
+        )
+    }
+
+    private fun clearActiveSpeechState() {
+        streamWatchdog?.let { mainHandler.removeCallbacks(it) }
+        streamWatchdog = null
+        activeSpeechStream = null
+        activeSpeechStreamToken = 0L
+        activeSpeechRequestId = ""
+        pendingUtteranceIds.clear()
+        activeTtsUtteranceId = null
+        utteranceStartNanos.clear()
+        firstUtteranceOfSession = null
+    }
+
     fun stopSpeaking() {
         requestGate.clear()
-        activeTtsUtteranceId = null
         commandSessionActive.set(false)
-        mainHandler.post { tts?.stop(); abandonAudioFocus(); transitionTo(WakeWordState.DISABLED, "speech stopped") }
+        mainHandler.post {
+            clearActiveSpeechState()
+            tts?.stop()
+            abandonAudioFocus()
+            transitionTo(WakeWordState.DISABLED, "speech stopped")
+        }
     }
 
     private fun requestAudioFocus(): Boolean {
@@ -779,6 +1097,7 @@ class VoiceEngine(
             recognizerReady = false
         mainHandler.post {
             stopWakeWordDetection()
+            clearActiveSpeechState()
             runCatching { recognizer?.destroy() }
             recognizer = null
             runCatching {

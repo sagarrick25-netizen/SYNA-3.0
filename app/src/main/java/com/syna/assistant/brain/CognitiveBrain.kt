@@ -2,6 +2,7 @@ package com.syna.assistant.brain
 
 import com.syna.assistant.bridge.SettingsStore
 import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.diagnostics.RequestLatencyTrace
 import com.syna.assistant.intelligence.WeatherService
 import com.syna.assistant.memory.CentralMemory
 import org.json.JSONArray
@@ -49,6 +50,23 @@ class CognitiveBrain(
 
     /** Returns and consumes the successful provider/model attribution for one request. */
     fun consumeSuccessfulRoute(requestId: String): Pair<String, String>? = completedRoutes.remove(requestId)
+
+    /**
+     * Clears a pending "which city?" weather follow-up when a local fast-path turn
+     * (such as a greeting) takes over, mirroring the normal weather abandonment rule.
+     */
+    fun clearPendingWeather(requestId: String = "") {
+        val cleared = synchronized(weatherLock) {
+            val pending = pendingWeatherLocation
+            pendingWeatherLocation = false
+            pending
+        }
+        if (cleared) diagnostics?.recordEvent(
+            "EVENT", "INFO", "Weather", "WeatherLocationPromptAbandoned",
+            "The pending weather location question was cleared by an unrelated message",
+            sessionId = requestId, correlationId = requestId, outcome = "cleared"
+        )
+    }
     // Weather pending context must survive between two separate user messages.
     // It is deliberately in-memory: it is short-lived conversational state, not
     // a durable memory fact.
@@ -63,7 +81,8 @@ class CognitiveBrain(
         onTextDelta: (String) -> Unit = {},
         onStreamReset: () -> Unit = {},
         onRequestPolicy: (continueWhileBackgrounded: Boolean) -> Unit = {},
-        retrievedContext: String = ""
+        retrievedContext: String = "",
+        latencyTrace: RequestLatencyTrace? = null
     ): Result<String> {
         val stableRequestId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
             .ifBlank { UUID.randomUUID().toString() }
@@ -133,6 +152,7 @@ class CognitiveBrain(
         val classificationStartedNanos = System.nanoTime()
         val complexity = classifyComplexity(effectiveUserText)
         var taskSpec = TaskClassifier.classify(effectiveUserText)
+        latencyTrace?.addDuration("intentClassificationMs", System.nanoTime() - classificationStartedNanos)
         diagnostics?.recordEvent("EVENT", "INFO", "TaskClassifier", "TaskClassified",
             "Request routed by local task classification",
             metadata = JSONObject().put("role", taskSpec.primaryRole.name)
@@ -185,7 +205,9 @@ class CognitiveBrain(
         // Approval time is user wait time, not provider latency budget.
         val metrics = RequestMetrics(complexity.requestBudgetMs)
 
+        val promptStartedNanos = System.nanoTime()
         val systemPrompt = promptBuilder.buildSystemPrompt(effectiveUserText, retrievedContext)
+        latencyTrace?.addDuration("promptConstructionMs", System.nanoTime() - promptStartedNanos)
         // Read prior turns before this request is persisted. The current utterance
         // is added in memory so it reaches the provider even if history storage is
         // full or the text is rejected by the secret filter.
@@ -196,12 +218,14 @@ class CognitiveBrain(
         var streamedOutputDelivered = false
         var toolExecutionStarted = false
         var escalationCount = 0
+        var providerSelectionRecorded = false
 
         try {
         routeTierLoop@ while (true) {
         val maxRounds = if (taskSpec.primaryRole == com.syna.assistant.config.ModelRole.TASK) {
             taskSpec.taskTier.maxRounds
         } else complexity.maxRounds
+        val providerSelectionStartedNanos = System.nanoTime()
         val normalTargets = router.resolveTargets(taskSpec).filter(router::isTargetEligible)
         val emergencyTargets = if (taskSpec.primaryRole in setOf(
                 com.syna.assistant.config.ModelRole.HEAVY,
@@ -209,6 +233,10 @@ class CognitiveBrain(
                 com.syna.assistant.config.ModelRole.LONG
             )) router.resolveEmergencyTargets(taskSpec) else emptyList()
         val targets = normalTargets + emergencyTargets
+        if (!providerSelectionRecorded) {
+            latencyTrace?.addDuration("providerSelectionMs", System.nanoTime() - providerSelectionStartedNanos)
+            providerSelectionRecorded = true
+        }
         if (targets.isEmpty()) {
             val explanation = router.explainNoEligibleRoute(taskSpec)
             lastError = AIProviderRouter.ProviderException(
@@ -456,7 +484,8 @@ class CognitiveBrain(
         onStatus: (String) -> Unit = {},
         requestId: String = UUID.randomUUID().toString(),
         onTextDelta: (String) -> Unit = {},
-        onStreamReset: () -> Unit = {}
+        onStreamReset: () -> Unit = {},
+        latencyTrace: RequestLatencyTrace? = null
     ): Result<String> {
         val stableRequestId = requestId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
             .ifBlank { UUID.randomUUID().toString() }
@@ -465,7 +494,9 @@ class CognitiveBrain(
                 AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", "local", requestId = stableRequestId
             ))
         }
+        val classificationStartedNanos = System.nanoTime()
         val classified = TaskClassifier.classify(userText, hasImage = false)
+        latencyTrace?.addDuration("intentClassificationMs", System.nanoTime() - classificationStartedNanos)
         // Private Mode is conversation-only: TASK/tool/vision routes are never selected.
         val taskSpec = classified.copy(
             primaryRole = if (classified.primaryRole == com.syna.assistant.config.ModelRole.TASK)
@@ -476,7 +507,9 @@ class CognitiveBrain(
             hasImagePayload = false,
             taskTier = TaskTier.NORMAL
         )
+        val providerSelectionStartedNanos = System.nanoTime()
         val targets = router.resolveTargets(taskSpec).filter(router::isTargetEligible)
+        latencyTrace?.addDuration("providerSelectionMs", System.nanoTime() - providerSelectionStartedNanos)
         if (targets.isEmpty()) {
             return Result.failure(AIProviderRouter.ProviderException(
                 AIProviderRouter.ErrorKind.NO_ELIGIBLE_ROUTE,
@@ -485,7 +518,9 @@ class CognitiveBrain(
                 requestId = stableRequestId
             ))
         }
+        val promptStartedNanos = System.nanoTime()
         val systemPrompt = buildPrivateSystemPrompt(privateArchiveContext)
+        latencyTrace?.addDuration("promptConstructionMs", System.nanoTime() - promptStartedNanos)
         val boundedHistory = privateHistory.takeLast(12)
             .filter { (role, text) -> text.isNotBlank() && !MemoryStoragePolicyAppearsSecret(text) }
         val deadlineNanos = System.nanoTime() + 45_000_000_000L

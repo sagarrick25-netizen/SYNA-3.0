@@ -1,6 +1,7 @@
 package com.syna.assistant.memory
 
 import com.syna.assistant.diagnostics.DiagnosticsManager
+import com.syna.assistant.diagnostics.RequestLatencyTrace
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
@@ -69,13 +70,21 @@ class AutomaticMemoryRetriever internal constructor(
             get() = localFacts.isNotEmpty() || localChunks.isNotEmpty() || driveChunks.isNotEmpty()
     }
 
-    suspend fun retrieve(query: String, requestId: String = ""): Context {
+    suspend fun retrieve(
+        query: String,
+        requestId: String = "",
+        latencyTrace: RequestLatencyTrace? = null
+    ): Context {
         val cleanQuery = query.trim().take(2_000)
         if (cleanQuery.isBlank()) return Context(emptyList(), emptyList(), emptyList(), "")
         val startedAt = System.currentTimeMillis()
         val profile = QueryUnderstanding.analyze(cleanQuery)
+        val localStartedNanos = System.nanoTime()
         val rawLocalFacts = localFactsSearch(cleanQuery)
+        latencyTrace?.addDuration("localRetrievalMs", System.nanoTime() - localStartedNanos)
+        val cacheStartedNanos = System.nanoTime()
         val localChunks = localChunksSearch(cleanQuery)
+        latencyTrace?.addDuration("cacheLookupMs", System.nanoTime() - cacheStartedNanos)
         val now = System.currentTimeMillis()
 
         // Score and rank local permanent facts with the same transparent policy used
@@ -118,21 +127,29 @@ class AutomaticMemoryRetriever internal constructor(
         )
         val meaningful = hasInformativeTerms(cleanQuery)
         var driveChunks = emptyList<CloudArchiveService.RetrievedChunk>()
-        // Drive fallback is allowed whenever local evidence is empty, weak, incomplete,
-        // missing the requested entity/date/procedure/type or contradictory.
-        if (meaningful && decision.allowDriveFallback && cloudSearch != null) {
-            driveChunks = try {
-                cloudSearch.invoke(cleanQuery).take(8)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Throwable) {
-                diagnostics?.recordEvent(
-                    "EVENT", "WARNING", "AutomaticMemoryRetriever", "DriveFallbackUnavailable",
-                    "Google Drive index fallback was unavailable; local verified context was still used",
-                    metadata = JSONObject().put("errorType", error.javaClass.simpleName).toString(),
-                    sessionId = requestId, correlationId = requestId, outcome = "degraded"
-                )
-                emptyList()
+        // Remote Drive fallback requires both weak/contradictory local evidence and a
+        // query that plausibly references stored/personal/archive memory. Ordinary
+        // chat, general knowledge, device and automation requests stay local.
+        val driveFallbackRelevant = MemoryQueryPolicy.shouldQueryDriveArchive(cleanQuery)
+        if (meaningful && decision.allowDriveFallback && driveFallbackRelevant && cloudSearch != null) {
+            latencyTrace?.recordFlag("driveFallbackAttempted", true)
+            val driveStartedNanos = System.nanoTime()
+            try {
+                driveChunks = try {
+                    cloudSearch.invoke(cleanQuery).take(8)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    diagnostics?.recordEvent(
+                        "EVENT", "WARNING", "AutomaticMemoryRetriever", "DriveFallbackUnavailable",
+                        "Google Drive index fallback was unavailable; local verified context was still used",
+                        metadata = JSONObject().put("errorType", error.javaClass.simpleName).toString(),
+                        sessionId = requestId, correlationId = requestId, outcome = "degraded"
+                    )
+                    emptyList()
+                }
+            } finally {
+                latencyTrace?.addDuration("driveFallbackMs", System.nanoTime() - driveStartedNanos)
             }
             if (driveChunks.isNotEmpty()) diagnostics?.recordEvent(
                 "EVENT", "INFO", "AutomaticMemoryRetriever", "DriveFallbackUsed",

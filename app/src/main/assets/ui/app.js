@@ -10,6 +10,7 @@ let isListening = false;
 let activeVoiceRequestId = "";
 let latestRequestId = "";
 let inFlightRequestId = "";
+let streamRenderTimedRequestId = "";
 const cancelledVoiceRequestIds = new Set();
 function markVoiceRequestCancelled(id) {
   if (!id) return;
@@ -22,6 +23,7 @@ function setStopVisible(visible) {
 }
 function cancelCurrentRequest() {
   if (!inFlightRequestId) return;
+  setProcessingActive(false);
   markVoiceRequestCancelled(inFlightRequestId);
   SynaBridge.cancelRequest(inFlightRequestId);
   inFlightRequestId = "";
@@ -35,6 +37,7 @@ let pendingApprovalId = null;
 let lastErrorSignature = "";
 let lastErrorAt = 0;
 let lastUploadedDatasetId = "";
+let lastVoiceState = "";
 
 function appendErrorOnce(message) {
   const text = String(message || "").trim();
@@ -125,6 +128,23 @@ function setStatus(text, mode = "idle") {
   if (orbCtrl) orbCtrl.setMode(mode);
 }
 
+// Lightweight, non-blocking processing indicator layered on the existing status.
+function setProcessingActive(active) {
+  const indicator = $("processing-indicator");
+  if (indicator) indicator.classList.toggle("hidden", !active);
+}
+
+function reportUiRenderTiming(requestId, startedAt) {
+  try {
+    if (!requestId || typeof performance === "undefined" || typeof SynaBridge === "undefined") return;
+    if (typeof SynaBridge.reportUiRenderTiming !== "function") return;
+    const elapsed = Math.max(0, performance.now() - startedAt);
+    SynaBridge.reportUiRenderTiming(String(requestId), elapsed);
+  } catch (_) {
+    // Timing diagnostics must never affect rendering.
+  }
+}
+
 function sendCurrentInput() {
   const input = $("msg-input");
   const text = input.value.trim();
@@ -133,10 +153,14 @@ function sendCurrentInput() {
   chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
   cancelCurrentRequest();
+  setProcessingActive(true);
   const requestId = SynaBridge.sendMessage(text);
   if (requestId) {
     latestRequestId = inFlightRequestId = requestId;
     setStopVisible(true);
+  } else {
+    setProcessingActive(false);
+    setStatus("Ready", "idle");
   }
 }
 
@@ -164,6 +188,7 @@ function bindEvents() {
   $("send-btn").onclick = sendCurrentInput;
   $("stop-btn").onclick = () => {
     cancelCurrentRequest();
+    setProcessingActive(false);
     setStatus("Ready", "idle");
   };
   $("msg-input").addEventListener("keydown", (e) => {
@@ -240,7 +265,11 @@ window.onBrainStatus = (payload) => {
     if (cancelledVoiceRequestIds.has(payload.requestId)) return;
     if (latestRequestId && payload.requestId !== latestRequestId) return;
     setStatus(payload.status, "busy");
-  } else setStatus(payload, "busy");
+    setProcessingActive(true);
+  } else {
+    setStatus(payload, "busy");
+    setProcessingActive(true);
+  }
 };
 window.onProviderConfigImported = (payload) => {
   if (!settingsCtrl) return;
@@ -302,16 +331,25 @@ window.onBrainReply = (payload) => {
   const reply = payload && typeof payload === "object" ? payload.reply : payload;
   const requestId = payload && typeof payload === "object" ? payload.requestId : "";
   if (requestId && (cancelledVoiceRequestIds.has(requestId) || (latestRequestId && requestId !== latestRequestId))) return;
-  setStatus("Ready", "idle");
+  setProcessingActive(false);
+  const keepSpeaking = lastVoiceState === "speaking";
+  setStatus(keepSpeaking ? "Speaking..." : "Ready", keepSpeaking ? "busy" : "idle");
   if (requestId === inFlightRequestId) inFlightRequestId = "";
   setStopVisible(false);
+  const renderStartedAt = typeof performance !== "undefined" ? performance.now() : 0;
   if (!requestId || !chatCtrl.finishStream(requestId, reply)) chatCtrl.appendMessage("assistant", reply, Date.now());
+  reportUiRenderTiming(requestId, renderStartedAt);
 };
 window.onBrainStream = (payload) => {
   if (!payload || !payload.requestId || cancelledVoiceRequestIds.has(payload.requestId) ||
       (latestRequestId && payload.requestId !== latestRequestId)) return;
+  const renderStartedAt = typeof performance !== "undefined" ? performance.now() : 0;
   if (payload.type === "reset") chatCtrl.resetStream(payload.requestId);
   else if (payload.type === "delta") chatCtrl.appendStreamDelta(payload.requestId, payload.text);
+  if (streamRenderTimedRequestId !== payload.requestId) {
+    streamRenderTimedRequestId = payload.requestId;
+    reportUiRenderTiming(payload.requestId, renderStartedAt);
+  }
 };
 window.onBrainError = (payload) => {
   const err = payload && typeof payload === "object" ? payload.message : payload;
@@ -319,6 +357,7 @@ window.onBrainError = (payload) => {
   if (requestId && (cancelledVoiceRequestIds.has(requestId) || (latestRequestId && requestId !== latestRequestId))) return;
   if (requestId === inFlightRequestId) inFlightRequestId = "";
   setStopVisible(false);
+  setProcessingActive(false);
   if (requestId) chatCtrl.finishStream(requestId);
   if (requestId === activeVoiceRequestId) activeVoiceRequestId = "";
   setStatus("Ready", "idle");
@@ -330,6 +369,7 @@ window.onBrainCancelled = (payload) => {
   markVoiceRequestCancelled(requestId);
   if (requestId === inFlightRequestId) inFlightRequestId = "";
   setStopVisible(false);
+  setProcessingActive(false);
   chatCtrl.finishStream(requestId);
   setStatus("Ready", "idle");
 };
@@ -340,17 +380,21 @@ window.onVoiceState = (state) => {
   const micBtn = $("mic-btn");
 
   if (typeof state !== "string") {
+    lastVoiceState = "";
     isListening = false;
     wakeWordActive = false;
     micBtn.classList.remove("active");
+    setProcessingActive(false);
     setStatus("Ready", "idle");
     return;
   }
+  lastVoiceState = state.startsWith("error:") ? "error" : state;
 
   if (state.startsWith("error:")) {
     // Recoverable voice error — surface it, then return to a safe idle state
     isListening = false;
     wakeWordActive = false;
+    setProcessingActive(false);
     markVoiceRequestCancelled(activeVoiceRequestId);
     activeVoiceRequestId = "";
     micBtn.classList.remove("active");
@@ -365,6 +409,7 @@ window.onVoiceState = (state) => {
       isListening = false;
       wakeWordActive = false;
       micBtn.classList.remove("active");
+      setProcessingActive(false);
       setStatus("Ready", "idle");
       break;
 
@@ -373,6 +418,7 @@ window.onVoiceState = (state) => {
       wakeWordActive = true;
       isListening = false;
       micBtn.classList.remove("active");
+      setProcessingActive(false);
       setStatus("Waiting for \"Hey SYNA\"...", "listening");
       break;
 
@@ -380,6 +426,7 @@ window.onVoiceState = (state) => {
       wakeWordActive = true;
       isListening = false;
       micBtn.classList.remove("active");
+      setProcessingActive(false);
       setStatus("Wake word detected", "busy");
       break;
 
@@ -388,6 +435,7 @@ window.onVoiceState = (state) => {
       wakeWordActive = true;
       isListening = false;
       micBtn.classList.remove("active");
+      setProcessingActive(false);
       setStatus("Yes sir...", "busy");
       break;
 
@@ -396,6 +444,7 @@ window.onVoiceState = (state) => {
       isListening = true;
       wakeWordActive = true;
       micBtn.classList.add("active");
+      setProcessingActive(false);
       setStatus("Listening for command...", "listening");
       break;
 
@@ -403,12 +452,15 @@ window.onVoiceState = (state) => {
       isListening = false;
       micBtn.classList.remove("active");
       setStatus("Processing...", "busy");
+      setProcessingActive(true);
       break;
 
     case "speaking":
       // TTS playback of the AI response
       isListening = false;
+      wakeWordActive = false;
       micBtn.classList.remove("active");
+      setProcessingActive(false);
       setStatus("Speaking...", "busy");
       break;
 
@@ -418,6 +470,7 @@ window.onVoiceState = (state) => {
       markVoiceRequestCancelled(activeVoiceRequestId);
       activeVoiceRequestId = "";
       micBtn.classList.remove("active");
+      setProcessingActive(false);
       setStatus("Ready", "idle");
       break;
   }
@@ -430,12 +483,16 @@ window.onVoiceTranscript = (payload) => {
   chatCtrl.appendMessage("user", text, Date.now());
   setStatus("Thinking...", "busy");
   cancelCurrentRequest();
+  setProcessingActive(true);
   const submittedId = activeVoiceRequestId
     ? SynaBridge.sendVoiceMessage(text, activeVoiceRequestId)
     : SynaBridge.sendMessage(text);
   if (submittedId) {
     latestRequestId = inFlightRequestId = submittedId;
     setStopVisible(true);
+  } else {
+    setProcessingActive(false);
+    setStatus("Ready", "idle");
   }
 };
 window.onUpdateDetected = (update) => {
