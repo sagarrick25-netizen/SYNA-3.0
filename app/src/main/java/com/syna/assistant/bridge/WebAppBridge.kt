@@ -85,11 +85,20 @@ class WebAppBridge(
     private val recentRequestQueries = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val backupManager = MemoryBackupManager(context, memoryManager.central)
     private val cloudAccounts = CloudAccountManager(context, settings.secureStorage)
+    private val cloudArchiveService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        CloudArchiveService(cloudAccounts, cacheStore = memoryManager.central)
+    }
     private val automaticRetriever by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         AutomaticMemoryRetriever(
             memory = memoryManager.central,
-            cloudSearch = { query -> CloudArchiveService(cloudAccounts, cacheStore = memoryManager.central).searchDriveArchives(query) },
-            diagnostics = diagnostics
+            diagnostics = diagnostics,
+            driveSearchDetailed = { query, requestId ->
+                cloudArchiveService.searchDriveArchivesDetailed(
+                    query = query,
+                    requestId = requestId,
+                    isCancelled = { requestId.isNotBlank() && requestStates.isCancelled(requestId) }
+                )
+            }
         )
     }
     @Volatile private var pendingRestorePreview: MemoryBackupManager.Preview? = null
@@ -252,10 +261,12 @@ class WebAppBridge(
         if (!requestStates.register(requestId)) {
             return ""
         }
+        val requestEnteredNanos = System.nanoTime()
         if (isVoice) voiceRequestIds.add(requestId)
         val job = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val latencyTrace = RequestLatencyTrace(requestId, diagnostics)
             latencyTrace.recordFlag("voiceRequest", isVoice)
+            if (isVoice) latencyTrace.addDuration("voiceRequestMs", System.nanoTime() - requestEnteredNanos)
             var latencyOutcome = "completed"
             val streamPending = StringBuilder()
             var lastStreamEmit = System.nanoTime()
@@ -265,6 +276,16 @@ class WebAppBridge(
             var speechStreamStarted = false
             var speechStreamUnavailable = false
             var speechStreamingUsed = false
+            var voiceTokenAllocatedNanos = 0L
+            var voiceTtsTimingRecorded = false
+            fun recordVoiceTtsTiming(anchorNanos: Long) {
+                if (!isVoice || voiceTtsTimingRecorded) return
+                voiceTtsTimingRecorded = true
+                latencyTrace.addDuration("voiceTtsMs", (System.nanoTime() - anchorNanos).coerceAtLeast(0L))
+            }
+            fun recordVoiceTtsDispatch() {
+                recordVoiceTtsTiming(if (voiceTokenAllocatedNanos > 0L) voiceTokenAllocatedNanos else requestEnteredNanos)
+            }
             fun flushStream() {
                 if (streamPending.isEmpty()) return
                 val delta = streamPending.toString()
@@ -275,11 +296,17 @@ class WebAppBridge(
             fun emitSpeechChunk(chunk: String) {
                 if (chunk.isBlank() || speechStreamUnavailable) return
                 if (!speechStreamStarted) {
-                    if (speechStreamToken == 0L) speechStreamToken = voice.newSpeechStreamToken()
+                    if (speechStreamToken == 0L) {
+                        val tokenStartedNanos = System.nanoTime()
+                        speechStreamToken = voice.newSpeechStreamToken(requestId)
+                        voiceTokenAllocatedNanos = tokenStartedNanos
+                        if (isVoice) latencyTrace.addDuration("voiceTokenMs", tokenStartedNanos - requestEnteredNanos)
+                    }
                     if (voice.beginSpeechStream(speechStreamToken, requestId, chunk)) {
                         speechStreamStarted = true
                         speechStreamingUsed = true
                         voiceSpeechRequested = true
+                        recordVoiceTtsDispatch()
                     } else {
                         speechStreamUnavailable = true
                         speechStreamToken = 0L
@@ -441,7 +468,11 @@ class WebAppBridge(
                     currentCoroutineContext().ensureActive()
                     if (requestStates.isCancelled(requestId)) throw CancellationException("Request cancelled")
                     emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).toString())
-                    if (isVoice) { voice.speak(reply, requestId); voiceSpeechRequested = true } else voice.speak(reply)
+                    if (isVoice) {
+                        recordVoiceTtsDispatch()
+                        voice.speak(reply, requestId)
+                        voiceSpeechRequested = true
+                    } else voice.speak(reply)
                     return@launch
                 }
                 // Feedback query linkage is normal-chat-only; Private Mode, sensitive
@@ -454,7 +485,11 @@ class WebAppBridge(
                     memoryManager.central.appendMessage("user", clean)
                     memoryManager.central.appendMessage("assistant", reply)
                     emitEvent("onBrainReply", JSONObject().put("requestId", requestId).put("reply", reply).toString())
-                    if (isVoice) { voice.speak(reply, requestId); voiceSpeechRequested = true } else voice.speak(reply)
+                    if (isVoice) {
+                        recordVoiceTtsDispatch()
+                        voice.speak(reply, requestId)
+                        voiceSpeechRequested = true
+                    } else voice.speak(reply)
                     return@launch
                 }
                 // Automatic retrieval cascade: local permanent memory -> local index/cache -> verified Drive fallback.
@@ -509,7 +544,11 @@ class WebAppBridge(
                     } else {
                         speechBuffer?.reset()
                         if (!speechStreamUnavailable) {
-                            if (isVoice) { voice.speak(safeReply, requestId); voiceSpeechRequested = true } else voice.speak(safeReply)
+                            if (isVoice) {
+                                recordVoiceTtsDispatch()
+                                voice.speak(safeReply, requestId)
+                                voiceSpeechRequested = true
+                            } else voice.speak(safeReply)
                         }
                     }
                     val route = brain.consumeSuccessfulRoute(requestId)
@@ -574,7 +613,6 @@ class WebAppBridge(
                 }
             } finally {
                 latencyTrace.recordFlag("streamingSpeech", speechStreamingUsed)
-                latencyTrace.finish(latencyOutcome)
                 router.clearCancellation(requestId)
                 requestStates.finish(requestId)
                 activeRequests.remove(requestId)
@@ -586,7 +624,9 @@ class WebAppBridge(
                     // "Another voice request is already processing".
                     if (voiceSpeechRequested) voice.onRequestPipelineFinished(requestId)
                     else voice.releaseVoiceRequest(requestId)
+                    latencyTrace.addDuration("voiceReleaseMs", (System.nanoTime() - requestEnteredNanos).coerceAtLeast(0L))
                 }
+                latencyTrace.finish(latencyOutcome)
             }
         }
         activeRequests[requestId] = job

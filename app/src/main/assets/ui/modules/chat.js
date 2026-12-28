@@ -87,10 +87,99 @@ export class ChatController {
   constructor(listEl) {
     this.listEl = listEl;
     this.streams = new Map();
+    this.processing = null;
+    this.processingRequestId = "";
+    this.processingTimer = null;
+    this.processingGeneration = 0;
   }
 
   clear() {
-    this.listEl.innerHTML = "";
+    this.clearProcessing();
+    this.streams.clear();
+    this.listEl.replaceChildren();
+  }
+
+  clearProcessingTimer() {
+    if (this.processingTimer !== null) {
+      clearTimeout(this.processingTimer);
+      this.processingTimer = null;
+    }
+  }
+
+  /**
+   * Shows the pending-response animation in the chat list at the exact place
+   * the next assistant message will appear. A non-zero delay lets immediate
+   * fast-path replies (greetings) finish without ever flashing the indicator.
+   */
+  showProcessing(requestId = "", delayMs = 0) {
+    this.processingRequestId = requestId || "";
+    this.clearProcessingTimer();
+    this.processingGeneration += 1;
+    const generation = this.processingGeneration;
+    if (delayMs > 0) {
+      this.processingTimer = setTimeout(() => {
+        this.processingTimer = null;
+        if (generation === this.processingGeneration) this.renderProcessingIndicator();
+      }, delayMs);
+      return;
+    }
+    this.renderProcessingIndicator();
+  }
+
+  renderProcessingIndicator() {
+    if (this.processing) {
+      this.processing.wrap.dataset.requestId = this.processingRequestId;
+      this.listEl.appendChild(this.processing.wrap);
+      this.scrollToBottom();
+      return;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "msg-wrap assistant pending-response";
+    wrap.dataset.requestId = this.processingRequestId;
+    const bubble = document.createElement("div");
+    bubble.className = "msg assistant processing-bubble";
+    const indicator = document.createElement("span");
+    indicator.id = "processing-indicator";
+    indicator.className = "processing-indicator";
+    indicator.setAttribute("aria-hidden", "true");
+    indicator.setAttribute("role", "status");
+    indicator.setAttribute("aria-label", "SYNA is preparing a reply");
+    for (let i = 0; i < 3; i += 1) indicator.appendChild(document.createElement("i"));
+    bubble.appendChild(indicator);
+    wrap.appendChild(bubble);
+    this.listEl.appendChild(wrap);
+    this.processing = { wrap, bubble, raw: "" };
+    this.scrollToBottom();
+  }
+
+  clearProcessing() {
+    this.clearProcessingTimer();
+    this.processingGeneration += 1;
+    this.processingRequestId = "";
+    if (this.processing) {
+      this.processing.wrap.remove();
+      this.processing = null;
+    }
+  }
+
+  /** Converts the pending-response marker into the streaming assistant bubble. */
+  takePendingBubble(requestId) {
+    if (!this.processing) return null;
+    const pendingRequestId = this.processingRequestId;
+    if (pendingRequestId && requestId && pendingRequestId !== requestId) {
+      this.clearProcessing();
+      return null;
+    }
+    const pending = this.processing;
+    this.clearProcessingTimer();
+    this.processingGeneration += 1;
+    this.processing = null;
+    this.processingRequestId = "";
+    pending.wrap.classList.remove("pending-response");
+    pending.wrap.dataset.requestId = requestId || "";
+    pending.bubble.classList.remove("processing-bubble");
+    pending.bubble.replaceChildren();
+    return pending;
   }
 
   scrollToBottom() {
@@ -149,6 +238,7 @@ export class ChatController {
     }
 
     this.listEl.appendChild(wrap);
+    if (this.processing) this.listEl.appendChild(this.processing.wrap);
     this.scrollToBottom();
   }
 
@@ -156,13 +246,19 @@ export class ChatController {
     if (!requestId || !text) return;
     let stream = this.streams.get(requestId);
     if (!stream) {
-      const wrap = document.createElement("div");
-      wrap.className = "msg-wrap assistant";
-      const bubble = document.createElement("div");
-      bubble.className = "msg assistant";
-      wrap.appendChild(bubble);
-      this.listEl.appendChild(wrap);
-      stream = { wrap, bubble, raw: "" };
+      const pending = this.takePendingBubble(requestId);
+      if (pending) {
+        stream = { wrap: pending.wrap, bubble: pending.bubble, raw: "" };
+      } else {
+        const wrap = document.createElement("div");
+        wrap.className = "msg-wrap assistant";
+        wrap.dataset.requestId = requestId;
+        const bubble = document.createElement("div");
+        bubble.className = "msg assistant";
+        wrap.appendChild(bubble);
+        this.listEl.appendChild(wrap);
+        stream = { wrap, bubble, raw: "" };
+      }
       this.streams.set(requestId, stream);
     }
     stream.raw += String(text);
@@ -179,7 +275,10 @@ export class ChatController {
 
   finishStream(requestId, finalText = null) {
     const stream = this.streams.get(requestId);
-    if (!stream) return false;
+    if (!stream) {
+      this.clearProcessing();
+      return false;
+    }
     if (finalText != null) {
       stream.raw = String(finalText);
       stream.bubble.innerHTML = renderSafeMarkdown(stream.raw);
@@ -241,6 +340,7 @@ export class ChatController {
     
     card.appendChild(btnRow);
     this.listEl.appendChild(card);
+    if (this.processing) this.listEl.appendChild(this.processing.wrap);
     this.scrollToBottom();
   }
 }

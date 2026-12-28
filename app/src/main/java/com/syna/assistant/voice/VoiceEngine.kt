@@ -47,14 +47,14 @@ class VoiceEngine(
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             mainHandler.post {
                 if (activeTtsUtteranceId != null || activeSpeechStream != null) {
-                    val interruptedRequestId = activeSpeechStream?.requestId.orEmpty()
+                    val interruptedRequestId = activeSpeechStream?.requestId?.takeIf { it.isNotBlank() }
+                        ?: activeSpeechRequestId
                     clearActiveSpeechState()
                     runCatching { tts?.stop() }
                     ttsFailureCount.incrementAndGet()
                     lastVoiceError = "Speech interrupted by audio focus loss"
                     diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.audioFocus")
-                    if (interruptedRequestId.isNotBlank()) requestGate.finish(interruptedRequestId)
-                    else requestGate.activeId()?.let(requestGate::finish)
+                    if (interruptedRequestId.isNotBlank()) finishVoiceGate(interruptedRequestId, "audio_focus_loss")
                     commandSessionActive.set(false)
                     abandonAudioFocus()
                     transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
@@ -65,6 +65,9 @@ class VoiceEngine(
     
     private val sessionGate = VoiceSessionGate()
     private val requestGate = VoiceRequestGate()
+    private val voiceRequestStartedNanos = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val voiceTokenAllocatedNanos = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var activeSingleFirstAudibleAtMs: Long = 0L
     @Volatile private var hostForeground = false
 
     /**
@@ -208,7 +211,9 @@ class VoiceEngine(
         var finalized: Boolean = false,
         var enqueuedCount: Int = 0,
         var firstUtteranceId: String? = null,
-        val startedAtMs: Long = System.currentTimeMillis()
+        val startedAtMs: Long = System.currentTimeMillis(),
+        var dispatchedAtMs: Long = startedAtMs,
+        var firstAudibleAtMs: Long = 0L
     )
     private val speechStreamCounter = java.util.concurrent.atomic.AtomicLong(0)
     @Volatile private var activeSpeechStreamToken: Long = 0L
@@ -317,8 +322,28 @@ class VoiceEngine(
     fun startListening() {
         mainHandler.post {
             if (commandSessionActive.get()) {
-                onVoiceState("error:Your previous voice request is still processing")
-                return@post
+                val gateOwner = requestGate.activeId()
+                val speechActive = activeSpeechStream != null || activeTtsUtteranceId != null
+                if (gateOwner == null && !speechActive && activeCommandSession == null) {
+                    commandSessionActive.set(false)
+                    diagnostics?.recordEvent(
+                        "EVENT", "WARNING", "VoiceEngine", "VoiceStaleProcessingRecovered",
+                        "Cleared a stale voice processing flag with no active request", outcome = "recovered"
+                    )
+                } else {
+                    onVoiceState("error:Your previous voice request is still processing")
+                    return@post
+                }
+            }
+            val lingeringGate = requestGate.activeId()
+            if (lingeringGate != null && activeSpeechStream == null && activeTtsUtteranceId == null &&
+                activeCommandSession == null) {
+                finishVoiceGate(lingeringGate, "stale_gate_recovered")
+                commandSessionActive.set(false)
+                diagnostics?.recordEvent(
+                    "EVENT", "WARNING", "VoiceEngine", "VoiceStaleGateRecovered",
+                    "Released an orphaned voice request gate before starting a new turn", outcome = "recovered"
+                )
             }
             if (!hostForeground) {
                 diagnostics?.recordError("VoiceRecognition", "Command listening refused while SYNA is not foreground", "VoiceEngine.startListening")
@@ -417,9 +442,15 @@ class VoiceEngine(
                             val requestId = java.util.UUID.randomUUID().toString()
                             if (!requestGate.begin(requestId)) {
                                 commandSessionActive.set(false)
+                                diagnostics?.recordEvent(
+                                    "ERROR", "WARNING", "VoiceEngine", "VoiceRequestGateRejected",
+                                    "New transcript was rejected because another voice request owns the gate",
+                                    outcome = "rejected"
+                                )
                                 onVoiceState("error:Another voice request is already processing")
                                 return
                             }
+                            beginVoiceRequestTiming(requestId)
                             onTranscript(text, requestId)
                         } else {
                             emptyTranscriptCount.incrementAndGet()
@@ -479,13 +510,24 @@ class VoiceEngine(
 
     fun onCommandPipelineFailure(reason: String, requestId: String = "") {
         if (requestId.isNotBlank() && !requestGate.isCurrent(requestId)) return
-        if (requestId.isBlank()) requestGate.clear() else requestGate.finish(requestId)
+        val target = requestId.ifBlank { requestGate.activeId().orEmpty() }
+        if (target.isNotBlank()) finishVoiceGate(target, "command_pipeline_failed")
         commandSessionActive.set(false)
         activeCommandSession = null
         recognizerReady = false
         lastVoiceError = reason
-        diagnostics?.recordEvent("ERROR", "ERROR", "VoiceEngine", "CommandPipelineFailed", reason, outcome = "failed")
+        diagnostics?.recordEvent(
+            "ERROR", "ERROR", "VoiceEngine", "CommandPipelineFailed",
+            "Voice command pipeline failed", outcome = "failed"
+        )
         mainHandler.post {
+            if (requestGate.activeId() != null) return@post
+            if (target.isBlank() || activeSpeechRequestId == target) {
+                clearActiveSpeechState()
+                runCatching { tts?.stop() }
+                abandonAudioFocus()
+            }
+            if (activeSpeechStream != null || activeTtsUtteranceId != null || activeSpeechRequestId.isNotBlank()) return@post
             // The pipeline failure is already shown as one onBrainError bubble by the
             // bridge; emit only the idle state here so the user never sees a duplicate error.
             transitionTo(WakeWordState.DISABLED, "command pipeline failed")
@@ -498,26 +540,37 @@ class VoiceEngine(
      * for requests that really are still processing.
      */
     fun releaseVoiceRequest(requestId: String) {
-        if (requestId.isBlank() || !requestGate.finish(requestId)) return
+        if (requestId.isBlank() || !finishVoiceGate(requestId, "completed_without_speech")) return
         commandSessionActive.set(false)
         mainHandler.post {
-            if (activeTtsUtteranceId == null) transitionTo(WakeWordState.DISABLED, "request completed without speech")
+            if (requestGate.activeId() != null) return@post
+            if (activeSpeechStream != null || activeTtsUtteranceId != null) return@post
+            transitionTo(WakeWordState.DISABLED, "request completed without speech")
         }
     }
 
     fun cancelRequest(requestId: String) {
-        val gateFinished = requestGate.finish(requestId)
-        val streamCancelled = requestId.isNotBlank() && activeSpeechRequestId == requestId
-        if (!gateFinished && !streamCancelled) return
-        commandSessionActive.set(false)
+        if (requestId.isBlank()) return
+        val gateCurrent = requestGate.isCurrent(requestId)
+        val streamCancelled = activeSpeechRequestId == requestId ||
+            activeSpeechStream?.requestId == requestId
+        if (!gateCurrent && !streamCancelled) return
+        if (gateCurrent) finishVoiceGate(requestId, "cancelled")
+        val newerRequestOwnsGate = requestGate.activeId()?.let { it != requestId } == true
+        if (!newerRequestOwnsGate) commandSessionActive.set(false)
         lastVoiceError = if (streamCancelled) "Streaming speech cancelled" else "Voice request cancelled"
         diagnostics?.recordEvent("EVENT", "WARNING", "VoiceEngine",
             if (streamCancelled) "TTSStreamCancelled" else "VoiceRequestCancelled", lastVoiceError,
             sessionId = requestId, correlationId = requestId, outcome = "cancelled")
         mainHandler.post {
-            clearActiveSpeechState()
-            runCatching { tts?.stop() }
-            abandonAudioFocus()
+            val streamMatches = activeSpeechRequestId == requestId ||
+                activeSpeechStream?.requestId == requestId
+            if (streamMatches) {
+                clearActiveSpeechState()
+                runCatching { tts?.stop() }
+                abandonAudioFocus()
+            }
+            if (newerRequestOwnsGate || requestGate.activeId() != null) return@post
             // Cancellation is not an error: return to idle without adding an error bubble.
             transitionTo(WakeWordState.DISABLED, "request cancelled")
         }
@@ -525,9 +578,13 @@ class VoiceEngine(
 
     fun onRequestPipelineFinished(requestId: String) {
         if (requestGate.isCurrent(requestId) && !settings.autoSpeak) {
-            requestGate.finish(requestId)
+            finishVoiceGate(requestId, "speech_output_disabled")
             commandSessionActive.set(false)
-            transitionTo(WakeWordState.DISABLED, "speech output disabled")
+            mainHandler.post {
+                if (requestGate.activeId() == null && activeSpeechStream == null && activeTtsUtteranceId == null) {
+                    transitionTo(WakeWordState.DISABLED, "speech output disabled")
+                }
+            }
         }
     }
 
@@ -550,8 +607,9 @@ class VoiceEngine(
                 recognizer = null
                 commandSessionActive.set(false)
                 clearActiveSpeechState()
-                requestGate.clear()
+                finishVoiceGate("", "foreground_lost")
                 runCatching { tts?.stop() }
+                abandonAudioFocus()
                 transitionTo(WakeWordState.STOPPED, "Activity left foreground")
             }
         }
@@ -560,13 +618,13 @@ class VoiceEngine(
     fun speak(text: String, requestId: String = "") {
         if (requestId.isNotBlank() && !requestGate.isCurrent(requestId)) return
         if (!hostForeground) {
-            if (requestId.isNotBlank()) requestGate.finish(requestId)
+            if (requestId.isNotBlank()) finishVoiceGate(requestId, "foreground_lost")
             return
         }
         if (!settings.autoSpeak || text.isBlank()) {
             // Voice output disabled — response is already in chat; ensure the request
             // gate is released even if commandSessionActive was already false.
-            if (requestId.isNotBlank()) requestGate.finish(requestId)
+            if (requestId.isNotBlank()) finishVoiceGate(requestId, "speech_disabled_or_empty")
             if (commandSessionActive.getAndSet(false)) {
                 mainHandler.postDelayed({
                     transitionTo(WakeWordState.DISABLED, "autoSpeak disabled")
@@ -578,14 +636,20 @@ class VoiceEngine(
             if (!hostForeground || (requestId.isNotBlank() && !requestGate.isCurrent(requestId))) return@post
             if (ttsReady) {
                 try {
+                    val previousRequestId = activeSpeechStream?.requestId ?: activeSpeechRequestId
                     val replacingActiveSpeech = activeTtsUtteranceId != null || activeSpeechStream != null
                     clearActiveSpeechState()
+                    if (previousRequestId.isNotBlank() && previousRequestId != requestId) {
+                        finishVoiceGate(previousRequestId, "speech_replaced")
+                    }
+                    activeSpeechRequestId = requestId
                     if (replacingActiveSpeech) runCatching { tts?.stop() }
                     if (!requestAudioFocus()) {
                         ttsFailureCount.incrementAndGet()
                         lastVoiceError = "Audio focus unavailable for speech"
                         diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.audioFocus")
-                        if (requestId.isNotBlank()) requestGate.finish(requestId)
+                        finishVoiceGate(requestId, "audio_focus_unavailable")
+                        activeSpeechRequestId = ""
                         commandSessionActive.set(false)
                         transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
                         return@post
@@ -602,19 +666,17 @@ class VoiceEngine(
                         utteranceStartNanos[utteranceId] = System.nanoTime()
                         firstUtteranceOfSession = utteranceId
                         ttsStartedAtMs = System.currentTimeMillis()
+                        recordTtsDispatchedOnMain(requestId)
                         mainHandler.postDelayed({
                             if (activeTtsUtteranceId == utteranceId) {
-                                activeTtsUtteranceId = null
-                                pendingUtteranceIds.remove(utteranceId)
-                                utteranceStartNanos.remove(utteranceId)
-                                if (firstUtteranceOfSession == utteranceId) firstUtteranceOfSession = null
+                                clearActiveSpeechState()
                                 runCatching { tts?.stop() }
                                 ttsFailureCount.incrementAndGet()
                                 lastVoiceError = "Text-to-speech playback timed out"
                                 diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.watchdog",
                                     sessionId = requestId, correlationId = requestId)
                                 commandSessionActive.set(false)
-                                if (requestId.isNotBlank()) requestGate.finish(requestId)
+                                finishVoiceGate(requestId, "playback_timeout")
                                 abandonAudioFocus()
                                 transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
                             }
@@ -625,12 +687,14 @@ class VoiceEngine(
                             pendingUtteranceIds.remove(utteranceId)
                             utteranceStartNanos.remove(utteranceId)
                             if (firstUtteranceOfSession == utteranceId) firstUtteranceOfSession = null
+                            activeSpeechRequestId = ""
+                            activeSingleFirstAudibleAtMs = 0L
                             ttsFailureCount.incrementAndGet()
                             lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
                             lastVoiceError = "Text-to-speech request rejected"
                             diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.speak")
                             commandSessionActive.set(false)
-                            if (requestId.isNotBlank()) requestGate.finish(requestId)
+                            finishVoiceGate(requestId, "tts_rejected")
                             abandonAudioFocus()
                             transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
                         }
@@ -640,7 +704,8 @@ class VoiceEngine(
                             message = "Normalized speech text was empty; original preserved in chat",
                             source = "VoiceEngine.speak"
                         )
-                        if (requestId.isNotBlank()) requestGate.finish(requestId)
+                        finishVoiceGate(requestId, "empty_tts_text")
+                        activeSpeechRequestId = ""
                         commandSessionActive.set(false)
                         transitionTo(WakeWordState.DISABLED, "empty TTS text")
                     }
@@ -649,7 +714,7 @@ class VoiceEngine(
                     clearActiveSpeechState()
                     // TTS failure must never crash the app — response is already shown in chat
                     commandSessionActive.set(false)
-                    if (requestId.isNotBlank()) requestGate.finish(requestId)
+                    finishVoiceGate(requestId, "tts_exception")
                     abandonAudioFocus()
                     transitionTo(WakeWordState.ERROR_RECOVERY, "TTS exception")
                 }
@@ -662,7 +727,7 @@ class VoiceEngine(
                     source = "VoiceEngine.speak"
                 )
                 commandSessionActive.set(false)
-                if (requestId.isNotBlank()) requestGate.finish(requestId)
+                finishVoiceGate(requestId, "tts_not_ready")
                 abandonAudioFocus()
                 transitionTo(WakeWordState.ERROR_RECOVERY, "TTS not ready")
             }
@@ -670,7 +735,24 @@ class VoiceEngine(
     }
 
     /** Allocates a stream identity for incremental sentence/chunk speech. */
-    fun newSpeechStreamToken(): Long = speechStreamCounter.incrementAndGet()
+    fun newSpeechStreamToken(requestId: String = ""): Long {
+        val token = speechStreamCounter.incrementAndGet()
+        val started = if (requestId.isNotBlank()) voiceRequestStartedNanos[requestId] else null
+        if (started != null) {
+            val now = System.nanoTime()
+            voiceTokenAllocatedNanos[requestId] = now
+            diagnostics?.recordEvent(
+                category = "PERFORMANCE", severity = "INFO", component = "VoiceEngine",
+                eventType = "VoiceSpeechTokenAllocated",
+                message = "Streaming speech token allocated",
+                metadata = org.json.JSONObject()
+                    .put("tokenLatencyMs", ((now - started).coerceAtLeast(0L)) / 1_000_000L)
+                    .toString(),
+                sessionId = requestId, correlationId = requestId, outcome = "allocated"
+            )
+        }
+        return token
+    }
 
     /**
      * Starts speaking the first chunk of a streamed response using QUEUE_FLUSH.
@@ -681,11 +763,15 @@ class VoiceEngine(
         if (token <= 0L || firstChunk.isBlank()) return false
         if (!canStreamFor(requestId)) return false
         if (!hostForeground) {
-            if (requestId.isNotBlank() && requestGate.isCurrent(requestId)) requestGate.finish(requestId)
+            if (requestId.isNotBlank() && requestGate.isCurrent(requestId)) {
+                finishVoiceGate(requestId, "foreground_lost")
+            }
             return false
         }
         if (!settings.autoSpeak) {
-            if (requestId.isNotBlank() && requestGate.isCurrent(requestId)) requestGate.finish(requestId)
+            if (requestId.isNotBlank() && requestGate.isCurrent(requestId)) {
+                finishVoiceGate(requestId, "speech_disabled")
+            }
             if (commandSessionActive.getAndSet(false)) {
                 mainHandler.postDelayed({
                     transitionTo(WakeWordState.DISABLED, "autoSpeak disabled")
@@ -694,13 +780,25 @@ class VoiceEngine(
             return false
         }
         mainHandler.post {
+            if (!hostForeground) {
+                finishVoiceGate(requestId, "foreground_lost")
+                return@post
+            }
+            // A stale main-thread callback must never start playback after its
+            // request was cancelled, completed, failed, or superseded.
+            if (requestId.isNotBlank() && !requestGate.isCurrent(requestId)) return@post
+            val previousRequestId = activeSpeechStream?.requestId ?: activeSpeechRequestId
             val replacingActiveSpeech = activeTtsUtteranceId != null || activeSpeechStream != null
             clearActiveSpeechState()
+            if (previousRequestId.isNotBlank() && previousRequestId != requestId) {
+                finishVoiceGate(previousRequestId, "speech_replaced")
+            }
             if (replacingActiveSpeech) runCatching { tts?.stop() }
             val stream = SpeechStreamState(token = token, requestId = requestId)
             activeSpeechStream = stream
             activeSpeechStreamToken = token
             activeSpeechRequestId = requestId
+            recordTtsDispatchedOnMain(requestId)
             enqueueStreamChunkOnMain(stream, firstChunk, isFinal = false)
         }
         return true
@@ -752,9 +850,22 @@ class VoiceEngine(
             clearActiveSpeechState()
             runCatching { tts?.stop() }
             abandonAudioFocus()
-            if (commandSessionActive.getAndSet(false)) {
-                transitionTo(WakeWordState.DISABLED, "speech aborted")
+            if (stream.requestId.isNotBlank()) {
+                finishVoiceGate(stream.requestId, "speech_aborted")
             }
+            finishStaleOrIdleState()
+        }
+    }
+
+    /**
+     * Returns to idle after terminal cleanup only when no newer request owns the
+     * gate or speech engine. Prevents stale callbacks from clobbering a newer turn.
+     */
+    private fun finishStaleOrIdleState() {
+        if (requestGate.activeId() != null) return
+        if (activeSpeechStream != null || activeTtsUtteranceId != null || activeSpeechRequestId.isNotBlank()) return
+        if (commandSessionActive.getAndSet(false)) {
+            transitionTo(WakeWordState.DISABLED, "speech aborted")
         }
     }
 
@@ -766,6 +877,10 @@ class VoiceEngine(
 
     private fun enqueueStreamChunkOnMain(stream: SpeechStreamState, chunk: String, isFinal: Boolean) {
         if (activeSpeechStream !== stream) return
+        if (stream.requestId.isNotBlank() && !requestGate.isCurrent(stream.requestId)) {
+            failSpeechStreamOnMain(stream, "Streaming speech invalidated by a newer request", "VoiceEngine.streamGate", "Speech request superseded")
+            return
+        }
         if (!hostForeground) {
             failSpeechStreamOnMain(stream, "Text-to-speech playback interrupted", "VoiceEngine.streamForeground", "Speech interrupted by leaving foreground")
             return
@@ -837,8 +952,7 @@ class VoiceEngine(
         diagnostics?.recordError("TTS", message, source,
             sessionId = stream.requestId, correlationId = stream.requestId)
         commandSessionActive.set(false)
-        if (stream.requestId.isNotBlank()) requestGate.finish(stream.requestId)
-        else requestGate.activeId()?.let(requestGate::finish)
+        if (stream.requestId.isNotBlank()) finishVoiceGate(stream.requestId, "stream_playback_failed")
         abandonAudioFocus()
         transitionTo(WakeWordState.ERROR_RECOVERY, stateDetail)
     }
@@ -856,12 +970,17 @@ class VoiceEngine(
     private fun maybeCompleteStreamOnMain(stream: SpeechStreamState) {
         if (activeSpeechStream !== stream) return
         if (!stream.finalized || stream.utteranceIds.isNotEmpty()) return
+        val completedAtMs = System.currentTimeMillis()
+        val playbackMs = if (stream.firstAudibleAtMs > 0L) {
+            (completedAtMs - stream.firstAudibleAtMs).coerceAtLeast(0L)
+        } else lastTtsLatencyMs
         clearActiveSpeechState()
         ttsSuccessCount.incrementAndGet()
-        lastTtsLatencyMs = System.currentTimeMillis() - stream.startedAtMs
+        lastTtsLatencyMs = completedAtMs - stream.startedAtMs
         diagnostics?.recordEvent("EVENT", "INFO", "VoiceEngine", "TTSCompleted", "Speech playback completed",
             metadata = org.json.JSONObject()
                 .put("latencyMs", lastTtsLatencyMs)
+                .put("playbackMs", playbackMs)
                 .put("utterances", stream.enqueuedCount)
                 .put("streamed", true).toString(),
             sessionId = stream.requestId, correlationId = stream.requestId, outcome = "success")
@@ -869,8 +988,7 @@ class VoiceEngine(
             transitionTo(WakeWordState.RETURNING_TO_WAKE)
             transitionTo(WakeWordState.DISABLED)
         }
-        if (stream.requestId.isNotBlank()) requestGate.finish(stream.requestId)
-        else requestGate.activeId()?.let(requestGate::finish)
+        if (stream.requestId.isNotBlank()) finishVoiceGate(stream.requestId, "stream_playback_completed")
         abandonAudioFocus()
     }
 
@@ -886,19 +1004,31 @@ class VoiceEngine(
         }
         if (stream != null) return
         if (utteranceId != activeTtsUtteranceId || utteranceId !in pendingUtteranceIds) return
+        val requestId = activeSpeechRequestId
+        val firstAudibleAtMs = activeSingleFirstAudibleAtMs
         pendingUtteranceIds.remove(utteranceId)
         utteranceStartNanos.remove(utteranceId)
         if (firstUtteranceOfSession == utteranceId) firstUtteranceOfSession = null
         activeTtsUtteranceId = null
+        activeSingleFirstAudibleAtMs = 0L
+        activeSpeechRequestId = ""
+        val completedAtMs = System.currentTimeMillis()
+        val playbackMs = if (firstAudibleAtMs > 0L) {
+            (completedAtMs - firstAudibleAtMs).coerceAtLeast(0L)
+        } else (completedAtMs - ttsStartedAtMs).coerceAtLeast(0L)
         ttsSuccessCount.incrementAndGet()
-        lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
+        lastTtsLatencyMs = completedAtMs - ttsStartedAtMs
         diagnostics?.recordEvent("EVENT", "INFO", "VoiceEngine", "TTSCompleted", "Speech playback completed",
-            metadata = org.json.JSONObject().put("latencyMs", lastTtsLatencyMs).toString(), outcome = "success")
+            metadata = org.json.JSONObject()
+                .put("latencyMs", lastTtsLatencyMs)
+                .put("playbackMs", playbackMs)
+                .put("streamed", false).toString(),
+            sessionId = requestId, correlationId = requestId, outcome = "success")
         if (commandSessionActive.getAndSet(false)) {
             transitionTo(WakeWordState.RETURNING_TO_WAKE)
             transitionTo(WakeWordState.DISABLED)
         }
-        requestGate.activeId()?.let(requestGate::finish)
+        if (requestId.isNotBlank()) finishVoiceGate(requestId, "playback_completed")
         abandonAudioFocus()
     }
 
@@ -910,16 +1040,19 @@ class VoiceEngine(
         }
         if (stream != null) return
         if (utteranceId != activeTtsUtteranceId || utteranceId !in pendingUtteranceIds) return
+        val requestId = activeSpeechRequestId
         pendingUtteranceIds.remove(utteranceId)
         utteranceStartNanos.remove(utteranceId)
         if (firstUtteranceOfSession == utteranceId) firstUtteranceOfSession = null
         activeTtsUtteranceId = null
+        activeSpeechRequestId = ""
+        activeSingleFirstAudibleAtMs = 0L
         ttsFailureCount.incrementAndGet()
         lastTtsLatencyMs = System.currentTimeMillis() - ttsStartedAtMs
         lastVoiceError = "Text-to-speech playback failed"
         diagnostics?.recordError("TTS", lastVoiceError, "VoiceEngine.onUtteranceError")
         commandSessionActive.set(false)
-        requestGate.activeId()?.let(requestGate::finish)
+        if (requestId.isNotBlank()) finishVoiceGate(requestId, "playback_failed")
         abandonAudioFocus()
         transitionTo(WakeWordState.ERROR_RECOVERY, lastVoiceError)
     }
@@ -927,8 +1060,23 @@ class VoiceEngine(
     private fun reportFirstUtteranceStartOnMain(utteranceId: String) {
         val startedNanos = utteranceStartNanos[utteranceId] ?: return
         if (firstUtteranceOfSession != utteranceId) return
-        val elapsedMs = ((System.nanoTime() - startedNanos).coerceAtLeast(0L)) / 1_000_000L
-        val requestId = activeSpeechStream?.requestId ?: activeSpeechRequestId
+        val nowNanos = System.nanoTime()
+        val elapsedMs = ((nowNanos - startedNanos).coerceAtLeast(0L)) / 1_000_000L
+        val nowMs = System.currentTimeMillis()
+        val activeStream = activeSpeechStream
+        if (activeStream != null) {
+            activeStream.firstAudibleAtMs = nowMs
+        } else {
+            activeSingleFirstAudibleAtMs = nowMs
+        }
+        val requestId = activeStream?.requestId ?: activeSpeechRequestId
+        val requestStartedNanos = if (requestId.isNotBlank()) voiceRequestStartedNanos[requestId] else null
+        val metadata = org.json.JSONObject()
+            .put("ttsFirstAudibleMs", elapsedMs)
+            .put("streamed", activeStream != null)
+        if (requestStartedNanos != null) {
+            metadata.put("requestToFirstAudibleMs", ((nowNanos - requestStartedNanos).coerceAtLeast(0L)) / 1_000_000L)
+        }
         // onStart is the closest Android TTS callback available for audible onset;
         // it measures speak dispatch to first synthesis/playback start.
         diagnostics?.recordEvent(
@@ -937,9 +1085,7 @@ class VoiceEngine(
             component = "VoiceEngine",
             eventType = "TTSPlaybackStarted",
             message = "First speech utterance started after monotonic speech dispatch",
-            metadata = org.json.JSONObject()
-                .put("ttsFirstAudibleMs", elapsedMs)
-                .put("streamed", activeSpeechStream != null).toString(),
+            metadata = metadata.toString(),
             sessionId = requestId, correlationId = requestId, outcome = "started"
         )
     }
@@ -950,14 +1096,74 @@ class VoiceEngine(
         activeSpeechStream = null
         activeSpeechStreamToken = 0L
         activeSpeechRequestId = ""
+        activeSingleFirstAudibleAtMs = 0L
         pendingUtteranceIds.clear()
         activeTtsUtteranceId = null
         utteranceStartNanos.clear()
         firstUtteranceOfSession = null
     }
 
+    /** Records the fixed voice request lifecycle timing/state without any user content. */
+    private fun beginVoiceRequestTiming(requestId: String) {
+        if (requestId.isBlank()) return
+        voiceRequestStartedNanos[requestId] = System.nanoTime()
+        diagnostics?.recordEvent(
+            category = "EVENT", severity = "INFO", component = "VoiceEngine",
+            eventType = "VoiceRequestStarted",
+            message = "Voice request lifecycle started",
+            sessionId = requestId, correlationId = requestId, outcome = "started"
+        )
+    }
+
+    /**
+     * Idempotent terminal release for the single active voice request gate.
+     * Records release timing once and removes per-request timing entries. A
+     * duplicate cleanup or stale callback sees false and changes no state.
+     */
+    private fun finishVoiceGate(requestId: String, reason: String): Boolean {
+        val target = requestId.ifBlank { requestGate.activeId().orEmpty() }
+        if (target.isBlank()) return false
+        val finished = if (requestId.isNotBlank()) requestGate.finish(requestId) else requestGate.clear() != null
+        if (!finished) return false
+        val startedNanos = voiceRequestStartedNanos.remove(target)
+        voiceTokenAllocatedNanos.remove(target)
+        if (startedNanos != null) {
+            val elapsedMs = ((System.nanoTime() - startedNanos).coerceAtLeast(0L)) / 1_000_000L
+            diagnostics?.recordEvent(
+                category = "EVENT", severity = "INFO", component = "VoiceEngine",
+                eventType = "VoiceRequestReleased",
+                message = "Voice request lifecycle released cleanly",
+                metadata = org.json.JSONObject()
+                    .put("releaseLatencyMs", elapsedMs)
+                    .put("releaseReason", reason.take(48))
+                    .toString(),
+                sessionId = target, correlationId = target, outcome = "released"
+            )
+        }
+        return true
+    }
+
+    private fun recordTtsDispatchedOnMain(requestId: String) {
+        if (requestId.isBlank()) return
+        val requestStartedNanos = voiceRequestStartedNanos[requestId] ?: return
+        val tokenStartedNanos = voiceTokenAllocatedNanos[requestId]
+        val nowNanos = System.nanoTime()
+        val metadata = org.json.JSONObject()
+            .put("requestToTtsMs", ((nowNanos - requestStartedNanos).coerceAtLeast(0L)) / 1_000_000L)
+        if (tokenStartedNanos != null) {
+            metadata.put("tokenToTtsMs", ((nowNanos - tokenStartedNanos).coerceAtLeast(0L)) / 1_000_000L)
+        }
+        diagnostics?.recordEvent(
+            category = "PERFORMANCE", severity = "INFO", component = "VoiceEngine",
+            eventType = "VoiceTtsDispatched",
+            message = "Speech output dispatched to TTS",
+            metadata = metadata.toString(),
+            sessionId = requestId, correlationId = requestId, outcome = "dispatched"
+        )
+    }
+
     fun stopSpeaking() {
-        requestGate.clear()
+        finishVoiceGate("", "speech_stopped")
         commandSessionActive.set(false)
         mainHandler.post {
             clearActiveSpeechState()
@@ -1098,6 +1304,8 @@ class VoiceEngine(
         mainHandler.post {
             stopWakeWordDetection()
             clearActiveSpeechState()
+            finishVoiceGate("", "engine_destroyed")
+            commandSessionActive.set(false)
             runCatching { recognizer?.destroy() }
             recognizer = null
             runCatching {
@@ -1105,6 +1313,7 @@ class VoiceEngine(
                 tts?.shutdown()
             }
             tts = null
+            abandonAudioFocus()
         }
     }
 

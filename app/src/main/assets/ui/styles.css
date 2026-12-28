@@ -170,6 +170,22 @@ input:focus, select:focus { border-color: var(--accent); }
   flex: 0 0 auto;
 }
 .processing-indicator.hidden { display: none; }
+.msg.processing-bubble {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-bottom-left-radius: 4px;
+}
+.msg.processing-bubble .processing-indicator {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.msg-wrap.pending-response {
+  align-self: flex-start;
+  align-items: flex-start;
+}
 .processing-indicator i {
   width: 4px;
   height: 4px;

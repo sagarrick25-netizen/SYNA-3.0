@@ -71,7 +71,7 @@ class AutomaticMemoryRetrieverTest {
         assertTrue(context.promptContext.contains("atlas.md#1"))
     }
 
-    @Test fun `Drive failure degrades to local-only context without throwing`() = runBlocking {
+    @Test fun `Drive failure degrades without claiming a clean miss`() = runBlocking {
         val retriever = AutomaticMemoryRetriever(
             localFactsSearch = { emptyList() },
             localChunksSearch = { emptyList() },
@@ -80,7 +80,54 @@ class AutomaticMemoryRetrieverTest {
         )
         val context = retriever.retrieve("atlas milestones")
         assertFalse(context.hasVerifiedContext)
-        assertEquals("", context.promptContext)
+        assertTrue(context.driveFallbackAttempted)
+        assertTrue(context.driveStatus.isNotBlank())
+        assertTrue(context.driveUnavailableReason.isNotBlank())
+        assertTrue(context.promptContext.contains("Drive fallback notice"))
+        assertTrue(context.promptContext.contains("Do not claim the user never discussed"))
+    }
+
+    @Test fun `detailed Drive auth failure surfaces unavailable notice and safe metadata`() = runBlocking {
+        var detailedCalls = 0
+        val retriever = AutomaticMemoryRetriever(
+            localFactsSearch = { emptyList() },
+            localChunksSearch = { emptyList() },
+            cloudSearch = null,
+            diagnostics = null,
+            driveSearchDetailed = { _, _ ->
+                detailedCalls++
+                CloudArchiveService.DriveSearchResult(
+                    status = "auth_unavailable",
+                    unavailableReason = "Google Drive authentication is unavailable",
+                    authenticatedAccounts = 0,
+                    authUnavailable = true
+                )
+            }
+        )
+        val context = retriever.retrieve("what did we discuss about atlas milestones", requestId = "req-1")
+        assertEquals(1, detailedCalls)
+        assertEquals("auth_unavailable", context.driveStatus)
+        assertTrue(context.driveUnavailableReason.contains("authentication"))
+        assertTrue(context.promptContext.contains("could not complete"))
+        assertTrue(context.promptContext.contains("never discussed"))
+        assertFalse(context.hasVerifiedContext)
+    }
+
+    @Test fun `local hit short circuits detailed Drive callback`() = runBlocking {
+        var detailedCalls = 0
+        val retriever = AutomaticMemoryRetriever(
+            localFactsSearch = { listOf(AutomaticMemoryRetriever.RetrievedFact(
+                category = "project", key = "atlas_owner", value = "Asha",
+                sourceType = "explicit_user", confidence = 1.0, verificationStatus = "user_verified"
+            )) },
+            localChunksSearch = { emptyList() },
+            cloudSearch = null,
+            diagnostics = null,
+            driveSearchDetailed = { _, _ -> detailedCalls++; CloudArchiveService.DriveSearchResult() }
+        )
+        val context = retriever.retrieve("who owns project atlas")
+        assertEquals(0, detailedCalls)
+        assertTrue(context.hasVerifiedContext)
     }
 
     @Test fun `generic query does not trigger Drive fallback`() = runBlocking {

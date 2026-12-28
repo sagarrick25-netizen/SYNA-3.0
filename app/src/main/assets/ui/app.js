@@ -128,10 +128,19 @@ function setStatus(text, mode = "idle") {
   if (orbCtrl) orbCtrl.setMode(mode);
 }
 
-// Lightweight, non-blocking processing indicator layered on the existing status.
-function setProcessingActive(active) {
-  const indicator = $("processing-indicator");
-  if (indicator) indicator.classList.toggle("hidden", !active);
+// Pending-response animation lives inside #chat-list in the next assistant
+// bubble. A short reveal delay keeps immediate greeting fast-path replies from
+// ever flashing the indicator; status/stream callbacks can request an immediate show.
+const PROCESSING_REVEAL_DELAY_MS = 180;
+function setProcessingActive(active, options = {}) {
+  if (!chatCtrl) return;
+  if (active) {
+    const delayMs = options.immediate ? 0 : PROCESSING_REVEAL_DELAY_MS;
+    const requestId = options.requestId || inFlightRequestId || latestRequestId || "";
+    chatCtrl.showProcessing(requestId, delayMs);
+  } else {
+    chatCtrl.clearProcessing();
+  }
 }
 
 function reportUiRenderTiming(requestId, startedAt) {
@@ -265,10 +274,10 @@ window.onBrainStatus = (payload) => {
     if (cancelledVoiceRequestIds.has(payload.requestId)) return;
     if (latestRequestId && payload.requestId !== latestRequestId) return;
     setStatus(payload.status, "busy");
-    setProcessingActive(true);
+    setProcessingActive(true, { immediate: true, requestId: payload.requestId });
   } else {
     setStatus(payload, "busy");
-    setProcessingActive(true);
+    setProcessingActive(true, { immediate: true });
   }
 };
 window.onProviderConfigImported = (payload) => {
@@ -290,14 +299,15 @@ window.onPrivateModeChanged = (status) => {
   document.body.classList.toggle("private-mode", active);
   const button = $("private-mode-btn");
   if (button) button.textContent = active ? "Leave Private" : "Private";
+  setProcessingActive(false);
   if (active) {
-    if (!wasActive) $("chat-list").replaceChildren();
+    if (!wasActive) chatCtrl.clear();
     $("msg-input").placeholder = "Private Mode: encrypted session (external AI provider)";
     setStatus("Private Mode · encrypted locally · replies via configured AI provider", "idle");
   } else if (wasActive || status?.error) {
     if (wasActive) {
       // Private session context is cleared on exit or expiry; restore Normal Mode history.
-      $("chat-list").replaceChildren();
+      chatCtrl.clear();
       loadHistory();
     }
     $("msg-input").placeholder = "Ask SYNA or give a command...";
@@ -344,8 +354,14 @@ window.onBrainStream = (payload) => {
   if (!payload || !payload.requestId || cancelledVoiceRequestIds.has(payload.requestId) ||
       (latestRequestId && payload.requestId !== latestRequestId)) return;
   const renderStartedAt = typeof performance !== "undefined" ? performance.now() : 0;
-  if (payload.type === "reset") chatCtrl.resetStream(payload.requestId);
-  else if (payload.type === "delta") chatCtrl.appendStreamDelta(payload.requestId, payload.text);
+  if (payload.type === "reset") {
+    chatCtrl.resetStream(payload.requestId);
+    setProcessingActive(true, { immediate: true, requestId: payload.requestId });
+  } else if (payload.type === "delta") {
+    // appendStreamDelta reuses the pending bubble so the animation transitions
+    // in place into streaming text.
+    chatCtrl.appendStreamDelta(payload.requestId, payload.text);
+  }
   if (streamRenderTimedRequestId !== payload.requestId) {
     streamRenderTimedRequestId = payload.requestId;
     reportUiRenderTiming(payload.requestId, renderStartedAt);

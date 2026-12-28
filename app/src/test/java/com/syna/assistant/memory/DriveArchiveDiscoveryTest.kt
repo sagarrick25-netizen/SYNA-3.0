@@ -88,9 +88,17 @@ class DriveArchiveDiscoveryTest {
         private val filesByToken = mutableMapOf<String, LinkedHashMap<String, DriveFile>>()
         private val downloads = mutableMapOf<String, Int>()
         private var nextId = 100
+        var requestCount = 0
+        var requestOverride: ((Request) -> Int?)? = null
 
         fun put(token: String, file: DriveFile) {
             filesByToken.getOrPut(token) { linkedMapOf() }[file.id] = file
+        }
+
+        fun replaceContent(token: String, fileId: String, content: ByteArray) {
+            val table = filesByToken[token] ?: return
+            val existing = table[fileId] ?: return
+            table[fileId] = existing.copy(content = content)
         }
 
         fun downloadCount(fileId: String): Int = downloads[fileId] ?: 0
@@ -106,6 +114,10 @@ class DriveArchiveDiscoveryTest {
         }
 
         private fun handle(request: Request): Response {
+            requestCount++
+            requestOverride?.invoke(request)?.let { code ->
+                return json(request, JSONObject().put("error", "injected").toString(), code)
+            }
             val token = request.header("Authorization").orEmpty().removePrefix("Bearer ")
             if (!filesByToken.containsKey(token) && token != "token-1" && token != "token-2") {
                 return json(request, JSONObject().put("error", "unauthorized").toString(), 401)
@@ -311,5 +323,158 @@ class DriveArchiveDiscoveryTest {
         )
         assertNull(onlyAccount2.retrieveDriveArchive("drive:1:file-old"))
         assertTrue(onlyAccount2.searchDriveArchives("atlas launch").isEmpty())
+    }
+
+    @Test fun `transient folder failure retries with bound and then returns verified chunks`() {
+        val (drive, _, _) = fixtureDrive()
+        var transientRemaining = 2
+        drive.requestOverride = { request ->
+            if (request.url.encodedPath == "/drive/v3/files" && request.method == "GET" && transientRemaining > 0) {
+                transientRemaining--
+                503
+            } else null
+        }
+        val service = CloudArchiveService(
+            tokenProvider = { if (it == 1) "token-1" else null },
+            client = drive.client,
+            cache = FakeCache()
+        )
+        val result = service.searchDriveArchivesDetailed("atlas launch")
+        assertEquals("success", result.status)
+        assertEquals(2, result.retries)
+        assertEquals(2, result.transientFailures)
+        assertTrue(result.chunks.isNotEmpty())
+        assertEquals(1, result.authenticatedAccounts)
+        assertEquals(1, result.foldersScanned)
+        assertEquals(1, result.manifestsVerified)
+        assertEquals(1, result.archivesRetrieved)
+        assertEquals(1, result.chunksDownloaded)
+        assertTrue(result.unavailableReason.isBlank())
+    }
+
+    @Test fun `persistent transient failure stays bounded and reports network unavailable`() {
+        val (drive, _, _) = fixtureDrive()
+        drive.requestOverride = { request ->
+            if (request.url.encodedPath == "/drive/v3/files" && request.method == "GET") 503 else null
+        }
+        val service = CloudArchiveService(
+            tokenProvider = { if (it == 1) "token-1" else null },
+            client = drive.client,
+            cache = FakeCache()
+        )
+        val result = service.searchDriveArchivesDetailed("atlas launch")
+        assertEquals("network_unavailable", result.status)
+        assertTrue(result.networkUnavailable)
+        assertTrue(result.chunks.isEmpty())
+        assertTrue(result.retries in 1..4)
+        assertTrue(result.transientFailures >= 2)
+        assertTrue(result.unavailableReason.contains("network"))
+    }
+
+    @Test fun `authentication failure does not retry and reports auth unavailable`() {
+        val (drive, _, _) = fixtureDrive()
+        drive.requestOverride = { request ->
+            if (request.url.encodedPath == "/drive/v3/files" && request.method == "GET") 401 else null
+        }
+        val service = CloudArchiveService(
+            tokenProvider = { if (it == 1) "token-1" else null },
+            client = drive.client,
+            cache = FakeCache()
+        )
+        val result = service.searchDriveArchivesDetailed("atlas launch")
+        assertEquals("auth_unavailable", result.status)
+        assertTrue(result.authUnavailable)
+        assertEquals(0, result.retries)
+        assertTrue(result.httpFailureCodes.contains(401))
+        assertTrue(result.chunks.isEmpty())
+        assertTrue(result.unavailableReason.contains("authentication"))
+    }
+
+    @Test fun `missing tokens report auth unavailable without network calls`() {
+        val (drive, _, _) = fixtureDrive()
+        val service = CloudArchiveService(
+            tokenProvider = { null },
+            client = drive.client,
+            cache = FakeCache()
+        )
+        val result = service.searchDriveArchivesDetailed("atlas launch")
+        assertEquals("auth_unavailable", result.status)
+        assertTrue(result.authUnavailable)
+        assertEquals(0, result.authenticatedAccounts)
+        assertEquals(0, drive.requestCount)
+        assertTrue(result.unavailableReason.isNotBlank())
+    }
+
+    @Test fun `cancellation during retry stops promptly without downloading archives`() {
+        val (drive, _, _) = fixtureDrive()
+        var cancelled = false
+        var folderCalls = 0
+        drive.requestOverride = { request ->
+            if (request.url.encodedPath == "/drive/v3/files" && request.method == "GET" && folderCalls++ == 0) {
+                cancelled = true
+                503
+            } else null
+        }
+        val service = CloudArchiveService(
+            tokenProvider = { if (it == 1) "token-1" else null },
+            client = drive.client,
+            cache = FakeCache()
+        )
+        val result = service.searchDriveArchivesDetailed("atlas launch", isCancelled = { cancelled })
+        assertEquals("cancelled", result.status)
+        assertTrue(result.cancelled)
+        assertEquals(1, result.retries)
+        assertEquals(1, drive.requestCount)
+        assertTrue(result.chunks.isEmpty())
+        assertTrue(result.unavailableReason.contains("cancelled"))
+        assertFalse(result.authUnavailable)
+    }
+
+    @Test fun `immediate external cancellation makes no requests`() {
+        val (drive, _, _) = fixtureDrive()
+        val service = CloudArchiveService(
+            tokenProvider = { if (it == 1) "token-1" else null },
+            client = drive.client,
+            cache = FakeCache()
+        )
+        val result = service.searchDriveArchivesDetailed("atlas launch", isCancelled = { true })
+        assertEquals("cancelled", result.status)
+        assertTrue(result.cancelled)
+        assertTrue(result.chunks.isEmpty())
+        assertEquals(0, drive.requestCount)
+        assertFalse(result.authUnavailable)
+    }
+
+    @Test fun `tampered archive fails integrity verification and is excluded`() {
+        val (drive, _, _) = fixtureDrive()
+        drive.replaceContent("token-1", "file-old", "tampered archive bytes".toByteArray())
+        val service = CloudArchiveService(
+            tokenProvider = { if (it == 1) "token-1" else null },
+            client = drive.client,
+            cache = FakeCache()
+        )
+        val result = service.searchDriveArchivesDetailed("atlas launch")
+        assertEquals("integrity_failure", result.status)
+        assertTrue(result.integrityFailures >= 1)
+        assertTrue(result.integrityReasons.any { it.contains("sha256") })
+        assertTrue(result.chunks.isEmpty())
+        assertTrue(result.unavailableReason.contains("integrity"))
+        assertEquals(0, result.archivesRetrieved)
+    }
+
+    @Test fun `clean manifest miss reports no matching archive with blank unavailable reason`() {
+        val (drive, _, _) = fixtureDrive()
+        val service = CloudArchiveService(
+            tokenProvider = { if (it == 1) "token-1" else null },
+            client = drive.client,
+            cache = FakeCache()
+        )
+        val result = service.searchDriveArchivesDetailed("quantum astronomy spreadsheet")
+        assertEquals("no_matching_archive", result.status)
+        assertEquals(0, result.archiveCandidates)
+        assertTrue(result.chunks.isEmpty())
+        assertTrue(result.unavailableReason.isBlank())
+        assertFalse(result.authUnavailable)
+        assertFalse(result.networkUnavailable)
     }
 }

@@ -71,6 +71,14 @@ internal object QueryUnderstanding {
         "faisla" to "decision", "nirnay" to "decision", "tarika" to "procedure", "prakriya" to "procedure",
         "samay" to "time", "din" to "date", "aaj" to "today", "kal" to "date", "malik" to "owner",
         "shuru" to "launch", "shuruaat" to "launch", "suraksha" to "security", "gopniya" to "private",
+        "hum" to "we", "humne" to "we", "humein" to "we", "hume" to "we", "maine" to "i",
+        "tumne" to "you", "aapne" to "you", "bataya" to "said", "kaha" to "said", "kahi" to "said",
+        "bola" to "said", "boli" to "said", "baat" to "discuss", "baatein" to "discuss",
+        "charcha" to "discuss", "discuss" to "discuss", "pichhle" to "last", "pichle" to "last",
+        "pichhli" to "last", "pichli" to "last", "hafte" to "week", "hafta" to "week",
+        "mahine" to "month", "mahina" to "month", "saal" to "year", "sal" to "year",
+        "purana" to "old", "purani" to "old", "purane" to "old", "itihas" to "history",
+        "pehle" to "before", "parso" to "date", "kabhi" to "once",
         "क्या" to "what", "कौन" to "who", "किसने" to "who", "कब" to "when", "कहाँ" to "where",
         "कहां" to "where", "क्यों" to "why", "कैसे" to "how", "मेरा" to "my", "मेरी" to "my",
         "मेरे" to "my", "मुझे" to "me", "मैं" to "i", "में" to "in", "है" to "be", "हैं" to "be",
@@ -78,7 +86,13 @@ internal object QueryUnderstanding {
         "से" to "from", "और" to "and", "या" to "or", "नहीं" to "not", "पसंद" to "prefer",
         "याद" to "remember", "नाम" to "name", "लक्ष्य" to "goal", "प्रोजेक्ट" to "project",
         "परियोजना" to "project", "योजना" to "plan", "स्थिति" to "status", "निर्णय" to "decision",
-        "तरीका" to "procedure", "समय" to "time", "आज" to "today", "कल" to "date", "मालिक" to "owner"
+        "तरीका" to "procedure", "समय" to "time", "आज" to "today", "कल" to "date", "मालिक" to "owner",
+        "हम" to "we", "हमने" to "we", "मैंने" to "i", "आपने" to "you", "बताया" to "said",
+        "कहा" to "said", "कही" to "said", "बोला" to "said", "बात" to "discuss", "चर्चा" to "discuss",
+        "पिछले" to "last", "पिछली" to "last", "हफ्ते" to "week", "सप्ताह" to "week",
+        "महीने" to "month", "महीना" to "month", "साल" to "year", "वर्ष" to "year",
+        "पुराना" to "old", "पुरानी" to "old", "इतिहास" to "history", "पहले" to "before",
+        "परसों" to "date"
     )
 
     private val synonymGroups = listOf(
@@ -97,7 +111,9 @@ internal object QueryUnderstanding {
         setOf("user", "profile", "personal", "name", "prefer", "language"),
         setOf("remember", "memory", "recall", "forget", "know", "yaad"),
         setOf("security", "privacy", "private", "encrypt", "encrypted", "vault", "secret"),
-        setOf("cloud", "drive", "backup", "archive", "sync", "restore")
+        setOf("cloud", "drive", "backup", "archive", "sync", "restore"),
+        setOf("history", "historical", "past", "previous", "previously", "earlier", "itihas"),
+        setOf("discuss", "discussed", "discussion", "talk", "talked", "conversation", "said", "told", "kaha", "bataya", "bola")
     )
 
     private val intentionKeywords = mapOf(
@@ -116,7 +132,14 @@ internal object QueryUnderstanding {
     )
 
     private val dateRegex = Regex(
-        "(?i)\\b(?:\\d{4}-\\d{2}-\\d{2}|\\d{1,2}[/-]\\d{1,2}[/-]\\d{2,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\s+\\d{1,2}(?:,?\\s+\\d{2,4})?|\\d{1,2}\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*|today|tomorrow|yesterday|this week|next week|last week|aaj|kal)\\b"
+        "(?i)(?:\\b(?:\\d{4}-\\d{2}-\\d{2}|\\d{1,2}[/-]\\d{1,2}[/-]\\d{2,4}|" +
+            "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\s+\\d{1,2}(?:,?\\s+\\d{2,4})?|" +
+            "\\d{1,2}\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*|" +
+            "today|tomorrow|yesterday|tonight|last\\s+night|this\\s+(?:week|month|year)|" +
+            "next\\s+(?:week|month|year)|last\\s+(?:week|month|year)|past\\s+(?:week|month|year)|" +
+            "aaj|kal|parso|pichh?l[ei]\\s+(?:hafte?|mahin[ae]|saal|sal)|is\\s+(?:hafte?|mahin[ae]|saal|sal)|" +
+            "agle\\s+(?:hafte?|mahin[ae]|saal|sal)|pehle)\\b)|" +
+            "(?:आज|कल|परसों|पिछल(?:े|ी)\\s+(?:हफ्ते?|सप्ताह|महीन(?:े|ा)|साल|वर्ष)|इस\\s+(?:हफ्ते?|महीने|साल)|पहले)"
     )
 
     private val aliases: Map<String, Set<String>> by lazy {
@@ -166,6 +189,9 @@ internal object QueryUnderstanding {
             "process", "steps", "workflow", "routine", "instructions", "tarika" -> "procedure"
             "progress", "state", "stage", "phase", "development", "sthiti" -> "status"
             "excluded", "avoid", "never", "negative", "dislike" -> "exclude"
+            "discussed", "discussion", "talked", "talks", "conversation", "baat", "charcha" -> "discuss"
+            "histories", "historical", "itihas" -> "history"
+            "past", "previous", "previously", "earlier" -> "history"
             else -> lower
         }
     }
@@ -439,7 +465,9 @@ internal object RetrievalDiagnosticsPolicy {
         decision: RetrievalEvidencePolicy.LocalDecision?,
         promptChars: Int,
         fromCache: Int,
-        durationMs: Long
+        durationMs: Long,
+        driveStatus: String = "",
+        driveUnavailableReason: String = ""
     ): String = org.json.JSONObject()
         .put("queryHash", queryHash(profile.original))
         .put("queryTermCount", profile.terms.size)
@@ -454,6 +482,8 @@ internal object RetrievalDiagnosticsPolicy {
         .put("fallbackReasons", decision?.reasons ?: emptyList<String>())
         .put("promptChars", promptChars)
         .put("durationMs", durationMs)
+        .put("driveStatus", driveStatus.take(48))
+        .put("driveUnavailableReason", driveUnavailableReason.take(120))
         .toString()
 }
 

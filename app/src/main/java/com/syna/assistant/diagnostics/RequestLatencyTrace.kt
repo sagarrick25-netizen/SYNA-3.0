@@ -26,7 +26,12 @@ class RequestLatencyTrace(
             "firstTokenMs",
             "fullGenerationMs",
             "ttsInitMs",
-            "ttsFirstAudibleMs"
+            "ttsFirstAudibleMs",
+            "voiceRequestMs",
+            "voiceTokenMs",
+            "voiceTtsMs",
+            "voicePlaybackMs",
+            "voiceReleaseMs"
         )
         val FLAGS = setOf(
             "greetingFastPath",

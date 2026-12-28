@@ -13,6 +13,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
@@ -196,10 +197,163 @@ class CloudArchiveService internal constructor(
         val fromCache: Boolean, val verified: Boolean = true
     )
 
+    /** Redacted structured outcome for automatic Drive fallback and diagnostics. */
+    data class DriveSearchResult(
+        val chunks: List<RetrievedChunk> = emptyList(),
+        val status: String = "no_matching_archive",
+        val unavailableReason: String = "",
+        val partialReasons: List<String> = emptyList(),
+        val authenticatedAccounts: Int = 0,
+        val foldersScanned: Int = 0,
+        val manifestsVerified: Int = 0,
+        val archiveCandidates: Int = 0,
+        val archivesRetrieved: Int = 0,
+        val chunksDownloaded: Int = 0,
+        val chunksFromCache: Int = 0,
+        val integrityFailures: Int = 0,
+        val integrityReasons: List<String> = emptyList(),
+        val retries: Int = 0,
+        val transientFailures: Int = 0,
+        val authUnavailable: Boolean = false,
+        val networkUnavailable: Boolean = false,
+        val cancelled: Boolean = false,
+        val exceptionTypes: List<String> = emptyList(),
+        val failedSteps: List<String> = emptyList(),
+        val httpFailureCodes: List<Int> = emptyList()
+    )
+
     private data class ArchiveCandidate(
         val account: Int, val folderId: String, val score: Double, val entry: JSONObject
     )
     private data class LocatedManifest(val id: String, val json: JSONObject?)
+    private data class ArchiveRetrievalOutcome(
+        val dataset: RetrievedDataset? = null,
+        val failureCode: String = ""
+    )
+
+    /** Per-search counters. Never stores query text, tokens, file names or archive contents. */
+    private class DriveSearchContext {
+        var isExternallyCancelled: () -> Boolean = { false }
+        var authenticatedAccounts = 0
+        var foldersScanned = 0
+        var manifestsVerified = 0
+        var archiveCandidates = 0
+        var archivesRetrieved = 0
+        var integrityFailures = 0
+        var authFailures = 0
+        var retries = 0
+        var transientFailures = 0
+        var networkUnavailable = false
+        var cancelled = false
+        val integrityReasons = LinkedHashSet<String>()
+        val exceptionTypes = LinkedHashSet<String>()
+        val failedSteps = LinkedHashSet<String>()
+        val httpFailureCodes = LinkedHashSet<Int>()
+
+        fun recordHttpFailure(code: Int, step: String) {
+            if (code >= 400) httpFailureCodes += code
+            failedSteps += step.take(48)
+            if (code == 401 || code == 403) authFailures++
+        }
+
+        fun recordException(error: Throwable, step: String) {
+            exceptionTypes += error.javaClass.simpleName.take(80).ifBlank { "Exception" }
+            failedSteps += step.take(48)
+        }
+
+        fun recordFailure(step: String) {
+            failedSteps += step.take(48)
+        }
+
+        fun recordAuthFailure(step: String) {
+            authFailures++
+            failedSteps += step.take(48)
+        }
+
+        fun recordIntegrityFailure(reason: String) {
+            integrityFailures++
+            integrityReasons += reason.take(80)
+            failedSteps += "integrity_check".take(48)
+        }
+
+        fun finalize(chunks: List<RetrievedChunk>): DriveSearchResult {
+            val boundedChunks = chunks.take(32)
+            val partial = LinkedHashSet<String>()
+            if (authenticatedAccounts > 0 && authFailures > 0) partial += "auth_unavailable"
+            if (networkUnavailable) partial += "network_unavailable"
+            if (integrityFailures > 0) partial += "integrity_failure"
+            val status = when {
+                cancelled -> "cancelled"
+                boundedChunks.isNotEmpty() -> "success"
+                (authenticatedAccounts == 0 || authFailures > 0) -> "auth_unavailable"
+                networkUnavailable -> "network_unavailable"
+                integrityFailures > 0 -> "integrity_failure"
+                exceptionTypes.isNotEmpty() -> "exception"
+                archiveCandidates > 0 || failedSteps.any { it.contains("manifest") || it == "folder_scan" } -> "unavailable"
+                else -> "no_matching_archive"
+            }
+            val unavailableReason = when {
+                boundedChunks.isNotEmpty() -> ""
+                status == "auth_unavailable" -> "Google Drive authentication is unavailable"
+                status == "network_unavailable" -> "Google Drive network or service is unavailable"
+                status == "integrity_failure" -> "Google Drive archive failed integrity verification"
+                status == "cancelled" -> "Google Drive archive check was cancelled"
+                status == "exception" -> "Google Drive archive check failed with an exception"
+                status == "unavailable" && archiveCandidates > 0 -> "a matching archive existed but no verified excerpt could be loaded"
+                status == "unavailable" -> "Google Drive archive metadata could not be checked"
+                else -> ""
+            }
+            if (boundedChunks.isEmpty() && archiveCandidates > 0 && status == "no_matching_archive") {
+                // Defensive; archive candidates without verified chunks should never look like a clean miss.
+                return DriveSearchResult(
+                    chunks = emptyList(),
+                    status = "unavailable",
+                    unavailableReason = "a matching archive existed but no verified excerpt could be loaded",
+                    partialReasons = partial.toList(),
+                    authenticatedAccounts = authenticatedAccounts,
+                    foldersScanned = foldersScanned,
+                    manifestsVerified = manifestsVerified,
+                    archiveCandidates = archiveCandidates,
+                    archivesRetrieved = archivesRetrieved,
+                    chunksDownloaded = 0,
+                    chunksFromCache = 0,
+                    integrityFailures = integrityFailures,
+                    integrityReasons = integrityReasons.take(12).toList(),
+                    retries = retries,
+                    transientFailures = transientFailures,
+                    authUnavailable = (!cancelled && authenticatedAccounts == 0) || authFailures > 0,
+                    networkUnavailable = networkUnavailable,
+                    cancelled = cancelled,
+                    exceptionTypes = exceptionTypes.take(10).toList(),
+                    failedSteps = failedSteps.take(16).toList(),
+                    httpFailureCodes = httpFailureCodes.take(10).toList()
+                )
+            }
+            return DriveSearchResult(
+                chunks = boundedChunks,
+                status = status,
+                unavailableReason = unavailableReason,
+                partialReasons = partial.toList(),
+                authenticatedAccounts = authenticatedAccounts,
+                foldersScanned = foldersScanned,
+                manifestsVerified = manifestsVerified,
+                archiveCandidates = archiveCandidates,
+                archivesRetrieved = archivesRetrieved,
+                chunksDownloaded = boundedChunks.size,
+                chunksFromCache = boundedChunks.count { it.fromCache },
+                integrityFailures = integrityFailures,
+                integrityReasons = integrityReasons.take(12).toList(),
+                retries = retries,
+                transientFailures = transientFailures,
+                authUnavailable = (!cancelled && authenticatedAccounts == 0) || authFailures > 0,
+                networkUnavailable = networkUnavailable,
+                cancelled = cancelled,
+                exceptionTypes = exceptionTypes.take(10).toList(),
+                failedSteps = failedSteps.take(16).toList(),
+                httpFailureCodes = httpFailureCodes.take(10).toList()
+            )
+        }
+    }
 
     private fun driveToken(account: Int): String? =
         runCatching { tokenProvider(account) }.getOrNull()?.takeIf(String::isNotBlank)
@@ -248,45 +402,78 @@ class CloudArchiveService internal constructor(
      * may satisfy the request for 3 days; on a miss or expiry the file metadata, versioned
      * manifest and downloaded SHA-256 must all agree before bytes are cached or returned.
      */
-    fun retrieveDriveArchive(remoteReference: String): RetrievedDataset? {
+    fun retrieveDriveArchive(remoteReference: String): RetrievedDataset? =
+        retrieveDriveArchiveInternal(remoteReference, null).dataset
+
+    private fun retrieveDriveArchiveInternal(
+        remoteReference: String,
+        ctx: DriveSearchContext?
+    ): ArchiveRetrievalOutcome {
+        fun failed(code: String): ArchiveRetrievalOutcome {
+            ctx?.recordFailure(code)
+            return ArchiveRetrievalOutcome(failureCode = code)
+        }
         val parts = remoteReference.split(':', limit = 3)
-        if (parts.size != 3 || parts[0] != "drive") return null
-        val account = parts[1].toIntOrNull()?.takeIf { it in 1..2 } ?: return null
-        val fileId = parts[2].takeIf { it.isNotBlank() && it.length <= 256 && it.none { ch -> ch.isWhitespace() || ch == '/' } } ?: return null
+        if (parts.size != 3 || parts[0] != "drive") return failed("invalid_reference")
+        val account = parts[1].toIntOrNull()?.takeIf { it in 1..2 } ?: return failed("invalid_account")
+        val fileId = parts[2].takeIf { it.isNotBlank() && it.length <= 256 && it.none { ch -> ch.isWhitespace() || ch == '/' } }
+            ?: return failed("invalid_file")
         cache?.get(remoteReference)?.let { cached ->
             val cacheValid = cached.remoteReference == remoteReference && cached.payload.isNotEmpty() &&
                 sha256(cached.payload).equals(cached.sha256, true)
             if (cacheValid) {
-                return RetrievedDataset(cached.datasetId, cached.name, cached.mimeType, remoteReference, cached.payload, fromCache = true)
+                return ArchiveRetrievalOutcome(
+                    RetrievedDataset(cached.datasetId, cached.name, cached.mimeType, remoteReference, cached.payload, fromCache = true)
+                )
             }
             cached.payload.fill(0)
+            if (ctx != null) ctx.recordIntegrityFailure("cache_sha256_mismatch")
         }
-        val token = driveToken(account) ?: return null
-        val metadata = getFileMetadata(token, fileId) ?: return null
-        if (metadata.optBoolean("trashed", false)) return null
-        val props = metadata.optJSONObject("appProperties") ?: return null
-        val expectedHash = props.optString("synaSha256").trim().takeIf { DriveManifest.isSha256(it) } ?: return null
-        val datasetId = props.optString("synaDatasetId").trim().takeIf(String::isNotBlank) ?: return null
-        val parentId = metadata.optJSONArray("parents")?.optString(0)?.takeIf(String::isNotBlank) ?: return null
+        val token = driveToken(account) ?: run {
+            ctx?.recordAuthFailure("token_unavailable")
+            return ArchiveRetrievalOutcome(failureCode = "token_unavailable")
+        }
+        val metadata = getFileMetadata(token, fileId, ctx) ?: return failed("metadata_unavailable")
+        if (metadata.optBoolean("trashed", false)) return failed("archive_trashed")
+        val props = metadata.optJSONObject("appProperties") ?: return failed("metadata_properties_missing")
+        val expectedHash = props.optString("synaSha256").trim().takeIf { DriveManifest.isSha256(it) }
+            ?: return failed("metadata_hash_invalid")
+        val datasetId = props.optString("synaDatasetId").trim().takeIf(String::isNotBlank)
+            ?: return failed("metadata_dataset_missing")
+        val parentId = metadata.optJSONArray("parents")?.optString(0)?.takeIf(String::isNotBlank)
+            ?: return failed("metadata_parent_missing")
         // Only files still living inside a verified SYNA-owned folder are accepted.
-        if (!isSynaOwnedFolder(token, parentId)) return null
-        val manifest = loadManifestForFolder(token, parentId, account, repair = false)
+        if (!isSynaOwnedFolder(token, parentId, ctx)) {
+            ctx?.recordIntegrityFailure("folder_ownership_verification_failed")
+            return ArchiveRetrievalOutcome(failureCode = "folder_ownership_verification_failed")
+        }
+        val manifest = loadManifestForFolder(token, parentId, account, repair = false, ctx = ctx)
         val manifestVerified = DriveManifest.verifiedEntry(manifest, datasetId, fileId, expectedHash)
         if (!manifestVerified) {
             // Backward compatibility for legacy archives whose manifest entry was missing
             // or interrupted: accept only the current file's own SYNA metadata, which
             // carries the same dataset id and SHA-256, inside the verified SYNA folder.
-            val recovered = DriveManifest.recoveredEntryFromDriveMetadata(metadata, account) ?: return null
-            if (recovered.optString("datasetId") != datasetId || recovered.optString("sha256") != expectedHash ||
-                recovered.optString("fileId") != fileId) return null
+            val recovered = DriveManifest.recoveredEntryFromDriveMetadata(metadata, account)
+            if (recovered == null || recovered.optString("datasetId") != datasetId ||
+                recovered.optString("sha256") != expectedHash || recovered.optString("fileId") != fileId) {
+                ctx?.recordIntegrityFailure("manifest_identity_verification_failed")
+                return ArchiveRetrievalOutcome(failureCode = "manifest_identity_verification_failed")
+            }
         }
         val expectedChunks = DriveManifest.chunkDescriptorsFor(manifest, datasetId, fileId)
-        val bytes = downloadDriveChunked(token, fileId, expectedHash, expectedChunks) ?: return null
-        if (!sha256(bytes).equals(expectedHash, true)) { bytes.fill(0); return null }
+        val bytes = downloadDriveChunked(token, fileId, expectedHash, expectedChunks, ctx)
+            ?: return failed("chunk_download_failed")
+        if (!sha256(bytes).equals(expectedHash, true)) {
+            bytes.fill(0)
+            ctx?.recordIntegrityFailure("full_sha256_mismatch")
+            return ArchiveRetrievalOutcome(failureCode = "full_sha256_mismatch")
+        }
         val name = metadata.optString("name")
         val mimeType = metadata.optString("mimeType", "application/octet-stream")
-        cache?.put(remoteReference, datasetId, name, mimeType, expectedHash, bytes)
-        return RetrievedDataset(datasetId, name, mimeType, remoteReference, bytes, fromCache = false)
+        runCatching { cache?.put(remoteReference, datasetId, name, mimeType, expectedHash, bytes) }
+        return ArchiveRetrievalOutcome(
+            RetrievedDataset(datasetId, name, mimeType, remoteReference, bytes, fromCache = false)
+        )
     }
 
     /**
@@ -295,23 +482,75 @@ class CloudArchiveService internal constructor(
      * matching archives through the integrity-verified chunked path. Stored account slots
      * are ignored for source references; the current account's token is always used.
      */
-    fun searchDriveArchives(query: String, maxArchives: Int = 3, maxChunksPerArchive: Int = 4): List<RetrievedChunk> {
+    fun searchDriveArchives(query: String, maxArchives: Int = 3, maxChunksPerArchive: Int = 4): List<RetrievedChunk> =
+        searchDriveArchivesDetailed(query, maxArchives = maxArchives, maxChunksPerArchive = maxChunksPerArchive).chunks
+
+    /**
+     * Same bounded fallback as [searchDriveArchives], additionally returning a redacted
+     * structured status for diagnostics and unavailable-archive prompt notices.
+     */
+    fun searchDriveArchivesDetailed(
+        query: String,
+        requestId: String = "",
+        maxArchives: Int = 3,
+        maxChunksPerArchive: Int = 4,
+        isCancelled: () -> Boolean = { false }
+    ): DriveSearchResult {
+        val ctx = DriveSearchContext()
+        ctx.isExternallyCancelled = isCancelled
         val results = mutableListOf<RetrievedChunk>()
         val archiveLimit = maxArchives.coerceIn(1, 8)
         val chunksPerArchive = maxChunksPerArchive.coerceIn(1, 12)
+        val maxResultChunks = archiveLimit * chunksPerArchive
+        fun shouldStop(): Boolean {
+            if (ctx.cancelled) return true
+            if (ctx.isExternallyCancelled() || Thread.currentThread().isInterrupted) {
+                ctx.cancelled = true
+                ctx.recordFailure("cancelled")
+                return true
+            }
+            return false
+        }
         val candidates = mutableListOf<ArchiveCandidate>()
         for (account in 1..2) {
-            val token = driveToken(account) ?: continue
-            val folders = runCatching { findSynaFolders(token) }.getOrNull().orEmpty()
+            if (shouldStop()) break
+            val token = driveToken(account)
+            if (token == null) {
+                ctx.recordFailure("auth_unavailable")
+                continue
+            }
+            ctx.authenticatedAccounts++
+            val folders = runCatching { findSynaFolders(token, ctx) }.getOrElse { error ->
+                ctx.recordException(error, "folder_discovery")
+                emptyList()
+            }
+            ctx.foldersScanned += folders.size
             for (folderId in folders) {
-                val manifest = runCatching { loadManifestForFolder(token, folderId, account, repair = true) }.getOrNull() ?: continue
+                if (shouldStop()) break
+                val manifest = runCatching {
+                    loadManifestForFolder(token, folderId, account, repair = true, ctx = ctx)
+                }.getOrElse { error ->
+                    ctx.recordException(error, "manifest_load")
+                    null
+                }
+                if (manifest == null) {
+                    ctx.recordFailure("manifest_load")
+                    continue
+                }
+                ctx.manifestsVerified++
                 val discovered = DriveManifest.discoverableArchives(manifest, account)
                 if (discovered.isNotEmpty()) {
                     runCatching { cache?.importDiscoveredArchives(account, discovered) }
+                        .onFailure { ctx.recordException(it, "manifest_index_import") }
                 }
-                val ranked = DriveManifest.rankedEntries(manifest, query, archiveLimit)
+                val ranked = runCatching { DriveManifest.rankedEntries(manifest, query, archiveLimit) }
+                    .getOrElse { error ->
+                        ctx.recordException(error, "manifest_rank")
+                        emptyList()
+                    }
                 for ((score, entry) in ranked) {
                     if (DriveManifest.sourceReferenceFor(entry, account) != null) {
+                        ctx.archiveCandidates++
                         candidates += ArchiveCandidate(account, folderId, score, entry)
                     }
                 }
@@ -323,16 +562,25 @@ class CloudArchiveService internal constructor(
             .thenBy { it.entry.optString("datasetId") })
         val seenRefs = mutableSetOf<String>()
         val seenDatasets = mutableSetOf<String>()
-        var archivesRetrieved = 0
+        var archiveAttempts = 0
+        // Strictly bounded: at most maxArchives archive downloads are attempted and at
+        // most maxArchives * maxChunksPerArchive chunks enter the prompt context.
         for (candidate in candidates) {
-            if (results.size >= archiveLimit * chunksPerArchive || archivesRetrieved >= archiveLimit) break
+            if (shouldStop()) break
+            if (results.size >= maxResultChunks || ctx.archivesRetrieved >= archiveLimit || archiveAttempts >= archiveLimit) break
             val remoteReference = DriveManifest.sourceReferenceFor(candidate.entry, candidate.account) ?: continue
             if (!seenRefs.add(remoteReference)) continue
             val datasetIdentity = candidate.entry.optString("datasetId") + ":" +
                 candidate.entry.optString("sha256").lowercase()
             if (!seenDatasets.add(datasetIdentity)) continue
-            val retrieved = runCatching { retrieveDriveArchive(remoteReference) }.getOrNull() ?: continue
-            archivesRetrieved++
+            archiveAttempts++
+            val outcome = runCatching { retrieveDriveArchiveInternal(remoteReference, ctx) }
+                .getOrElse { error ->
+                    ctx.recordException(error, "archive_retrieve")
+                    ArchiveRetrievalOutcome(failureCode = "archive_retrieve")
+                }
+            val retrieved = outcome.dataset ?: continue
+            ctx.archivesRetrieved++
             try {
                 val mime = retrieved.mimeType.lowercase()
                 val extension = retrieved.name.substringAfterLast('.', "").lowercase()
@@ -344,14 +592,25 @@ class CloudArchiveService internal constructor(
                         .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                         .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
                         .decode(java.nio.ByteBuffer.wrap(retrieved.content)).toString()
-                }.getOrNull() ?: continue
+                }.getOrNull()
+                if (text == null) {
+                    ctx.recordFailure("text_decode_failed")
+                    continue
+                }
                 if (MemoryStoragePolicy.appearsToContainSecret(text)) continue
                 val chunks = ContentChunker.chunk(TextNormalizer.normalizeLineEndings(text))
-                if (!ContentChunker.verify(chunks)) continue
+                if (!ContentChunker.verify(chunks)) {
+                    ctx.recordIntegrityFailure("text_chunk_integrity_failed")
+                    continue
+                }
                 val selected = RelevantChunkSelector.select(chunks, query, chunksPerArchive)
                 val contentSha = sha256(retrieved.content)
                 for ((chunk, _) in selected) {
-                    if (!ContentChunker.verify(listOf(chunk))) continue
+                    if (results.size >= maxResultChunks) break
+                    if (!ContentChunker.verify(listOf(chunk))) {
+                        ctx.recordIntegrityFailure("chunk_hash_verification_failed")
+                        continue
+                    }
                     results += RetrievedChunk(
                         datasetId = retrieved.datasetId,
                         name = retrieved.name,
@@ -368,7 +627,7 @@ class CloudArchiveService internal constructor(
                 retrieved.content.fill(0)
             }
         }
-        return results
+        return ctx.finalize(results)
     }
 
     /**
@@ -398,43 +657,65 @@ class CloudArchiveService internal constructor(
     }
 
     /** Marker-scoped discovery first; legacy root folder is accepted only after verifying SYNA content. */
-    private fun findSynaFolders(token: String): List<String> {
+    private fun findSynaFolders(token: String, ctx: DriveSearchContext? = null): List<String> {
         val out = LinkedHashSet<String>()
-        listDriveFileIds(token, DriveManifest.folderQuery())?.let { out.addAll(it) }
-        listDriveFileIds(token, DriveManifest.legacyFolderNameQuery())?.forEach { candidate ->
-            if (candidate !in out && isVerifiedLegacySynaFolder(token, candidate)) out.add(candidate)
+        val direct = listDriveFileIds(token, DriveManifest.folderQuery(), ctx)
+        if (direct == null) ctx?.recordFailure("folder_scan") else out.addAll(direct)
+        val legacy = listDriveFileIds(token, DriveManifest.legacyFolderNameQuery(), ctx)
+        if (legacy == null) {
+            ctx?.recordFailure("legacy_folder_scan")
+        } else {
+            legacy.forEach { candidate ->
+                if (candidate !in out && isVerifiedLegacySynaFolder(token, candidate, ctx)) out.add(candidate)
+            }
         }
         return out.toList()
     }
 
-    private fun isVerifiedLegacySynaFolder(token: String, folderId: String): Boolean {
+    private fun isVerifiedLegacySynaFolder(token: String, folderId: String, ctx: DriveSearchContext? = null): Boolean {
         // A pre-marker folder named "SYNA" is accepted only when it actually contains
         // files carrying SYNA's private dataset identity properties. A folder that merely
         // has the same name (even with an unrelated syna-manifest.json name) is ignored.
-        return listDriveMetadata(token, DriveManifest.datasetFilesQuery(folderId))?.isNotEmpty() == true
+        val files = listDriveMetadata(token, DriveManifest.datasetFilesQuery(folderId), ctx = ctx)
+        if (files == null) ctx?.recordFailure("legacy_folder_verify")
+        return files?.isNotEmpty() == true
     }
 
-    private fun isSynaOwnedFolder(token: String, folderId: String): Boolean {
-        val meta = getFileMetadata(token, folderId) ?: return false
+    private fun isSynaOwnedFolder(token: String, folderId: String, ctx: DriveSearchContext? = null): Boolean {
+        val meta = getFileMetadata(token, folderId, ctx) ?: return false
         if (meta.optBoolean("trashed", false)) return false
         if (meta.optString("mimeType") != "application/vnd.google-apps.folder") return false
         if (meta.optJSONObject("appProperties")?.optString("synaRole") == DriveManifest.FOLDER_ROLE) return true
         if (meta.optString("name") != DriveManifest.FOLDER_NAME) return false
-        return isVerifiedLegacySynaFolder(token, folderId)
+        return isVerifiedLegacySynaFolder(token, folderId, ctx)
     }
 
-    private fun locateManifest(token: String, folderId: String): LocatedManifest? {
-        val id = listDriveFileIds(token, DriveManifest.manifestInFolderQuery(folderId))?.firstOrNull()
-            ?: listDriveFileIds(token, DriveManifest.manifestFileNameInFolderQuery(folderId))?.firstOrNull()
+    private fun locateManifest(token: String, folderId: String, ctx: DriveSearchContext? = null): LocatedManifest? {
+        val id = listDriveFileIds(token, DriveManifest.manifestInFolderQuery(folderId), ctx)?.firstOrNull()
+            ?: listDriveFileIds(token, DriveManifest.manifestFileNameInFolderQuery(folderId), ctx)?.firstOrNull()
             ?: return null
-        val json = downloadJson(token, id)?.takeIf { DriveManifest.isValidManifest(it) }
+        val json = downloadJson(token, id, ctx)
+        if (json == null) {
+            ctx?.recordFailure("manifest_download")
+            return null
+        }
+        if (!DriveManifest.isValidManifest(json)) {
+            ctx?.recordFailure("manifest_invalid")
+            return null
+        }
         return LocatedManifest(id, json)
     }
 
-    private fun loadManifestForFolder(token: String, folderId: String, account: Int, repair: Boolean): JSONObject? {
-        val located = runCatching { locateManifest(token, folderId) }.getOrNull()
+    private fun loadManifestForFolder(
+        token: String,
+        folderId: String,
+        account: Int,
+        repair: Boolean,
+        ctx: DriveSearchContext? = null
+    ): JSONObject? {
+        val located = runCatching { locateManifest(token, folderId, ctx) }.getOrNull()
         val manifest = located?.json
-        val recovered = runCatching { recoverEntriesFromFolder(token, folderId, account) }.getOrNull().orEmpty()
+        val recovered = runCatching { recoverEntriesFromFolder(token, folderId, account, ctx) }.getOrNull().orEmpty()
         val merged = if (recovered.isEmpty()) manifest else DriveManifest.mergeRecoveredEntries(manifest, recovered)
         val changed = merged != null && (manifest == null ||
             merged.optInt("manifestVersion", 0) > manifest.optInt("manifestVersion", 0))
@@ -443,13 +724,19 @@ class CloudArchiveService internal constructor(
             // index if missing, or repair SYNA's own corrupt/interrupted manifest file;
             // unrelated Drive folders and files are never touched.
             runCatching { persistManifest(token, folderId, located?.id, merged!!) }
+                .onFailure { ctx?.recordException(it, "manifest_repair") }
         }
         return merged
     }
 
     /** Recovers entries whose dataset file exists but whose manifest update was interrupted/missing. */
-    private fun recoverEntriesFromFolder(token: String, folderId: String, account: Int): List<JSONObject> {
-        val files = listDriveMetadata(token, DriveManifest.datasetFilesQuery(folderId)) ?: return emptyList()
+    private fun recoverEntriesFromFolder(
+        token: String,
+        folderId: String,
+        account: Int,
+        ctx: DriveSearchContext? = null
+    ): List<JSONObject> {
+        val files = listDriveMetadata(token, DriveManifest.datasetFilesQuery(folderId), ctx = ctx) ?: return emptyList()
         val byDatasetId = LinkedHashMap<String, JSONObject>()
         for (meta in files) {
             val parents = meta.optJSONArray("parents")
@@ -465,6 +752,115 @@ class CloudArchiveService internal constructor(
     }
 
     /**
+     * Executes one GET request. Only transient transport failures (IOException/timeouts)
+     * and transient HTTP statuses (429/5xx) are retried with bounded backoff. Auth,
+     * ownership and integrity failures are never retried. Context metadata contains
+     * only fixed step names, class names and status codes — never URLs, tokens or data.
+     */
+    private fun <T> executeDriveCall(
+        request: Request,
+        ctx: DriveSearchContext?,
+        step: String,
+        retryTransient: Boolean = true,
+        block: (okhttp3.Response) -> T?
+    ): T? {
+        if (ctx == null) {
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) null else block(response)
+            }
+        }
+        var attempt = 0
+        while (true) {
+            if (ctx.cancelled || ctx.isExternallyCancelled() || Thread.currentThread().isInterrupted) {
+                ctx.cancelled = true
+                ctx.recordFailure("cancelled")
+                return null
+            }
+            var retry = false
+            try {
+                val value = client.newCall(request).execute().use { response ->
+                    val code = response.code
+                    if (code >= 400 || !response.isSuccessful) {
+                        ctx.recordHttpFailure(code, step)
+                        if (retryTransient && isTransientDriveHttp(code)) {
+                            ctx.transientFailures++
+                            if (attempt < MAX_DRIVE_RETRIES) {
+                                retry = true
+                                null
+                            } else {
+                                ctx.networkUnavailable = true
+                                null
+                            }
+                        } else {
+                            null
+                        }
+                    } else {
+                        block(response)
+                    }
+                }
+                if (!retry) return value
+            } catch (e: IOException) {
+                if (Thread.currentThread().isInterrupted) {
+                    ctx.cancelled = true
+                    ctx.recordFailure("cancelled")
+                    return null
+                }
+                ctx.recordException(e, step)
+                ctx.transientFailures++
+                if (attempt < MAX_DRIVE_RETRIES) {
+                    retry = true
+                } else {
+                    ctx.networkUnavailable = true
+                    return null
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                ctx.cancelled = true
+                ctx.recordFailure("cancelled")
+                return null
+            } catch (e: Throwable) {
+                ctx.recordException(e, step)
+                return null
+            }
+            if (retry) {
+                attempt++
+                ctx.retries++
+                if (!sleepBeforeDriveRetry(attempt, ctx)) return null
+            } else {
+                return null
+            }
+        }
+    }
+
+    private fun isTransientDriveHttp(code: Int): Boolean = code == 429 || code in 500..599
+
+    private fun sleepBeforeDriveRetry(attempt: Int, ctx: DriveSearchContext): Boolean {
+        val delayMs = minOf(1_000L, 150L * (1L shl (attempt - 1).coerceIn(0, 3)))
+        return try {
+            val deadline = System.nanoTime() + delayMs * 1_000_000L
+            while (System.nanoTime() < deadline) {
+                if (ctx.cancelled || ctx.isExternallyCancelled() || Thread.currentThread().isInterrupted) {
+                    ctx.cancelled = true
+                    ctx.recordFailure("cancelled")
+                    return false
+                }
+                val remainingMs = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                Thread.sleep(minOf(remainingMs, 25L))
+            }
+            if (ctx.cancelled || ctx.isExternallyCancelled() || Thread.currentThread().isInterrupted) {
+                ctx.cancelled = true
+                ctx.recordFailure("cancelled")
+                false
+            } else true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            ctx.cancelled = true
+            ctx.recordFailure("cancelled")
+            false
+        }
+    }
+
+    /**
      * Reads a Drive file in bounded byte ranges. Each range is verified against
      * manifest chunk digests when present; the reassembled bytes must match the
      * authoritative full-file SHA-256. Servers that ignore Range fall back to a
@@ -474,11 +870,16 @@ class CloudArchiveService internal constructor(
         token: String,
         fileId: String,
         expectedHash: String,
-        expectedChunks: List<ChunkIntegrity.ByteChunk>
+        expectedChunks: List<ChunkIntegrity.ByteChunk>,
+        ctx: DriveSearchContext? = null
     ): ByteArray? {
+        val maxArchiveBytes = 32L * 1024 * 1024
         if (expectedChunks.isNotEmpty()) {
             val total = expectedChunks.maxOf { it.offset + it.length }
-            if (total <= 0L || total > 32L * 1024 * 1024) return null
+            if (total <= 0L || total > maxArchiveBytes) {
+                ctx?.recordIntegrityFailure("manifest_chunk_layout_invalid")
+                return null
+            }
             val out = ByteArray(total.toInt())
             for (chunk in expectedChunks) {
                 val end = chunk.offset + chunk.length - 1
@@ -486,19 +887,36 @@ class CloudArchiveService internal constructor(
                     .url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media")
                     .header("Authorization", "Bearer $token")
                     .header("Range", "bytes=${chunk.offset}-$end").get().build()
-                val bytes = client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return null
-                    val body = response.body ?: return null
-                    if (body.contentLength() > 32L * 1024 * 1024) return null
-                    if (response.code == 200) {
-                        val whole = body.bytes().takeIf { it.size <= 32 * 1024 * 1024 } ?: return null
-                        if (!sha256(whole).equals(expectedHash, true)) { whole.fill(0); return null }
-                        return whole
+                val bytes = executeDriveCall(request, ctx, "chunk_download") { response ->
+                    val body = response.body
+                    if (body == null) {
+                        ctx?.recordFailure("chunk_body_missing")
+                        null
+                    } else if (body.contentLength() > maxArchiveBytes) {
+                        ctx?.recordIntegrityFailure("chunk_size_limit")
+                        null
+                    } else if (response.code == 200) {
+                        val whole = body.bytes()
+                        if (whole.size > maxArchiveBytes) {
+                            whole.fill(0)
+                            ctx?.recordIntegrityFailure("archive_size_limit")
+                            null
+                        } else if (!sha256(whole).equals(expectedHash, true)) {
+                            whole.fill(0)
+                            ctx?.recordIntegrityFailure("full_sha256_mismatch")
+                            null
+                        } else whole
+                    } else if (response.code != 206) {
+                        ctx?.recordFailure("chunk_unexpected_status")
+                        null
+                    } else {
+                        val part = body.bytes()
+                        if (!ChunkIntegrity.verifyByteChunk(part, chunk)) {
+                            part.fill(0)
+                            ctx?.recordIntegrityFailure("chunk_sha256_mismatch")
+                            null
+                        } else part
                     }
-                    if (response.code != 206) return null
-                    val part = body.bytes()
-                    if (!ChunkIntegrity.verifyByteChunk(part, chunk)) return null
-                    part
                 } ?: return null
                 if (bytes.size == out.size && chunk.offset == 0L && chunk.index == 0 && bytes.size != chunk.length) {
                     // 200 response already contains the full verified body.
@@ -507,7 +925,11 @@ class CloudArchiveService internal constructor(
                 System.arraycopy(bytes, 0, out, chunk.offset.toInt(), bytes.size)
                 bytes.fill(0)
             }
-            if (!sha256(out).equals(expectedHash, true)) { out.fill(0); return null }
+            if (!sha256(out).equals(expectedHash, true)) {
+                out.fill(0)
+                ctx?.recordIntegrityFailure("full_sha256_mismatch")
+                return null
+            }
             return out
         }
         val out = ByteArrayOutputStream()
@@ -519,31 +941,68 @@ class CloudArchiveService internal constructor(
                 .url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media")
                 .header("Authorization", "Bearer $token")
                 .header("Range", "bytes=$offset-$end").get().build()
-            val result = client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body ?: return null
-                if (body.contentLength() > 32L * 1024 * 1024) return null
-                val bytes = body.bytes()
-                if (bytes.size > 32 * 1024 * 1024) return null
-                if (response.code == 200) {
-                    if (offset != 0L) return null
-                    if (!sha256(bytes).equals(expectedHash, true)) { bytes.fill(0); return null }
-                    return bytes
+            val downloaded = executeDriveCall(request, ctx, "chunk_download") { response ->
+                val body = response.body
+                if (body == null) {
+                    ctx?.recordFailure("chunk_body_missing")
+                    null
+                } else if (body.contentLength() > maxArchiveBytes) {
+                    ctx?.recordIntegrityFailure("chunk_size_limit")
+                    null
+                } else {
+                    val bytes = body.bytes()
+                    when {
+                        bytes.size > maxArchiveBytes -> {
+                            bytes.fill(0)
+                            ctx?.recordIntegrityFailure("archive_size_limit")
+                            null
+                        }
+                        response.code == 200 -> {
+                            if (offset != 0L || !sha256(bytes).equals(expectedHash, true)) {
+                                bytes.fill(0)
+                                if (offset == 0L) ctx?.recordIntegrityFailure("full_sha256_mismatch")
+                                null
+                            } else bytes to -1L
+                        }
+                        response.code != 206 || bytes.isEmpty() -> {
+                            bytes.fill(0)
+                            ctx?.recordFailure("chunk_unexpected_status")
+                            null
+                        }
+                        else -> {
+                            val range = response.header("Content-Range").orEmpty()
+                            val parsedTotal = range.substringAfter('/', "-").toLongOrNull()
+                            if (parsedTotal == null || parsedTotal <= 0L || parsedTotal > maxArchiveBytes ||
+                                offset + bytes.size > parsedTotal) {
+                                bytes.fill(0)
+                                ctx?.recordIntegrityFailure("content_range_invalid")
+                                null
+                            } else {
+                                bytes to parsedTotal
+                            }
+                        }
+                    }
                 }
-                if (response.code != 206 || bytes.isEmpty()) return null
-                val range = response.header("Content-Range").orEmpty()
-                val parsedTotal = range.substringAfter('/', "-").toLongOrNull() ?: return null
-                if (parsedTotal <= 0L || parsedTotal > 32L * 1024 * 1024) return null
-                if (offset + bytes.size > parsedTotal) return null
-                total = parsedTotal
-                bytes
             } ?: return null
+            val result = downloaded.first
+            val totalSize = downloaded.second
+            if (totalSize < 0L) return result
+            if (totalSize > maxArchiveBytes) {
+                result.fill(0)
+                ctx?.recordIntegrityFailure("archive_size_limit")
+                return null
+            }
             out.write(result)
             result.fill(0)
             offset += result.size
+            total = totalSize
         }
         val full = out.toByteArray()
-        if (!sha256(full).equals(expectedHash, true)) { full.fill(0); return null }
+        if (!sha256(full).equals(expectedHash, true)) {
+            full.fill(0)
+            ctx?.recordIntegrityFailure("full_sha256_mismatch")
+            return null
+        }
         return full
     }
 
@@ -695,28 +1154,39 @@ class CloudArchiveService internal constructor(
         }
     }
 
-    private fun getFileMetadata(token: String, fileId: String): JSONObject? {
+    private fun getFileMetadata(token: String, fileId: String, ctx: DriveSearchContext? = null): JSONObject? {
         val fields = enc("id,name,mimeType,appProperties,parents,trashed,createdTime,modifiedTime")
         val request = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?fields=$fields")
             .header("Authorization", "Bearer $token").get().build()
-        return client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+        val parsed = executeDriveCall(request, ctx, "file_metadata") { response ->
+            runCatching { JSONObject(response.body?.string().orEmpty()) }
+                .onFailure { ctx?.recordException(it, "file_metadata_parse") }
+                .getOrNull()
         }
+        if (parsed == null) ctx?.recordFailure("file_metadata_unavailable")
+        return parsed
     }
 
-    private fun downloadJson(token: String, fileId: String): JSONObject? {
+    private fun downloadJson(token: String, fileId: String, ctx: DriveSearchContext? = null): JSONObject? {
         val request = Request.Builder()
             .url("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media")
             .header("Authorization", "Bearer $token").get().build()
-        return client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+        val parsed = executeDriveCall(request, ctx, "manifest_download") { response ->
+            runCatching { JSONObject(response.body?.string().orEmpty()) }
+                .onFailure { ctx?.recordException(it, "manifest_parse") }
+                .getOrNull()
         }
+        if (parsed == null) ctx?.recordFailure("manifest_download_failed")
+        return parsed
     }
 
-    private fun listDriveMetadata(token: String, query: String, pageSize: Int = 100): List<JSONObject>? {
+    private fun listDriveMetadata(
+        token: String,
+        query: String,
+        pageSize: Int = 100,
+        ctx: DriveSearchContext? = null
+    ): List<JSONObject>? {
         val out = mutableListOf<JSONObject>()
         var pageToken: String? = null
         var pages = 0
@@ -729,10 +1199,14 @@ class CloudArchiveService internal constructor(
                 if (!pageToken.isNullOrBlank()) append("&pageToken=").append(enc(pageToken))
             }
             val request = Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
-            val page = client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body?.string().orEmpty()
-                runCatching { JSONObject(body) }.getOrNull() ?: return null
+            val page = executeDriveCall(request, ctx, "drive_list") { response ->
+                runCatching { JSONObject(response.body?.string().orEmpty()) }
+                    .onFailure { ctx?.recordException(it, "drive_list_parse") }
+                    .getOrNull()
+            }
+            if (page == null) {
+                ctx?.recordFailure("drive_list_failed")
+                return null
             }
             val files = page.optJSONArray("files")
             if (files != null) {
@@ -744,8 +1218,8 @@ class CloudArchiveService internal constructor(
         return out
     }
 
-    private fun listDriveFileIds(token: String, query: String): List<String>? =
-        listDriveMetadata(token, query)?.mapNotNull { it.optString("id").takeIf(String::isNotBlank) }
+    private fun listDriveFileIds(token: String, query: String, ctx: DriveSearchContext? = null): List<String>? =
+        listDriveMetadata(token, query, ctx = ctx)?.mapNotNull { it.optString("id").takeIf(String::isNotBlank) }
 
     private fun jsonBody(value: JSONObject) =
         value.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -758,6 +1232,8 @@ class CloudArchiveService internal constructor(
     private fun enc(value: String) = URLEncoder.encode(value, Charsets.UTF_8.name())
 
     companion object {
+        private const val MAX_DRIVE_RETRIES = 2
+
         private fun accountTokenProvider(accounts: CloudAccountManager): (Int) -> String? =
             { account -> runCatching { accounts.driveAccessToken(account) }.getOrNull() }
 
