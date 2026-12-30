@@ -32,6 +32,8 @@ private enum class TaskComplexity(val maxRounds: Int, val requestBudgetMs: Long)
 private class TierEscalationRequired(val nextTier: TaskTier, val plannedActions: Int) :
     IllegalStateException("Task plan requires the ${nextTier.id} tier")
 
+private data class ValidatedToolCall(val id: String, val name: String, val arguments: JSONObject)
+
 /**
  * Multi-step agentic cognitive engine using AIProviderRouter, TokenManager,
  * duplicate-action guards, and structured tool verification.
@@ -1006,6 +1008,47 @@ class CognitiveBrain(
             .orEmpty()
     }
 
+    /**
+     * Records a rejected model-proposed tool call with safe, structured
+     * diagnostics. Raw argument values are intentionally never stored.
+     */
+    private fun recordToolCallRejection(
+        target: AIProviderRouter.ProviderTarget,
+        rejection: ToolCallValidator.Rejection,
+        requestId: String,
+        taskId: String?,
+        recoveryScheduled: Boolean
+    ) {
+        diagnostics?.recordError(
+            type = "ToolCallRejected",
+            message = rejection.safeMessage(),
+            source = "CognitiveBrain",
+            category = "ERROR",
+            severity = "WARNING",
+            metadata = JSONObject()
+                .put("component", "CognitiveBrain")
+                .put("operation", "validate_tool_call")
+                .put("provider", target.provider)
+                .put("model", target.model)
+                .put("tool", rejection.tool.ifBlank { "unspecified" })
+                .put("field", rejection.field.ifBlank { "unspecified" })
+                .put("failureCategory", rejection.category)
+                .put("retryState", if (recoveryScheduled) "recovering_once" else "exhausted")
+                .put("recoveryAction", if (recoveryScheduled) "bounded_correction_prompt" else "fail_request")
+                .put("recoveryScheduled", recoveryScheduled)
+                .put("timestamp", System.currentTimeMillis())
+                .put("sessionId", requestId)
+                .put("correlationId", requestId)
+                .toString(),
+            taskId = taskId.orEmpty(),
+            sessionId = requestId,
+            correlationId = requestId,
+            outcome = if (recoveryScheduled) "recovery_scheduled" else "rejected",
+            recoveryAction = if (recoveryScheduled) "bounded_correction_prompt" else "fail_request",
+            recoverySucceeded = if (recoveryScheduled) null else false
+        )
+    }
+
     /** Record end-to-end metrics. Reported, not used to claim improvements. */
     private fun recordMetrics(
         metrics: RequestMetrics,
@@ -1109,6 +1152,8 @@ class CognitiveBrain(
             JSONObject().put("functionDeclarations", tools.getGeminiFunctionDeclarations())
         ) else JSONArray()
         val executedSignatures = HashSet<String>()
+        var toolCallRecoveryUsed = false
+        val toolDeclarations = tools.getGeminiFunctionDeclarations()
 
         repeat(maxRounds) { round ->
             if (router.isCancelled(requestId)) {
@@ -1148,27 +1193,21 @@ class CognitiveBrain(
             }
             val contentObj = candidates.getJSONObject(0).optJSONObject("content")
                 ?: return Result.failure(IllegalStateException("Empty content from Gemini"))
-
-            contents.put(contentObj)
             val parts = contentObj.optJSONArray("parts") ?: JSONArray()
 
-            val functionCalls = mutableListOf<JSONObject>()
+            val rawFunctionCalls = mutableListOf<JSONObject>()
             val textParts = StringBuilder()
 
             for (i in 0 until parts.length()) {
-                val p = parts.getJSONObject(i)
+                val p = parts.optJSONObject(i) ?: continue
                 if (p.has("functionCall")) {
-                    functionCalls.add(p.getJSONObject("functionCall"))
+                    p.optJSONObject("functionCall")?.let { rawFunctionCalls.add(it) }
                 } else if (p.has("text")) {
-                    textParts.append(p.getString("text"))
+                    textParts.append(p.optString("text"))
                 }
             }
 
-            taskTier.nextForPlannedActions(functionCalls.size)?.let { nextTier ->
-                if (mayEscalateTier()) return Result.failure(TierEscalationRequired(nextTier, functionCalls.size))
-            }
-
-            if (functionCalls.isEmpty()) {
+            if (rawFunctionCalls.isEmpty()) {
                 val finalText = textParts.toString().trim()
                 // Handle explicit null/"null" from API
                 if (finalText.isEmpty() || finalText.equals("null", ignoreCase = true)) {
@@ -1177,10 +1216,52 @@ class CognitiveBrain(
                 return Result.success(finalText)
             }
 
+            val validatedCalls = mutableListOf<ValidatedToolCall>()
+            var rejection: ToolCallValidator.Rejection? = null
+            for (rawCall in rawFunctionCalls) {
+                val fnName = rawCall.optString("name")
+                val hasArgs = rawCall.has("args") && !rawCall.isNull("args")
+                val fnArgs = if (hasArgs) rawCall.optJSONObject("args") else null
+                val error = if (hasArgs && fnArgs == null) {
+                    ToolCallValidator.Rejection("arguments_not_object", fnName.take(40), "args", "arguments must be a JSON object")
+                } else {
+                    ToolCallValidator.validateGeminiCall(fnName, fnArgs ?: JSONObject(), toolDeclarations)
+                }
+                if (error != null) { rejection = error; break }
+                validatedCalls += ValidatedToolCall("", fnName.trim(), fnArgs ?: JSONObject())
+            }
+
+            if (rejection != null) {
+                val recoveryScheduled = !toolCallRecoveryUsed
+                recordToolCallRejection(target, rejection, requestId, taskId, recoveryScheduled)
+                if (recoveryScheduled) {
+                    toolCallRecoveryUsed = true
+                    contents.put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text",
+                            "Your previous tool call was rejected before execution: ${rejection.safeMessage()}. " +
+                                "Return one valid functionCall with a JSON object matching the declared schema, or answer directly without a tool.")))
+                    })
+                    return@repeat
+                }
+                return Result.failure(AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.MALFORMED_RESPONSE,
+                    "${target.provider}/${target.model} returned an invalid tool call (${rejection.category}, tool=${rejection.tool.ifBlank { "unspecified" }}): ${rejection.detail}",
+                    target.provider, requestId = requestId
+                ))
+            }
+
+            taskTier.nextForPlannedActions(validatedCalls.size)?.let { nextTier ->
+                if (mayEscalateTier()) return Result.failure(TierEscalationRequired(nextTier, validatedCalls.size))
+            }
+
+            // Persist the assistant tool-call turn only after strict validation.
+            contents.put(contentObj)
+
             val responseParts = JSONArray()
-            for (fc in functionCalls) {
-                val fnName = fc.getString("name")
-                val fnArgs = fc.optJSONObject("args") ?: JSONObject()
+            for (call in validatedCalls) {
+                val fnName = call.name
+                val fnArgs = call.arguments
                 val sig = "$fnName:${fnArgs}"
                 val toolOut = if (!executedSignatures.add(sig)) {
                     JSONObject().put("ok", false).put("state", "skipped_duplicate").put("error", "Duplicate tool call prevented.")
@@ -1253,7 +1334,9 @@ class CognitiveBrain(
             }
         }
         val toolDefs = tools.getOpenAiTools()
+        val toolDeclarations = tools.getGeminiFunctionDeclarations()
         val executedSignatures = HashSet<String>()
+        var toolCallRecoveryUsed = false
 
         repeat(maxRounds) { round ->
             if (router.isCancelled(requestId)) {
@@ -1291,8 +1374,12 @@ class CognitiveBrain(
             if (choices.length() == 0) {
                 return Result.failure(IllegalStateException("Empty choices from ${target.provider}"))
             }
-            val message = choices.getJSONObject(0).getJSONObject("message")
-            messages.put(message)
+            val message = choices.optJSONObject(0)?.optJSONObject("message")
+                ?: return Result.failure(AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.MALFORMED_RESPONSE,
+                    "${target.provider}/${target.model} returned a response without a message.",
+                    target.provider, requestId = requestId
+                ))
 
             val toolCalls = message.optJSONArray("tool_calls")
             if (toolCalls == null || toolCalls.length() == 0) {
@@ -1304,17 +1391,55 @@ class CognitiveBrain(
                 return Result.success(reply)
             }
 
-            taskTier.nextForPlannedActions(toolCalls.length())?.let { nextTier ->
-                if (mayEscalateTier()) return Result.failure(TierEscalationRequired(nextTier, toolCalls.length()))
+            val validatedCalls = mutableListOf<ValidatedToolCall>()
+            var rejection: ToolCallValidator.Rejection? = null
+            for (i in 0 until toolCalls.length()) {
+                val tc = toolCalls.optJSONObject(i)
+                val fn = tc?.optJSONObject("function")
+                val tcId = tc?.optString("id")
+                val fnName = fn?.optString("name")
+                val rawArgs = when {
+                    fn == null -> null
+                    fn.has("arguments") && !fn.isNull("arguments") && fn.opt("arguments") is String -> fn.optString("arguments")
+                    else -> null
+                }
+                val error = ToolCallValidator.validateOpenAiCall(tcId, fnName, rawArgs, toolDeclarations)
+                if (error != null) { rejection = error; break }
+                val parsedArgs = JSONObject(rawArgs!!.trim())
+                validatedCalls += ValidatedToolCall(tcId!!.trim(), fnName!!.trim(), parsedArgs)
             }
 
-            for (i in 0 until toolCalls.length()) {
-                val tc = toolCalls.getJSONObject(i)
-                val tcId = tc.getString("id")
-                val fn = tc.getJSONObject("function")
-                val fnName = fn.getString("name")
-                val fnArgs = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrDefault(JSONObject())
-                val sig = "$fnName:${fnArgs}"
+            if (rejection != null) {
+                val recoveryScheduled = !toolCallRecoveryUsed
+                recordToolCallRejection(target, rejection, requestId, taskId, recoveryScheduled)
+                if (recoveryScheduled) {
+                    toolCallRecoveryUsed = true
+                    messages.put(JSONObject().apply {
+                        put("role", "user")
+                        put("content", "Your previous tool call was rejected before execution: ${rejection.safeMessage()}. " +
+                            "Return one valid tool call whose arguments are a JSON object matching the declared schema, or answer directly without a tool.")
+                    })
+                    return@repeat
+                }
+                return Result.failure(AIProviderRouter.ProviderException(
+                    AIProviderRouter.ErrorKind.MALFORMED_RESPONSE,
+                    "${target.provider}/${target.model} returned an invalid tool call (${rejection.category}, tool=${rejection.tool.ifBlank { "unspecified" }}): ${rejection.detail}",
+                    target.provider, requestId = requestId
+                ))
+            }
+
+            // Persist the assistant tool-call turn only after strict validation.
+            messages.put(message)
+
+            taskTier.nextForPlannedActions(validatedCalls.size)?.let { nextTier ->
+                if (mayEscalateTier()) return Result.failure(TierEscalationRequired(nextTier, validatedCalls.size))
+            }
+
+            for (call in validatedCalls) {
+                val tcId = call.id
+                val fnName = call.name
+                val fnArgs = call.arguments
+                val sig = "$fnName:$fnArgs"
 
                 val toolOut = if (!executedSignatures.add(sig)) {
                     JSONObject().put("ok", false).put("state", "skipped_duplicate").put("error", "Duplicate tool call prevented.")

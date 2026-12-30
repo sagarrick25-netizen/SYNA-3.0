@@ -40,6 +40,8 @@ class VoiceEngine(
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    /** Invoked with the request ID and elapsed nanos from request start to first audible start. */
+    @Volatile var onFirstAudio: ((String, Long) -> Unit)? = null
     private val ttsInitStartedNanos = System.nanoTime()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -278,6 +280,8 @@ class VoiceEngine(
             }
         }
     }
+
+    fun hasActiveSpeechStream(): Boolean = activeSpeechStream != null
 
     fun hasMicPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -1079,6 +1083,9 @@ class VoiceEngine(
         }
         // onStart is the closest Android TTS callback available for audible onset;
         // it measures speak dispatch to first synthesis/playback start.
+        if (requestId.isNotBlank() && requestStartedNanos != null) {
+            runCatching { onFirstAudio?.invoke(requestId, (nowNanos - requestStartedNanos).coerceAtLeast(0L)) }
+        }
         diagnostics?.recordEvent(
             category = "PERFORMANCE",
             severity = "INFO",

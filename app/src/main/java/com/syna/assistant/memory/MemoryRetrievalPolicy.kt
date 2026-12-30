@@ -57,7 +57,15 @@ internal object QueryUnderstanding {
         "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "were",
         "with", "you", "your", "my", "me", "we", "our", "about", "please", "tell", "show", "find",
         "search", "remember", "can", "could", "would", "should", "have", "has", "had", "what",
-        "which", "who", "where", "when", "why", "how"
+        "which", "who", "where", "when", "why", "how",
+        // Conversational framing and broad descriptors are not retrieval content;
+        // a broad query such as "tell me everything about my ..." should score
+        // against the informative topic terms, not fail on filler words.
+        "everything", "anything", "something", "nothing", "all", "more", "most", "any",
+        "detail", "details", "info", "information", "summary", "overview", "brief", "briefly",
+        "stuff", "thing", "things", "know", "give", "list", "explain", "describe",
+        "huge", "big", "large", "small", "main", "major", "minor", "current", "latest",
+        "recent", "important", "general", "overall", "quick", "quickly", "exact", "exactly"
     )
 
     private val replacements = mapOf(
@@ -99,7 +107,8 @@ internal object QueryUnderstanding {
         setOf("owner", "owns", "owned", "ownership", "malik", "created_by", "author"),
         setOf("launch", "launched", "release", "released", "live", "ship", "shipped", "shuru"),
         setOf("prefer", "preference", "preferred", "like", "likes", "dislike", "favorite", "style", "pasand"),
-        setOf("project", "projects", "product", "app", "pariyojana", "initiative", "workspace"),
+        setOf("project", "projects", "product", "app", "pariyojana", "initiative", "workspace",
+            "work", "works", "job", "task", "tasks", "assignment", "kaam", "kary"),
         setOf("deadline", "due", "timeline", "schedule", "eta", "milestone", "milestones", "date", "when"),
         setOf("goal", "goals", "objective", "aim", "target", "lakshya", "plan"),
         setOf("decision", "decided", "chose", "choice", "faisla", "resolved"),
@@ -109,7 +118,7 @@ internal object QueryUnderstanding {
         setOf("exclude", "excluded", "avoid", "never", "not", "don't", "dont", "negative", "dislike", "no"),
         setOf("assistant", "syna", "name", "identity", "call"),
         setOf("user", "profile", "personal", "name", "prefer", "language"),
-        setOf("remember", "memory", "recall", "forget", "know", "yaad"),
+        setOf("remember", "memory", "recall", "forget", "know", "yaad", "record", "records", "fact", "facts", "note", "notes"),
         setOf("security", "privacy", "private", "encrypt", "encrypted", "vault", "secret"),
         setOf("cloud", "drive", "backup", "archive", "sync", "restore"),
         setOf("history", "historical", "past", "previous", "previously", "earlier", "itihas"),
@@ -158,9 +167,15 @@ internal object QueryUnderstanding {
         val rawTokens = Regex("[\\p{L}\\p{M}\\p{N}_-]+").findAll(normalized).map { it.value }.toList()
         val canonicalTokens = rawTokens.map { replacements[it] ?: it }.filter { it.isNotBlank() }
         val dates = dateRegex.findAll(normalized).map { it.value.lowercase() }.distinct().take(8).toList()
-        val entities = Regex("[\\p{Lu}][\\p{L}\\p{M}\\p{N}_-]{1,}|[A-Za-z0-9]+(?:\\.[0-9]+)+")
+        val quoted = Regex("[\"“]([^\"”]{2,60})[\"”]").findAll(original)
+            .map { it.groupValues[1].trim().lowercase() }
+            .filter { it.length >= 2 }
+        val named = Regex("[\\p{Lu}][\\p{L}\\p{M}\\p{N}_-]{1,}|[A-Za-z0-9]+(?:\\.[0-9]+)+")
             .findAll(original).map { it.value.lowercase() }
-            .filterNot { it in stop || it in replacements.keys }.distinct().take(12).toList()
+        val withDigits = rawTokens.filter { token -> token.any(Char::isDigit) && token.any(Char::isLetter) }
+        val entities = (named.toList() + quoted.toList() + withDigits)
+            .filterNot { it in stop || it in replacements.keys || it in genericEntityTokens }
+            .distinct().take(12).toList()
         val terms = canonicalTokens
             .filterNot { it in stop || it.length < 2 }
             .map { canonical(it) }
@@ -181,7 +196,9 @@ internal object QueryUnderstanding {
             "owns", "owned", "ownership", "malik", "created_by", "author" -> "owner"
             "launched", "release", "released", "ship", "shipped", "shuru" -> "launch"
             "preference", "preferred", "prefers", "like", "likes", "favorite", "pasand" -> "prefer"
-            "projects", "pariyojana", "initiative", "workspace" -> "project"
+            "projects", "pariyojana", "initiative", "workspace", "work", "works", "job", "tasks",
+            "assignment", "kaam", "kary" -> "project"
+            "records", "record", "facts", "notes" -> "record"
             "deadlines", "due", "timeline", "schedule", "eta" -> "deadline"
             "milestones" -> "milestone"
             "goals", "objective", "aim", "target", "lakshya" -> "goal"
@@ -206,8 +223,24 @@ internal object QueryUnderstanding {
         return out
     }
 
+    private val genericEntityTokens = setOf(
+        "the", "and", "for", "what", "when", "where", "which", "who", "how", "why",
+        "this", "that", "these", "those", "from", "about", "please", "tell", "show",
+        "find", "search", "remember", "could", "would", "should", "have", "has", "had",
+        "you", "your", "my", "our", "we", "i", "me", "it", "is", "are"
+    )
+
     fun textMatchesTerm(textLower: String, term: String): Boolean =
-        aliasesFor(term).any { alias -> alias.length >= 2 && textLower.contains(alias) }
+        aliasesFor(term).any { alias ->
+            val clean = alias.trim().lowercase()
+            if (clean.length < 2) return@any false
+            if (clean.length <= 3) {
+                Regex("(?<![\\p{L}\\p{N}_])${Regex.escape(clean)}(?![\\p{L}\\p{N}_])")
+                    .containsMatchIn(textLower)
+            } else {
+                textLower.contains(clean)
+            }
+        }
 
     fun tokenizeText(text: String): List<String> =
         Regex("[\\p{L}\\p{M}\\p{N}_-]+").findAll(text.lowercase()).map { canonical(it.value) }.toList()
@@ -289,8 +322,14 @@ internal object RetrievalEvidencePolicy {
         val questionTerms = profile.terms
         val matched = questionTerms.count { QueryUnderstanding.textMatchesTerm(haystack, it) }
         val termCoverage = if (questionTerms.isEmpty()) 0.0 else matched.toDouble() / questionTerms.size
-        val entityTokens = (profile.entities + profile.rawTerms.filter { it.length >= 4 && it !in setOf("what", "when", "where", "which", "about", "please", "project") })
-            .map { QueryUnderstanding.canonical(it) }.filterNot { it in stopQuery }.distinct().take(12)
+        // Named entities (capitalized/quoted/alphanumeric names) are hard
+        // constraints when present. Broad natural-language queries without a
+        // named entity rely on informative term coverage and semantic ranking,
+        // instead of treating every long filler word as a required entity.
+        val entityTokens = profile.entities
+            .map { QueryUnderstanding.canonical(it) }
+            .filterNot { it in stopQuery }
+            .distinct().take(12)
         val matchedEntities = entityTokens.filter { QueryUnderstanding.textMatchesTerm(haystack, it) }
         val entityCoverage = if (entityTokens.isEmpty()) 1.0 else matchedEntities.size.toDouble() / entityTokens.size
         val exact = profile.normalized.length >= 4 &&
@@ -313,7 +352,11 @@ internal object RetrievalEvidencePolicy {
             (("deadline" in profile.intents || "decision" in profile.intents) && fact.memoryType == MemoryTypePolicy.EPISODIC) ||
             (("status" in profile.intents) && fact.memoryType == MemoryTypePolicy.SEMANTIC && Regex("(?i)(?:status|progress|development)").containsMatchIn("${fact.key} ${fact.category}"))
         val typeBoost = if (typeIntentMatch) 0.08 else 0.0
-        val relevance = (termCoverage * 0.70 + entityCoverage * 0.18 + (if (exact) 0.12 else 0.0)).coerceIn(0.0, 1.0)
+        // Entity coverage only contributes when the query actually named an
+        // entity; otherwise an empty entity list would add a constant 0.18
+        // relevance floor and keep unrelated facts.
+        val entityContribution = if (entityTokens.isEmpty()) 0.0 else entityCoverage * 0.18
+        val relevance = (termCoverage * 0.70 + entityContribution + (if (exact) 0.12 else 0.0)).coerceIn(0.0, 1.0)
         val finalScore = (relevance * 0.65 + decayed * 0.25 + (fact.importance.coerceIn(1, 10) / 10.0) * 0.08 +
             sourceBoost + confirmationBoost + (if (fact.pinned) 0.06 else 0.0) + negativePenalty + typeBoost).coerceIn(0.0, 1.5)
         return Scored(relevance, finalScore, matched, questionTerms.size, termCoverage, entityCoverage, exact, decayed, hasDate, matchedEntities, typeIntentMatch)

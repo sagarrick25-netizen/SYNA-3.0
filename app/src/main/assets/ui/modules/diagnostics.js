@@ -147,12 +147,41 @@ export function renderDiagnostics(container, records, bridge = null, onClearAll 
     const rec = related.find(r => r.category === "ERROR") || related[0];
     const detail = container.querySelector("#diag-detail");
     const report = related.map(r => JSON.stringify(r, null, 2)).join("\n\n--- related diagnostic record ---\n\n");
-    let likely = "No likely cause can be inferred from the available diagnostic data.";
-    if (/UnknownHostException|DNS_FAILURE|Unable to resolve host/i.test(`${rec.message} ${rec.details} ${rec.stackTrace}`)) likely = "Likely cause (inference): DNS resolution failed before an HTTP response was received.";
+    const meta = metadataOf(rec.metadata);
+    const recorded = key => {
+      const value = meta[key];
+      if (value === undefined || value === null || value === "" || (typeof value === "number" && !Number.isFinite(value))) return "Not recorded";
+      return typeof value === "string" ? value : JSON.stringify(value);
+    };
+    const evidenceText = `${rec.message || ""} ${rec.details || ""} ${rec.stackTrace || ""}`;
+    let causeText = "No cause was recorded and the available evidence is insufficient to infer one.";
+    if (meta.errorCategory || meta.errorKind) {
+      causeText = `Recorded failure category: ${recorded("errorCategory") !== "Not recorded" ? recorded("errorCategory") : recorded("errorKind")}.`;
+    } else if (/UnknownHostException|DNS_FAILURE|Unable to resolve host/i.test(evidenceText)) {
+      causeText = "Recorded evidence indicates DNS name resolution failed before an HTTP response was received.";
+    } else if (rec.outcome) {
+      causeText = `Recorded outcome: ${rec.outcome}. No separate root cause was recorded.`;
+    }
+    const structuredFields = [
+      ["Component", recorded("component") !== "Not recorded" ? recorded("component") : (rec.component || rec.source || "Not recorded")],
+      ["Operation", recorded("operation")],
+      ["Provider", recorded("provider")],
+      ["Model", recorded("model")],
+      ["Error category", recorded("errorCategory") !== "Not recorded" ? recorded("errorCategory") : recorded("errorKind")],
+      ["HTTP status", recorded("httpStatus")],
+      ["Retry state", recorded("retryState")],
+      ["Reported retry after (s)", recorded("retryAfterSeconds")],
+      ["Recovery action", recorded("recoveryAction") !== "Not recorded" ? recorded("recoveryAction") : (rec.recoveryAction || "Not recorded")],
+      ["Result", recorded("result") !== "Not recorded" ? recorded("result") : (rec.outcome || "Not recorded")],
+      ["Recorded timestamp", recorded("timestamp") !== "Not recorded" ? stamp(meta.timestamp) : stamp(rec.timestamp)],
+      ["Session ID", rec.sessionId || recorded("sessionId")]
+    ];
     detail.innerHTML = `<header><button class="mini-btn" data-close>← Back</button><h3>${escapeHtml(rec.type || "Incident")}</h3></header>
       <div class="diag-detail-badges"><span>${escapeHtml(rec.severity || "UNKNOWN")}</span><span>${escapeHtml(rec.category || "UNKNOWN")}</span><span>${related.length} related records</span></div>
       <p><b>Component:</b> ${escapeHtml(rec.component || rec.source || "Unknown")}<br/><b>When:</b> ${escapeHtml(stamp(rec.timestamp))}<br/><b>Task:</b> ${escapeHtml(rec.taskId || "Not recorded")}<br/><b>Session:</b> ${escapeHtml(rec.sessionId || "Not recorded")}</p>
-      <h4>Message</h4><pre>${escapeHtml(rec.message || "")}</pre><h4>Analysis</h4><p>${escapeHtml(likely)}</p>
+      <h4>Message</h4><pre>${escapeHtml(rec.message || "")}</pre>
+      <h4>Recorded evidence and cause</h4><p>${escapeHtml(causeText)}</p>
+      <h4>Structured fields</h4><pre>${escapeHtml(structuredFields.map(([label, value]) => `${label}: ${value}`).join("\n"))}</pre>
       <h4>Details</h4><pre>${escapeHtml(rec.details || "Not recorded")}</pre><h4>Metadata</h4><pre>${escapeHtml(textOf(rec.metadata || "{}"))}</pre>
       <h4>Stack trace</h4><pre>${escapeHtml(rec.stackTrace || "Not recorded")}</pre>
       <p><b>Source:</b> ${escapeHtml(rec.source || "Not recorded")} ${rec.lineNumber ? `:${escapeHtml(String(rec.lineNumber))}` : ""}<br/><b>Recovery:</b> ${escapeHtml(rec.recoveryAction || "Not recorded")} (${rec.recoverySucceeded === true ? "succeeded" : rec.recoverySucceeded === false ? "failed" : "not recorded"})<br/><b>Occurrences:</b> ${Number(rec.occurrenceCount || related.length)} · First ${escapeHtml(stamp(rec.firstOccurrence))} · Latest ${escapeHtml(stamp(rec.lastOccurrence || rec.timestamp))}</p>

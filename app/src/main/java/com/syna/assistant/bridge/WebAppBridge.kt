@@ -83,6 +83,8 @@ class WebAppBridge(
     private val backgroundAutomationRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val requestStates = RequestCancellationRegistry()
     private val recentRequestQueries = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val activeLatencyTraces = java.util.concurrent.ConcurrentHashMap<String, RequestLatencyTrace>()
+    private val firstVisibleMsByRequest = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val backupManager = MemoryBackupManager(context, memoryManager.central)
     private val cloudAccounts = CloudAccountManager(context, settings.secureStorage)
     private val cloudArchiveService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -265,6 +267,7 @@ class WebAppBridge(
         if (isVoice) voiceRequestIds.add(requestId)
         val job = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val latencyTrace = RequestLatencyTrace(requestId, diagnostics)
+            activeLatencyTraces[requestId] = latencyTrace
             latencyTrace.recordFlag("voiceRequest", isVoice)
             if (isVoice) latencyTrace.addDuration("voiceRequestMs", System.nanoTime() - requestEnteredNanos)
             var latencyOutcome = "completed"
@@ -278,6 +281,7 @@ class WebAppBridge(
             var speechStreamingUsed = false
             var voiceTokenAllocatedNanos = 0L
             var voiceTtsTimingRecorded = false
+            var firstVisibleRecorded = false
             fun recordVoiceTtsTiming(anchorNanos: Long) {
                 if (!isVoice || voiceTtsTimingRecorded) return
                 voiceTtsTimingRecorded = true
@@ -290,8 +294,15 @@ class WebAppBridge(
                 if (streamPending.isEmpty()) return
                 val delta = streamPending.toString()
                 streamPending.setLength(0)
-                lastStreamEmit = System.nanoTime()
+                val emittedNanos = System.nanoTime()
+                lastStreamEmit = emittedNanos
                 emitEvent("onBrainStream", JSONObject().put("requestId", requestId).put("type", "delta").put("text", delta).toString())
+                if (!firstVisibleRecorded && delta.isNotBlank()) {
+                    firstVisibleRecorded = true
+                    val visibleElapsedNanos = emittedNanos - requestEnteredNanos
+                    latencyTrace.addDuration("firstVisibleTextMs", visibleElapsedNanos)
+                    if (isVoice) firstVisibleMsByRequest[requestId] = visibleElapsedNanos / 1_000_000L
+                }
             }
             fun emitSpeechChunk(chunk: String) {
                 if (chunk.isBlank() || speechStreamUnavailable) return
@@ -523,6 +534,9 @@ class WebAppBridge(
                     streamPending.append(delta)
                     if (System.nanoTime() - lastStreamEmit >= 40_000_000L) flushStream()
                     val chunks = speechBuffer?.append(delta).orEmpty()
+                    // Ensure the first safe speech chunk is already visible on
+                    // screen before TTS dispatch begins.
+                    if (chunks.isNotEmpty()) flushStream()
                     for (chunk in chunks) emitSpeechChunk(chunk)
                 }, onStreamReset = {
                     flushStream()
@@ -627,11 +641,40 @@ class WebAppBridge(
                     latencyTrace.addDuration("voiceReleaseMs", (System.nanoTime() - requestEnteredNanos).coerceAtLeast(0L))
                 }
                 latencyTrace.finish(latencyOutcome)
+                activeLatencyTraces.remove(requestId)
+                if (!voiceSpeechRequested) firstVisibleMsByRequest.remove(requestId)
             }
         }
         activeRequests[requestId] = job
         job.start()
         return requestId
+    }
+
+    init {
+        voice.onFirstAudio = { requestId, elapsedNanos ->
+            if (requestId.isNotBlank() && elapsedNanos > 0L) {
+                val ms = elapsedNanos / 1_000_000L
+                val trace = activeLatencyTraces[requestId]
+                trace?.addDuration("firstAudioMs", elapsedNanos)
+                val visibleFromMap = firstVisibleMsByRequest.remove(requestId)
+                val visibleFromTrace = trace?.snapshot()?.optLong("firstVisibleTextMs", -1L)?.takeIf { it >= 0 }
+                // The trace usually finishes before asynchronous TTS starts, so
+                // retain the visible latency independently until first audio.
+                val visibleMs = visibleFromTrace ?: visibleFromMap
+                if (firstVisibleMsByRequest.size > 64) firstVisibleMsByRequest.clear()
+                diagnostics.recordEvent(
+                    category = "PERFORMANCE", severity = "INFO", component = "WebAppBridge",
+                    eventType = "FirstAudioLatency",
+                    message = "First audible audio latency recorded separately from first visible text",
+                    metadata = JSONObject()
+                        .put("firstAudioMs", ms)
+                        .put("firstVisibleTextMs", visibleMs ?: JSONObject.NULL)
+                        .put("streamingSpeech", voice.hasActiveSpeechStream())
+                        .toString(),
+                    sessionId = requestId, correlationId = requestId, outcome = "measured"
+                )
+            }
+        }
     }
 
     private fun isCancellation(error: Throwable): Boolean =
@@ -846,15 +889,57 @@ class WebAppBridge(
             return
         }
         if (provider.kind == AIProviderRouter.ErrorKind.NO_ELIGIBLE_ROUTE) return
+        val failureCategory = when (provider.kind) {
+            AIProviderRouter.ErrorKind.RATE_LIMITED,
+            AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED,
+            AIProviderRouter.ErrorKind.TOKEN_LIMIT_EXCEEDED -> "rate_limit"
+            AIProviderRouter.ErrorKind.INVALID_API_KEY,
+            AIProviderRouter.ErrorKind.HTTP_401_UNAUTHORIZED,
+            AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN -> "authentication"
+            AIProviderRouter.ErrorKind.INVALID_MODEL,
+            AIProviderRouter.ErrorKind.MODEL_NOT_AVAILABLE,
+            AIProviderRouter.ErrorKind.PAYMENT_REQUIRED,
+            AIProviderRouter.ErrorKind.INSUFFICIENT_CREDITS,
+            AIProviderRouter.ErrorKind.INVALID_REQUEST,
+            AIProviderRouter.ErrorKind.HTTP_400_BAD_REQUEST -> "configuration"
+            AIProviderRouter.ErrorKind.OFFLINE_DEVICE,
+            AIProviderRouter.ErrorKind.DNS_FAILURE,
+            AIProviderRouter.ErrorKind.CONNECTION_FAILURE,
+            AIProviderRouter.ErrorKind.CONNECTION_ERROR,
+            AIProviderRouter.ErrorKind.NETWORK_ERROR -> "network"
+            AIProviderRouter.ErrorKind.CONNECTION_TIMEOUT,
+            AIProviderRouter.ErrorKind.READ_TIMEOUT,
+            AIProviderRouter.ErrorKind.CALL_TIMEOUT,
+            AIProviderRouter.ErrorKind.REQUEST_TIMEOUT,
+            AIProviderRouter.ErrorKind.TIMEOUT -> "timeout"
+            else -> "provider_error"
+        }
+        val retryState = when {
+            provider.retryAfterSeconds > 0L -> "cooldown_until_reported_reset"
+            provider.kind == AIProviderRouter.ErrorKind.RATE_LIMITED ||
+                provider.kind == AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED -> "cooldown_applied"
+            else -> "no_retry"
+        }
         diagnostics.recordError(
             type = "RequestFailed:${provider.kind.name}",
             message = "The request ended with ${provider.kind.name}.",
             source = "WebAppBridge.sendMessage",
-            metadata = JSONObject().put("errorKind", provider.kind.name)
+            details = "Provider=${provider.provider.ifBlank { "unknown" }}; model=${provider.model.ifBlank { "unknown" }}; kind=${provider.kind.name}; http=${provider.httpCode ?: "none"}; retryAfterSeconds=${provider.retryAfterSeconds}; safeDetail=${provider.message.orEmpty().take(220)}",
+            stackTrace = provider.stackTraceToString().take(2500),
+            metadata = JSONObject()
+                .put("component", "WebAppBridge")
+                .put("operation", "sendMessage")
                 .put("provider", provider.provider)
-                .put("httpCode", provider.httpCode ?: JSONObject.NULL)
+                .put("model", provider.model.ifBlank { "unknown" })
+                .put("errorKind", provider.kind.name)
+                .put("errorCategory", failureCategory)
+                .put("httpStatus", provider.httpCode ?: JSONObject.NULL)
                 .put("retryAfterSeconds", provider.retryAfterSeconds)
-                .put("detail", provider.message.orEmpty().take(200)).toString(),
+                .put("retryState", retryState)
+                .put("recoveryAction", "user_notified_with_kind_specific_message")
+                .put("result", "failure")
+                .put("timestamp", System.currentTimeMillis())
+                .put("detail", provider.message.orEmpty().take(220)).toString(),
             sessionId = requestId, correlationId = requestId, outcome = "failure",
             recoveryAction = "user_notified_with_kind_specific_message",
             recoverySucceeded = null
@@ -894,14 +979,21 @@ class WebAppBridge(
 
     private fun userFacingProviderError(error: Throwable): String {
         val provider = error as? AIProviderRouter.ProviderException
+        val providerName = provider?.provider?.takeIf { it.isNotBlank() } ?: "The provider"
+        fun waitSuffix(): String {
+            val seconds = provider?.retryAfterSeconds ?: 0L
+            return if (seconds > 0L) " Its reported wait is ${seconds}s." else ""
+        }
         return when (provider?.kind) {
             AIProviderRouter.ErrorKind.OFFLINE_DEVICE -> "This device is offline. Reconnect to the internet and try again."
             AIProviderRouter.ErrorKind.DNS_FAILURE -> "SYNA could not resolve the AI provider's network address. Check internet or DNS and retry."
             AIProviderRouter.ErrorKind.INVALID_API_KEY, AIProviderRouter.ErrorKind.HTTP_401_UNAUTHORIZED,
             AIProviderRouter.ErrorKind.HTTP_403_FORBIDDEN -> "The configured provider rejected its credential. Check or replace that provider's API key."
             AIProviderRouter.ErrorKind.INVALID_MODEL, AIProviderRouter.ErrorKind.MODEL_NOT_AVAILABLE -> "The provider does not recognize this model. Check its exact ID and enabled status in models.json."
-            AIProviderRouter.ErrorKind.RATE_LIMITED -> "The provider is temporarily rate-limiting requests. Wait for its short cooldown, or enable another free model."
-            AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED -> "The provider's free quota for today is exhausted. Enable another free model or retry after the quota resets."
+            AIProviderRouter.ErrorKind.RATE_LIMITED ->
+                "$providerName is rate-limiting requests.${waitSuffix()} SYNA will not retry this route until its cooldown ends; another configured free model or provider may still work, otherwise wait for the cooldown."
+            AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED ->
+                "$providerName has exhausted its free daily quota.${waitSuffix()} Another configured free model or provider may still work, otherwise retry after the quota resets."
             AIProviderRouter.ErrorKind.PAYMENT_REQUIRED, AIProviderRouter.ErrorKind.INSUFFICIENT_CREDITS -> "The provider account has no remaining credit. SYNA will not switch to a paid model automatically; enable a free model instead."
             AIProviderRouter.ErrorKind.PROVIDER_UNAVAILABLE, AIProviderRouter.ErrorKind.SERVER_ERROR -> "The provider is temporarily unavailable. Try again shortly or enable another configured model."
             AIProviderRouter.ErrorKind.CONNECTION_FAILURE, AIProviderRouter.ErrorKind.CONNECTION_ERROR,

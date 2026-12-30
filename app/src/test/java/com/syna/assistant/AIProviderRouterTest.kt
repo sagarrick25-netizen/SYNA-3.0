@@ -62,6 +62,8 @@ class AIProviderRouterTest {
             AIProviderRouter.classifyStreamFailureKind(400, "unsupported_parameter", "invalid_request_error", "unsupported parameter"))
         assertEquals(AIProviderRouter.ErrorKind.PROVIDER_UNAVAILABLE,
             AIProviderRouter.classifyStreamFailureKind(503, "", "server_error", "temporarily unavailable"))
+        assertEquals(AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED,
+            AIProviderRouter.classifyStreamFailureKind(429, "rate_limit_exceeded", "", "daily quota exhausted"))
     }
 
     @Test
@@ -77,5 +79,39 @@ class AIProviderRouterTest {
     @Test fun `Retry-After supports seconds and HTTP date values`() {
         assertEquals(30L, AIProviderRouter.parseRetryAfterSeconds("30", nowMs = 1_000L))
         assertEquals(60L, AIProviderRouter.parseRetryAfterSeconds("Thu, 01 Jan 1970 00:01:01 GMT", nowMs = 1_000L))
+        assertEquals(5L, AIProviderRouter.parseRetryAfterSeconds("5, 10", nowMs = 1_000L))
+        assertEquals(0L, AIProviderRouter.parseRetryAfterSeconds("", nowMs = 1_000L))
+    }
+
+    @Test fun `provider retry hints in error messages are parsed and bounded`() {
+        assertEquals(2L, AIProviderRouter.parseRetryAfterFromMessage("Rate limit reached. Please try again in 2s."))
+        assertEquals(63L, AIProviderRouter.parseRetryAfterFromMessage("Please try again in 1m2.4s."))
+        assertEquals(7L, AIProviderRouter.parseRetryAfterFromMessage("{\"retry_after\": 7}"))
+        assertEquals(1L, AIProviderRouter.parseRetryAfterFromMessage("try again in 500ms"))
+        assertEquals(90L, AIProviderRouter.parseRetryAfterFromMessage("retry after 1 minute 30 seconds"))
+        assertEquals(0L, AIProviderRouter.parseRetryAfterFromMessage("no hint here 12345"))
+        assertEquals(0L, AIProviderRouter.parseRetryAfterFromMessage(""))
+    }
+
+    @Test fun `rate limit error reports wait and never claims inline retry`() {
+        val short = AIProviderRouter.classifyRateLimitError("groq", "Please try again in 12s", 12, "req-1")
+        assertEquals(AIProviderRouter.ErrorKind.RATE_LIMITED, short.kind)
+        assertEquals(12L, short.retryAfterSeconds)
+        assertEquals(429, short.httpCode)
+        assertEquals("req-1", short.requestId)
+        assertEquals("llama-test", AIProviderRouter.classifyRateLimitError("groq", "slow down", 5, "req-2", "llama-test").model)
+        assertTrue(short.message!!.contains("12s"))
+        assertFalse(short.message!!.contains("Retrying shortly"))
+
+        val plain429 = AIProviderRouter.classifyRateLimitError("groq", "429 Too Many Requests", 0)
+        assertEquals(AIProviderRouter.ErrorKind.RATE_LIMITED, plain429.kind)
+        assertFalse(plain429.message!!.contains("reported wait"))
+
+        val daily = AIProviderRouter.classifyRateLimitError("groq", "Daily quota exceeded: 429 Too Many Requests", 0)
+        assertEquals(AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED, daily.kind)
+        assertTrue(daily.message!!.contains("quota"))
+        assertTrue(AIProviderRouter.isFallbackEligible(AIProviderRouter.ErrorKind.RATE_LIMITED))
+        assertFalse(AIProviderRouter.shouldRetrySameTarget(AIProviderRouter.ErrorKind.RATE_LIMITED))
+        assertFalse(AIProviderRouter.canRetryStreamFailure(false, AIProviderRouter.ErrorKind.RATE_LIMITED))
     }
 }

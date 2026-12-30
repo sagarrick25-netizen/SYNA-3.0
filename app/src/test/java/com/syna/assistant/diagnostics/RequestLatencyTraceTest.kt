@@ -22,6 +22,19 @@ class RequestLatencyTraceTest {
         assertTrue(keys.all { it in RequestLatencyTrace.STAGES || it in RequestLatencyTrace.FLAGS || it == "totalMs" })
     }
 
+    @Test fun `first visible text and first audio latency are tracked separately`() {
+        val trace = RequestLatencyTrace("voice-request-2", diagnostics = null)
+        trace.addDuration("firstVisibleTextMs", 1_200_000_000L)
+        trace.addDuration("firstAudioMs", 2_000_000_000L)
+        trace.addDuration("firstTokenMs", 900_000_000L)
+        val snapshot = trace.snapshot()
+        assertEquals(1_200L, snapshot.getLong("firstVisibleTextMs"))
+        assertEquals(2_000L, snapshot.getLong("firstAudioMs"))
+        assertEquals(900L, snapshot.getLong("firstTokenMs"))
+        assertTrue("firstVisibleTextMs" in RequestLatencyTrace.STAGES)
+        assertTrue("firstAudioMs" in RequestLatencyTrace.STAGES)
+    }
+
     @Test fun `voice lifecycle stages are fixed safe names and combined`() {
         val trace = RequestLatencyTrace("voice-request-1", diagnostics = null)
         trace.addDuration("voiceRequestMs", 3_000_000L)

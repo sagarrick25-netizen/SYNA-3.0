@@ -191,13 +191,24 @@ class SettingsStore(context: Context) {
     fun defaultModelForProvider(provider: String): String =
         rootConfig.catalog.firstModelId(provider).orEmpty()
 
+    private fun hasProviderCredential(provider: String): Boolean {
+        val id = provider.lowercase()
+        return rootConfig.credentialsFor(id).isNotEmpty() ||
+            secureStorage.getSecret("provider_${id}_primary").isNotBlank() ||
+            secureStorage.getSecret("provider_${id}_emergency").isNotBlank() ||
+            secureStorage.getSecret("llm_api_key_$id").isNotBlank() ||
+            (legacyLlmProvider == id && secureStorage.getSecret("llm_api_key").isNotBlank())
+    }
+
+    /** Non-secret setup validation result used by the banner and diagnostics. */
+    internal fun aiSetupStatus(): AiSetupValidator.Result = AiSetupValidator.evaluate(
+        catalog = rootConfig.catalog,
+        routerEnabled = rootConfig.routerEnabled(),
+        hasCredential = ::hasProviderCredential
+    )
+
     val hasConfiguredAiRoute: Boolean
-        get() = rootConfig.catalog.enabledProviderIds().any { provider ->
-            rootConfig.catalog.enabledModels(provider).isNotEmpty() &&
-                (rootConfig.credentialsFor(provider).isNotEmpty() ||
-                    secureStorage.getSecret("llm_api_key_$provider").isNotBlank() ||
-                    (legacyLlmProvider == provider && secureStorage.getSecret("llm_api_key").isNotBlank()))
-        }
+        get() = aiSetupStatus().valid
 
     fun hasRequiredKeys(): Boolean = hasConfiguredAiRoute
 
@@ -209,7 +220,14 @@ class SettingsStore(context: Context) {
         put("isOnboarded", isOnboarded)
         put("llmProvider", llmProvider)
         put("hasLlmApiKey", llmApiKey.isNotBlank())
-        put("hasConfiguredAiRoute", hasConfiguredAiRoute)
+        val setup = aiSetupStatus()
+        put("hasConfiguredAiRoute", setup.valid)
+        put("aiSetupValid", setup.valid)
+        put("aiSetupCode", setup.code)
+        put("aiSetupMessage", setup.message)
+        put("aiSetupProvider", setup.provider)
+        put("aiSetupModel", setup.model)
+        put("aiSetupReadyRoutes", setup.readyRoutes)
         put("llmApiKeyMasked", secureStorage.getMaskedSecret("llm_api_key"))
         put("llmModel", llmModel)
         put("effectiveModel", effectiveModel())

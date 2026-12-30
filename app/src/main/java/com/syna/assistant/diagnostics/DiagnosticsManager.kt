@@ -168,18 +168,26 @@ class DiagnosticsManager(context: Context) {
         taskId: String = "",
         sessionId: String = "",
         correlationId: String = "",
-        outcome: String = ""
+        outcome: String = "",
+        recoveryAction: String = "",
+        recoverySucceeded: Boolean? = null,
+        details: String = "",
+        stackTrace: String = ""
     ) = recordError(
         type = eventType,
         message = message,
         source = component,
+        details = details,
+        stackTrace = stackTrace,
         category = category,
         severity = severity,
         metadata = metadata,
         taskId = taskId,
         sessionId = sessionId,
         correlationId = correlationId,
-        outcome = outcome
+        outcome = outcome,
+        recoveryAction = recoveryAction,
+        recoverySucceeded = recoverySucceeded
     )
 
     fun recordThrowable(

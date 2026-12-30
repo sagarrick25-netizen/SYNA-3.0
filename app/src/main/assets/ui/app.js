@@ -98,10 +98,17 @@ function showMainView() {
 }
 
 function refreshKeyBanner() {
-  if (!currentSettings.hasConfiguredAiRoute) {
-    $("key-banner").classList.remove("hidden");
+  const banner = $("key-banner");
+  const valid = Boolean(currentSettings.hasConfiguredAiRoute && currentSettings.aiSetupValid !== false);
+  if (!valid) {
+    const text = $("key-banner-text");
+    if (text) {
+      text.textContent = currentSettings.aiSetupMessage ||
+        "AI setup is incomplete. Configure provider credentials in Settings and enable an exact model ID in models.json.";
+    }
+    banner.classList.remove("hidden");
   } else {
-    $("key-banner").classList.add("hidden");
+    banner.classList.add("hidden");
   }
 }
 

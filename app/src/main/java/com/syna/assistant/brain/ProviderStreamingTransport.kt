@@ -53,8 +53,19 @@ internal object ProviderStreamingTransport {
         }
         providerFailure?.let { throw ProviderStreamFailure(it.message, it.code, it.type, it.status) }
         if (!adapter.isTerminal()) throw EOFException("$provider stream ended before its terminal marker")
+        val assembled = adapter.assembledResponse()
+        if (adapter.sawToolCall()) {
+            val rejection = if (provider.equals("gemini", true)) {
+                ToolCallValidator.validateSyntacticGeminiCalls(assembled)
+            } else {
+                ToolCallValidator.validateSyntacticOpenAiCalls(assembled)
+            }
+            if (rejection != null) {
+                throw ProviderStreamFailure(rejection.safeMessage(), code = rejection.category)
+            }
+        }
         if (adapter.sawToolCall()) onToolCallsCompleted()
-        return adapter.assembledResponse()
+        return assembled
     }
 }
 
@@ -137,5 +148,5 @@ internal object OpenCodeResponsesProtocol {
     }
 }
 
-internal class ProviderStreamFailure(message: String, val code: String? = null, val type: String? = null, val status: Int? = null) : IOException(message)
+internal class ProviderStreamFailure(message: String, val code: String? = null, val type: String? = null, val status: Int? = null, val retryAfterSeconds: Long = 0L) : IOException(message)
 

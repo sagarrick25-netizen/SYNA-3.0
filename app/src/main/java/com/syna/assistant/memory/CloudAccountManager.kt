@@ -1008,40 +1008,104 @@ class CloudArchiveService internal constructor(
 
     fun archivePrivate(record: PrivateModeManager.EncryptedPrivateRecord, accounts: CloudAccountManager): String? {
         val token = accounts.pcloudToken() ?: return null
-        val host = accounts.pcloudHost().trimEnd('/')
+        return archivePrivate(record, token, accounts.pcloudHost())
+    }
+
+    /**
+     * Uploads encrypted ciphertext, then reads it back and verifies the SHA-256 digest
+     * before reporting success. Transient 429/5xx and transport failures retry a bounded
+     * number of times; the caller retains the local encrypted record whenever null is
+     * returned so the reconciliation worker can retry later. Token/secret values are
+     * never included in return values or diagnostics.
+     */
+    internal fun archivePrivate(record: PrivateModeManager.EncryptedPrivateRecord, token: String, host: String): String? {
+        val base = host.trimEnd('/')
         val requestBody = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("nopartial", "1").addFormDataPart("filename", "syna-private-${record.id}.enc")
             .addFormDataPart("file", "syna-private-${record.id}.enc", record.ciphertext.toRequestBody("application/octet-stream".toMediaType())).build()
-        val url = "$host/uploadfile?access_token=${enc(token)}"
-        val request = Request.Builder().url(url).post(requestBody).build()
-        val responseJson = client.newCall(request).execute().use { if (!it.isSuccessful) return null else JSONObject(it.body?.string().orEmpty()) }
+        val request = Request.Builder().url("$base/uploadfile?access_token=${enc(token)}").post(requestBody).build()
+        val responseJson = executePcloudCall(request) { it.body?.string()?.let(::JSONObject) } ?: return null
         if (responseJson.optInt("result", -1) != 0) return null
         val metadata = responseJson.optJSONArray("metadata")?.optJSONObject(0) ?: return null
         val fileId = metadata.optLong("fileid", 0L)
         if (fileId <= 0L) return null
-        val linkRequest = Request.Builder().url("$host/getfilelink?access_token=${enc(token)}&fileid=$fileId&forcedownload=1").get().build()
-        val link = client.newCall(linkRequest).execute().use { if (!it.isSuccessful) return null else JSONObject(it.body?.string().orEmpty()) }
+        val linkRequest = Request.Builder().url("$base/getfilelink?access_token=${enc(token)}&fileid=$fileId&forcedownload=1").get().build()
+        val link = executePcloudCall(linkRequest) { it.body?.string()?.let(::JSONObject) } ?: return null
         if (link.optInt("result", -1) != 0) return null
-        val fileHost = link.optJSONArray("hosts")?.optString(0).orEmpty(); val path = link.optString("path")
-        if (fileHost.isBlank() || path.isBlank()) return null
-        val downloaded = client.newCall(Request.Builder().url("https://$fileHost$path").get().build()).execute().use { if (!it.isSuccessful) return null else it.body?.bytes() ?: return null }
-        val hash = sha256(downloaded); downloaded.fill(0)
+        val fileHost = link.optJSONArray("hosts")?.optString(0).orEmpty()
+        val path = link.optString("path")
+        val downloadUrl = validatedPcloudFileUrl(fileHost, path) ?: return null
+        val download = executePcloudCall(Request.Builder().url(downloadUrl).get().build()) { boundedBody(it) } ?: return null
+        val hash = sha256(download); download.fill(0)
         return if (hash.equals(record.ciphertextSha256, true)) fileId.toString() else null
     }
 
     /** Downloads ciphertext only. Plaintext is decrypted by PrivateModeManager after device authentication. */
     fun downloadPrivate(remoteId: String, accounts: CloudAccountManager): ByteArray? {
-        val fileId = remoteId.toLongOrNull()?.takeIf { it > 0L } ?: return null
         val token = accounts.pcloudToken() ?: return null
-        val host = accounts.pcloudHost().trimEnd('/')
-        val linkRequest = Request.Builder().url("$host/getfilelink?access_token=${enc(token)}&fileid=$fileId&forcedownload=1").get().build()
-        val link = client.newCall(linkRequest).execute().use { if (!it.isSuccessful) return null else JSONObject(it.body?.string().orEmpty()) }
+        return downloadPrivate(remoteId, token, accounts.pcloudHost())
+    }
+
+    internal fun downloadPrivate(remoteId: String, token: String, host: String): ByteArray? {
+        val fileId = remoteId.toLongOrNull()?.takeIf { it > 0L } ?: return null
+        val base = host.trimEnd('/')
+        val linkRequest = Request.Builder().url("$base/getfilelink?access_token=${enc(token)}&fileid=$fileId&forcedownload=1").get().build()
+        val link = executePcloudCall(linkRequest) { it.body?.string()?.let(::JSONObject) } ?: return null
         if (link.optInt("result", -1) != 0) return null
         val fileHost = link.optJSONArray("hosts")?.optString(0).orEmpty()
         val path = link.optString("path")
-        if (fileHost.isBlank() || path.isBlank()) return null
-        return client.newCall(Request.Builder().url("https://$fileHost$path").get().build()).execute().use { response ->
-            if (!response.isSuccessful) null else response.body?.bytes()?.takeIf { it.size <= 2 * 1024 * 1024 }
+        val downloadUrl = validatedPcloudFileUrl(fileHost, path) ?: return null
+        return executePcloudCall(Request.Builder().url(downloadUrl).get().build()) { boundedBody(it) }
+    }
+
+    private fun boundedBody(response: okhttp3.Response): ByteArray? {
+        val body = response.body ?: return null
+        if (body.contentLength() > MAX_PCLOUD_ARCHIVE_BYTES) return null
+        val bytes = response.peekBody(MAX_PCLOUD_ARCHIVE_BYTES + 1).bytes()
+        return bytes.takeIf { it.size <= MAX_PCLOUD_ARCHIVE_BYTES }
+    }
+
+    /** Restricts file download URLs returned by pCloud to official pCloud HTTPS hosts. */
+    private fun validatedPcloudFileUrl(fileHost: String, path: String): String? {
+        val host = fileHost.trim().lowercase()
+        if (host.isBlank() || host.contains(':') || host.contains('/') || host.contains('@')) return null
+        if (host != "pcloud.com" && !host.endsWith(".pcloud.com")) return null
+        if (!host.matches(Regex("[a-z0-9.-]+"))) return null
+        if (!path.startsWith("/")) return null
+        return "https://$host$path"
+    }
+
+    /**
+     * Bounded retry for pCloud requests: only transient HTTP statuses (429/5xx) and
+     * transport failures are retried. Auth/validation/integrity failures return null.
+     */
+    private fun <T> executePcloudCall(request: Request, block: (okhttp3.Response) -> T?): T? {
+        var attempt = 0
+        while (true) {
+            var retry = false
+            try {
+                val outcome = client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        if ((response.code == 429 || response.code in 500..599) && attempt < MAX_PCLOUD_RETRIES) {
+                            retry = true
+                            null
+                        } else null
+                    } else block(response)
+                }
+                if (!retry) return outcome
+            } catch (e: IOException) {
+                if (Thread.currentThread().isInterrupted) return null
+                if (attempt >= MAX_PCLOUD_RETRIES) return null
+                retry = true
+            }
+            if (!retry) return null
+            attempt++
+            try {
+                Thread.sleep(150L * attempt)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
         }
     }
 
@@ -1233,6 +1297,8 @@ class CloudArchiveService internal constructor(
 
     companion object {
         private const val MAX_DRIVE_RETRIES = 2
+        private const val MAX_PCLOUD_RETRIES = 2
+        private const val MAX_PCLOUD_ARCHIVE_BYTES = 2L * 1024L * 1024L
 
         private fun accountTokenProvider(accounts: CloudAccountManager): (Int) -> String? =
             { account -> runCatching { accounts.driveAccessToken(account) }.getOrNull() }

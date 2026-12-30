@@ -135,6 +135,28 @@ class ProviderStreamingHttpTest {
         }
     }
 
+    @Test fun `malformed streamed tool call fails before tool completion callback`() {
+        val stream = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"set_alarm\",\"arguments\":\"{bad\"}}]}}]}\n\n" +
+            "data: [DONE]\n\n"
+        var completed = 0
+        val error = runCatching {
+            ProviderStreamingTransport.read(stream.byteInputStream(), "groq", "bad-tool") {
+                if (it is StreamEvent.ToolCallCompleted || it is StreamEvent.Completed) completed++
+            }
+        }.exceptionOrNull()
+        assertTrue("Malformed streamed tool calls must fail transport", error is ProviderStreamFailure)
+        assertTrue(error?.message?.contains("arguments") == true)
+    }
+
+    @Test fun `malformed Gemini streamed tool call fails before tool completion callback`() {
+        val stream = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"set_alarm\",\"args\":[]}}]},\"finishReason\":\"STOP\"}]}\n\n"
+        val error = runCatching {
+            ProviderStreamingTransport.read(stream.byteInputStream(), "gemini", "bad-gemini-tool") {}
+        }.exceptionOrNull()
+        assertTrue("Malformed Gemini tool args must fail transport", error is ProviderStreamFailure)
+        assertTrue(error?.message?.contains("arguments") == true)
+    }
+
     @Test fun `partial stream error preserves only the delivered prefix and does not complete`() {
         val emitted = StringBuilder()
         var completed = 0

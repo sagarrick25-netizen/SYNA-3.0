@@ -82,6 +82,14 @@ class ToolRegistry(
         sourceUserText: String = "",
         isCancelled: () -> Boolean = { false }
     ): JSONObject {
+        ToolCallValidator.validateArguments(name, args, getGeminiFunctionDeclarations())?.let { rejection ->
+            if (rejection.category != "unknown_tool") {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("state", "invalid_arguments")
+                    .put("error", rejection.safeMessage())
+            }
+        }
         // Consequential actions always require their own explicit confirmation.
         if (approvalManager.isSensitiveAction(name)) {
             val approved = approvalManager.requestApprovalBlocking(name, args, taskId = taskId.orEmpty())

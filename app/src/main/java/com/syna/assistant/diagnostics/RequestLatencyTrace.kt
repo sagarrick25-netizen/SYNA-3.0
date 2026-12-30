@@ -24,6 +24,8 @@ class RequestLatencyTrace(
             "promptConstructionMs",
             "providerSelectionMs",
             "firstTokenMs",
+            "firstVisibleTextMs",
+            "firstAudioMs",
             "fullGenerationMs",
             "ttsInitMs",
             "ttsFirstAudibleMs",

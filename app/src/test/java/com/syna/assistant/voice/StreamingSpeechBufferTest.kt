@@ -47,6 +47,57 @@ class StreamingSpeechBufferTest {
         assertTrue(combined.joinToString(" ").contains("Done."))
     }
 
+    @Test fun `markdown emphasis split across deltas is not spoken as markers`() {
+        val buffer = StreamingSpeechBuffer()
+        assertTrue(buffer.append("Hello **imp").isEmpty())
+        val chunks = buffer.append("ortant** fact. Next")
+        assertEquals(listOf("Hello important fact."), chunks)
+        assertEquals("Next", buffer.finish("Hello **important** fact. Next"))
+    }
+
+    @Test fun `incomplete tool json is withheld and complete tool json is never spoken`() {
+        val buffer = StreamingSpeechBuffer()
+        assertTrue(buffer.append("Result: ").isEmpty())
+        assertTrue(buffer.append("{\"tool_calls\":[{\"function\":").isEmpty())
+        val chunks = buffer.append("{\"name\":\"send_sms\"}}]}\nDone.")
+        assertTrue(chunks.none { it.contains("tool_calls") || it.contains("send_sms") || it.contains("{") })
+        assertTrue(chunks.joinToString(" ").contains("Result"))
+        assertTrue(chunks.joinToString(" ").contains("Done"))
+        assertFalse(buffer.finish("").contains("tool_calls"))
+    }
+
+    @Test fun `tool call tag block is held until closed and its payload is not spoken`() {
+        val buffer = StreamingSpeechBuffer()
+        val first = buffer.append("Before. <tool_call>secret payload")
+        assertEquals(listOf("Before."), first)
+        val second = buffer.append("</tool_call> After.")
+        assertTrue(second.none { it.contains("secret payload") || it.contains("tool_call") })
+        assertTrue(second.joinToString(" ").contains("After"))
+    }
+
+    @Test fun `credential-like tokens are redacted from streamed speech chunks`() {
+        val buffer = StreamingSpeechBuffer()
+        val chunks = buffer.append("Key sk-proj-abcdefghijklmnop done.")
+        assertTrue(chunks.isNotEmpty())
+        assertFalse(chunks.joinToString(" ").contains("sk-proj-abcdefghijklmnop"))
+        assertTrue(chunks.joinToString(" ").contains("redacted credential"))
+    }
+
+    @Test fun `finish does not duplicate already spoken chunks`() {
+        val buffer = StreamingSpeechBuffer()
+        assertEquals(listOf("First sentence."), buffer.append("First sentence. Second"))
+        val tail = buffer.finish("First sentence. Second sentence.")
+        assertEquals("Second sentence.", tail)
+        val combined = ("First sentence. $tail").trim()
+        assertEquals("First sentence. Second sentence.", combined)
+        assertEquals(1, combined.split("First sentence.").size - 1)
+    }
+
+    @Test fun `short first sentence starts speaking as soon as it is complete`() {
+        val buffer = StreamingSpeechBuffer()
+        assertEquals(listOf("Hi."), buffer.append("Hi. More"))
+    }
+
     @Test fun `reset drops unspoken state so a replacement stream starts clean`() {
         val buffer = StreamingSpeechBuffer()
         assertTrue(buffer.append("Partial answer. More").contains("Partial answer."))

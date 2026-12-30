@@ -110,7 +110,21 @@ class AutomaticMemoryRetriever internal constructor(
             val scored = RetrievalEvidencePolicy.score(profile, features, now)
             Triple(fact, features, scored)
         }
-        val localFacts = scoredWithFeatures.sortedByDescending { it.third.finalScore }
+        // Relevance filtering: keep only facts with an observable match to the
+        // query (term/entity/exact/type-intent). Unrelated rows returned by broad
+        // index scans must never be injected into the prompt just because they
+        // exist in local memory.
+        val relevantScored = scoredWithFeatures.filter { (_, _, score) ->
+            val baseRelevant = score.relevance >= 0.15 || score.exactPhraseMatch ||
+                score.matchedEntities.isNotEmpty() || score.typeIntentMatch
+            if (!baseRelevant) return@filter false
+            // When the query names a specific entity, a fact for a different
+            // entity must not slip in on a single shared topic word alone.
+            if (profile.entities.isNotEmpty() && score.matchedEntities.isEmpty() &&
+                !score.exactPhraseMatch && score.relevance < 0.5) return@filter false
+            true
+        }
+        val localFacts = relevantScored.sortedByDescending { it.third.finalScore }
             .map { (fact, _, score) ->
                 fact.copy(
                     memoryType = MemoryTypePolicy.normalize(fact.memoryType)
@@ -122,11 +136,15 @@ class AutomaticMemoryRetriever internal constructor(
                 )
             }
 
-        val conflictKeys = rawLocalFacts.map { it.key }
         val hasConflict = runCatching { localConflictCheck?.invoke(cleanQuery) == true }.getOrDefault(false)
+        // Only expose keys of facts that actually matched this query; unrelated
+        // index-scan rows must not leak into prompt context or conflict notices.
+        val relevantKeys = localFacts.map { it.key }.distinct().take(8)
+        val conflictKeys = if (!hasConflict) emptyList() else
+            relevantKeys.ifEmpty { listOf("query-related unresolved entry") }
         val decision = RetrievalEvidencePolicy.evaluateLocal(
             profile = profile,
-            facts = scoredWithFeatures.map { it.second to it.third },
+            facts = relevantScored.map { it.second to it.third },
             chunkTexts = localChunks.map { it.text },
             contradictoryLocalFacts = hasConflict,
             now = now

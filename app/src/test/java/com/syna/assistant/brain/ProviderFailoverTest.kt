@@ -51,6 +51,7 @@ class ProviderFailoverTest {
         assertEquals(3_600_000L, AIProviderRouter.routeCooldownMs(AIProviderRouter.ErrorKind.DAILY_QUOTA_EXHAUSTED, 3600))
         // Unknown Retry-After falls back to a small conservative window.
         assertEquals(20_000L, AIProviderRouter.routeCooldownMs(AIProviderRouter.ErrorKind.RATE_LIMITED, 0))
+        assertEquals(86_400_000L, AIProviderRouter.routeCooldownMs(AIProviderRouter.ErrorKind.RATE_LIMITED, 200_000))
         // Non-route failures do not cool the route.
         assertEquals(0L, AIProviderRouter.routeCooldownMs(AIProviderRouter.ErrorKind.INVALID_REQUEST, 30))
     }

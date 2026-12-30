@@ -151,10 +151,12 @@ internal open class OpenAiCompatibleStreamAdapter(private val provider: String) 
             toolCalls.forEach { (index, acc) ->
                 val name = acc.name.toString()
                 val args = acc.args.toString()
-                if (name.isNotBlank()) calls.put(JSONObject().put("index", index).put("id", acc.id.toString().ifBlank { "stream-tool-$index" })
+                // Preserve even malformed calls (for example a missing name) so
+                // strict syntactic validation can reject them before the tool loop.
+                calls.put(JSONObject().put("index", index).put("id", acc.id.toString().ifBlank { "stream-tool-$index" })
                     .put("type", "function").put("function", JSONObject().put("name", name).put("arguments", args.ifBlank { "{}" })))
             }
-            if (calls.length() > 0) msg.put("tool_calls", calls)
+            msg.put("tool_calls", calls)
         }
         val choice = JSONObject().put("index", 0).put("message", msg).put("finish_reason", if (toolCalls.isEmpty()) "stop" else "tool_calls")
         return JSONObject().put("choices", JSONArray().put(choice)).apply { usage?.let { put("usage", it) } }
@@ -287,11 +289,17 @@ internal class GeminiStreamAdapter : ProviderStreamAdapter {
                     val prior = functions[key]?.optJSONObject("functionCall")
                     val merged = JSONObject(prior?.toString() ?: "{}")
                     fc.optString("name").takeIf { it.isNotBlank() && it != "null" }?.let { merged.put("name", it) }
-                    fc.optJSONObject("args")?.let { args ->
-                        val oldArgs = merged.optJSONObject("args") ?: JSONObject()
-                        val keys = args.keys()
-                        while (keys.hasNext()) { val argKey = keys.next(); oldArgs.put(argKey, args.get(argKey)) }
-                        merged.put("args", oldArgs)
+                    if (fc.has("args") && !fc.isNull("args")) {
+                        val incomingArgs = fc.optJSONObject("args")
+                        if (incomingArgs != null) {
+                            val oldArgs = merged.optJSONObject("args") ?: JSONObject()
+                            val keys = incomingArgs.keys()
+                            while (keys.hasNext()) { val argKey = keys.next(); oldArgs.put(argKey, incomingArgs.get(argKey)) }
+                            merged.put("args", oldArgs)
+                        } else {
+                            // Keep malformed non-object args visible to validation.
+                            merged.put("args", fc.opt("args"))
+                        }
                     }
                     functions[key] = JSONObject().put("functionCall", merged)
                 }
