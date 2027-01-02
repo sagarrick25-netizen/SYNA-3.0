@@ -23,7 +23,8 @@ class ToolRegistry(
     private val routineEngine: RoutineEngine,
     private val approvalManager: ActionApprovalManager,
     private val weather: WeatherService? = null,
-    private val diagnostics: DiagnosticsManager? = null
+    private val diagnostics: DiagnosticsManager? = null,
+    private val google: com.syna.assistant.google.GoogleServices? = null
 ) {
     fun getGeminiFunctionDeclarations(): JSONArray = JSONArray().apply {
         put(decl("open_app", "Open an installed Android app by name.", mapOf("app_name" to ("string" to "Display name of the app, e.g. WhatsApp, YouTube")), listOf("app_name")))
@@ -51,6 +52,10 @@ class ToolRegistry(
         put(decl("sync_cloud_memory", "Sync Central Memory snapshot to configured Cloud Memory API.", emptyMap(), emptyList()))
         put(decl("add_routine", "Save a personal routine reminder.", mapOf("title" to ("string" to "Routine title"), "time" to ("string" to "Time e.g. 07:30"), "action_hint" to ("string" to "Optional action note")), listOf("title", "time")))
         put(decl("get_routines", "List saved personal routines and quiet hours.", emptyMap(), emptyList()))
+        if (google != null) {
+            val googleDecls = com.syna.assistant.google.GoogleToolSchemas.declarations()
+            for (i in 0 until googleDecls.length()) put(googleDecls.getJSONObject(i))
+        }
     }
 
     fun getOpenAiTools(): JSONArray {
@@ -91,14 +96,19 @@ class ToolRegistry(
             }
         }
         // Consequential actions always require their own explicit confirmation.
+        var googleApproved = false
         if (approvalManager.isSensitiveAction(name)) {
-            val approved = approvalManager.requestApprovalBlocking(name, args, taskId = taskId.orEmpty())
+            val approvalArgs = if (google != null && google.isGoogleTool(name)) {
+                google.approvalArgs(name, args, sourceUserText)
+            } else args
+            val approved = approvalManager.requestApprovalBlocking(name, approvalArgs, taskId = taskId.orEmpty())
             if (!approved) {
                 return JSONObject()
                     .put("ok", false)
                     .put("state", "denied")
                     .put("error", "User declined or timed out approval for '$name'.")
             }
+            googleApproved = true
         } else if (approvalManager.isTaskOrdinaryAction(name)) {
             // Ordinary automation action: needs one task-level authorization.
             if (!approvalManager.canExecute(name, taskId)) {
@@ -209,7 +219,9 @@ class ToolRegistry(
                     JSONObject().put("ok", true).put("routine", item)
                 }
                 "get_routines" -> routineEngine.getRoutineContextSummary().put("ok", true)
-                else -> JSONObject().put("ok", false).put("error", "Unknown tool: $name")
+                else -> google?.executeTool(name, args, sourceUserText, googleApproved)
+                    ?: JSONObject().put("ok", false).put("state", "unsupported")
+                        .put("error", "Unknown tool: $name")
             }
             val ok = result.optBoolean("ok", false)
             if (ok && !result.has("state")) result.put("state", "executed")

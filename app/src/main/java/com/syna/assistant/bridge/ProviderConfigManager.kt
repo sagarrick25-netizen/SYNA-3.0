@@ -84,6 +84,12 @@ class ProviderConfigManager(
         }
         secrets.delete("cloud_google_drive_client_id")
         secrets.delete("cloud_pcloud_client_id")
+        secrets.delete(com.syna.assistant.google.GoogleOAuthConfig.SECRET_ANDROID_CLIENT_ID)
+        secrets.delete(com.syna.assistant.google.GoogleOAuthConfig.SECRET_GMAIL_WEB_CLIENT_ID)
+        secrets.delete(com.syna.assistant.google.GoogleOAuthConfig.SECRET_GMAIL_REDIRECT_URI)
+        secrets.delete(com.syna.assistant.google.GoogleOAuthConfig.SECRET_GMAIL_BROKER_URL)
+        // Defensive: ensure a Web client secret is never left in device storage.
+        secrets.delete("google_gmail_web_client_secret")
         state.fileName = ""
         state.importedAt = 0L
         state.locked = false

@@ -1280,6 +1280,7 @@ class CognitiveBrain(
                     metrics?.toolNanos?.addAndGet(System.nanoTime() - tt0)
                     out
                 }
+                accountSelectionReply(toolOut)?.let { return Result.success(it) }
                 if (router.isCancelled(requestId)) {
                     return Result.failure(AIProviderRouter.ProviderException(
                         AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = requestId
@@ -1302,6 +1303,20 @@ class CognitiveBrain(
         return Result.failure(
             IllegalStateException("Reasoning limit reached ($maxRounds rounds) without a final answer. Try a simpler request.")
         )
+    }
+
+    /**
+     * Surfaces the deterministic Gmail account clarification directly to the user
+     * instead of letting the model guess an account or pick one silently.
+     */
+    private fun accountSelectionReply(result: JSONObject): String? {
+        if (result.optString("state") != "account_selection_required") return null
+        val question = result.optString("question").ifBlank { "Which Gmail account should I use?" }
+        val accounts = result.optJSONArray("accounts") ?: return question
+        val emails = (0 until accounts.length()).mapNotNull { index ->
+            accounts.optJSONObject(index)?.optString("email")?.takeIf { it.isNotBlank() }
+        }
+        return if (emails.isEmpty()) question else question + "\n" + emails.joinToString("\n") { "• $it" }
     }
 
     private fun runOpenAiLoop(
@@ -1458,6 +1473,7 @@ class CognitiveBrain(
                     metrics?.toolNanos?.addAndGet(System.nanoTime() - tt0)
                     out
                 }
+                accountSelectionReply(toolOut)?.let { return Result.success(it) }
                 if (router.isCancelled(requestId)) {
                     return Result.failure(AIProviderRouter.ProviderException(
                         AIProviderRouter.ErrorKind.CANCELLED, "Request cancelled.", target.provider, requestId = requestId

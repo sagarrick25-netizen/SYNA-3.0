@@ -38,7 +38,10 @@ class ActionApprovalManager(
             "delete_data",
             "purchase",
             "payment",
-            "change_security"
+            "change_security",
+            "gmail_send_draft",
+            "gmail_trash_message",
+            "youtube_reporting_create"
         )
 
         /**
@@ -240,7 +243,9 @@ class ActionApprovalManager(
         timeoutSeconds: Long = ACTION_TIMEOUT_SECONDS,
         taskId: String = ""
     ): Boolean {
-        if (!privacy.requireSensitiveActionApproval || !isSensitiveAction(toolName)) {
+        val mandatoryConfirmation = toolName == "gmail_send_draft" || toolName == "gmail_trash_message"
+        if (!isSensitiveAction(toolName)) return true
+        if (!privacy.requireSensitiveActionApproval && !mandatoryConfirmation) {
             return true
         }
         val id = UUID.randomUUID().toString().take(8)
@@ -313,6 +318,12 @@ class ActionApprovalManager(
             "tap_ui_text" -> "Tap on-screen element \"${args.optString("text")}\""
             "tap_coordinates" -> "Tap screen at (${args.optDouble("x").toInt()}, ${args.optDouble("y").toInt()})"
             "type_text" -> "Type text into active input field"
+            "gmail_send_draft" -> {
+                val summary = args.optString("_approval_summary").trim()
+                if (summary.isNotBlank()) summary else "Send Gmail draft (${args.optString("draft_id").take(80)})"
+            }
+            "gmail_trash_message" -> "Move Gmail message to Trash (${args.optString("id").take(80)})"
+            "youtube_reporting_create" -> "Create YouTube Reporting job for ${args.optString("report_type_id").take(80)}"
             else -> "Execute $toolName"
         }
     }

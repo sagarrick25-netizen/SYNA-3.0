@@ -32,13 +32,30 @@ internal object ToolCallValidator {
     private val enumValues = mapOf(
         "open_settings_panel.panel" to setOf("wifi", "bluetooth", "accessibility", "sound", "display", "notifications", "general"),
         "swipe_screen.direction" to setOf("up", "down", "left", "right"),
-        "system_navigation.action" to setOf("back", "home", "recents", "notifications", "quick_settings")
+        "system_navigation.action" to setOf("back", "home", "recents", "notifications", "quick_settings"),
+        "gmail_search.mailbox" to setOf("inbox", "sent", "drafts", "trash", "spam", "all", "starred", "important"),
+        "gmail_modify_message.action" to setOf("archive", "mark_read", "mark_unread", "star", "unstar"),
+        "gmail_reply_draft.mode" to setOf("reply", "reply_all", "forward"),
+        "youtube_search.type" to setOf("video", "channel", "playlist"),
+        "youtube_search.order" to setOf("date", "-date", "viewCount", "-viewCount", "rating", "-rating", "relevance", "-relevance", "title", "-title", "videoCount", "-videoCount"),
+        "youtube_search.video_duration" to setOf("short", "medium", "long", "any"),
+        "youtube_search.channel_type" to setOf("any", "video", "channel", "playlist"),
+        "youtube_comments.order" to setOf("relevance", "time")
     )
 
     private val integerRanges = mapOf(
         "set_alarm.hour" to 0..23,
         "set_alarm.minute" to 0..59,
-        "save_memory.importance" to 1..10
+        "save_memory.importance" to 1..10,
+        "gmail_search.max_results" to 1..25,
+        "gmail_list_drafts.max_results" to 1..25,
+        "youtube_search.max_results" to 1..25,
+        "youtube_comments.max_results" to 1..25,
+        "youtube_analytics_report.max_results" to 1..200,
+        "youtube_reporting_types.max_results" to 1..100,
+        "youtube_reporting_jobs.max_results" to 1..100,
+        "youtube_reporting_reports.max_results" to 1..100,
+        "youtube_reporting_download.max_rows" to 1..500
     )
 
     fun validateToolId(id: String?): Rejection? {
@@ -208,7 +225,7 @@ internal object ToolCallValidator {
                 if (value !is String) return Rejection("invalid_argument_type", name, field, "expected string")
                 if (value.length > MAX_STRING_VALUE) return Rejection("invalid_argument_value", name, field, "string exceeds length limit")
                 val allowed = enumValues[severityPrefix]
-                if (allowed != null && value.lowercase() !in allowed) {
+                if (allowed != null && allowed.none { it.equals(value, ignoreCase = true) }) {
                     return Rejection("invalid_argument_value", name, field, "value is not one of the supported options")
                 }
             }

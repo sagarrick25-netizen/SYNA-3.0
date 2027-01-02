@@ -76,8 +76,13 @@ class WebAppBridge(
     private val onRequestWorkingDatasetImport: () -> Unit = {},
     private val onRequestBackupExport: (CharArray?, String) -> Unit = { _, _ -> },
     private val onRequestBackupImport: (CharArray?, String) -> Unit = { _, _ -> },
-    private val onRequestCloudAuthorization: (String, Int) -> Unit = { _, _ -> }
+    private val onRequestCloudAuthorization: (String, Int) -> Unit = { _, _ -> },
+    private val onRequestGoogleAuthorization: (String, Int, String) -> Unit = { _, _, _ -> },
+    private val googleServices: com.syna.assistant.google.GoogleServices? = null
 ) {
+    private val google: com.syna.assistant.google.GoogleServices by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        googleServices ?: com.syna.assistant.google.GoogleServices(context, settings, diagnostics)
+    }
     private val activeRequests = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val voiceRequestIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val backgroundAutomationRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -195,6 +200,7 @@ class WebAppBridge(
                     memoryManager.central.clearAllFacts()
                     privateMode?.clearAll()
                     runCatching { cloudAccounts.cancelAuthorization() }
+                    runCatching { google.clearAll() }
                     SynaNotificationListener.intelligence?.clearHistory()
                     diagnostics.clearErrors()
                     resetGate.finish(true)
@@ -1181,8 +1187,45 @@ class WebAppBridge(
         onRequestBackupImport(passphrase.takeIf(String::isNotEmpty)?.toCharArray(), normalized)
         JSONObject().put("ok", true).put("targetScope", normalized).toString()
     }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Backup restore could not start").toString() }
-    @JavascriptInterface fun getCloudConnectionStatus(): String = cloudAccounts.status().toString()
-    @JavascriptInterface fun connectCloudAccount(provider: String, account: Int): String = runCatching { onRequestCloudAuthorization(provider, account); JSONObject().put("ok", true).toString() }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Cloud authorization could not start").toString() }
+    @JavascriptInterface fun getCloudConnectionStatus(): String = runCatching {
+        val drive = cloudAccounts.status()
+        drive.put("google", google.statusJson(drive))
+    }.getOrElse { cloudAccounts.status() }.toString()
+
+    @JavascriptInterface fun getGoogleServiceStatus(): String = runCatching {
+        google.statusJson(cloudAccounts.status()).toString()
+    }.getOrElse { JSONObject().put("error", "Google service status unavailable").toString() }
+
+    @JavascriptInterface fun connectCloudAccount(provider: String, account: Int): String = runCatching {
+        val normalized = provider.trim().lowercase()
+        if (normalized == "gmail" || normalized == "youtube") {
+            onRequestGoogleAuthorization(normalized, account.coerceIn(1, 2), "read")
+        } else {
+            onRequestCloudAuthorization(provider, account)
+        }
+        JSONObject().put("ok", true).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Cloud authorization could not start").toString() }
+
+    @JavascriptInterface fun connectGoogleAccount(service: String, account: Int, capability: String): String = runCatching {
+        val cleanService = service.trim().lowercase()
+        if (cleanService != "gmail" && cleanService != "youtube") {
+            return@runCatching JSONObject().put("ok", false).put("error", "Unsupported Google service.").toString()
+        }
+        onRequestGoogleAuthorization(cleanService, account.coerceIn(1, 2), capability.trim().lowercase())
+        JSONObject().put("ok", true).toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Google authorization could not start").toString() }
+
+    /** Disconnects only the selected service+slot; other accounts and services keep their tokens. */
+    @JavascriptInterface fun disconnectGoogleAccount(service: String, account: Int): String = runCatching {
+        val result = google.disconnect(service, account)
+        if (result.optBoolean("ok", false)) {
+            diagnostics.recordEvent("EVENT", "INFO", "GoogleAuth", "AccountDisconnected",
+                "Google service account disconnected locally",
+                metadata = JSONObject().put("service", service.trim().lowercase())
+                    .put("slot", account).toString(), outcome = "disconnected")
+        }
+        result.toString()
+    }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Disconnect failed").toString() }
 
     fun importWorkingDataset(name: String, mimeType: String, bytes: ByteArray): JSONObject {
         val options = pendingDatasetOptions

@@ -394,6 +394,30 @@ class RootConfig(
         }
         env["PCLOUD_CLIENT_ID"]?.trim()?.takeIf(String::isNotEmpty)
             ?.let { out["cloud_pcloud_client_id"] = it }
+        // Public Google OAuth configuration only. GOOGLE_GMAIL_WEB_CLIENT_SECRET is
+        // deliberately never imported or stored on device; it belongs only in the
+        // HTTPS OAuth broker environment.
+        val googleConfig = com.syna.assistant.google.GoogleOAuthConfig.fromEnv(env)
+        if (com.syna.assistant.google.GoogleOAuthConfig.isValidWebClientId(googleConfig.androidClientId)) {
+            out[com.syna.assistant.google.GoogleOAuthConfig.SECRET_ANDROID_CLIENT_ID] = googleConfig.androidClientId
+        }
+        if (com.syna.assistant.google.GoogleOAuthConfig.isValidWebClientId(googleConfig.gmailWebClientId)) {
+            out[com.syna.assistant.google.GoogleOAuthConfig.SECRET_GMAIL_WEB_CLIENT_ID] = googleConfig.gmailWebClientId
+        }
+        if (googleConfig.gmailRedirectUri.isNotBlank() &&
+            com.syna.assistant.google.GoogleOAuthConfig.isValidHttpsRedirect(googleConfig.gmailRedirectUri)) {
+            out[com.syna.assistant.google.GoogleOAuthConfig.SECRET_GMAIL_REDIRECT_URI] = googleConfig.gmailRedirectUri
+        }
+        val broker = env[com.syna.assistant.google.GoogleOAuthConfig.ENV_GMAIL_OAUTH_BROKER_URL]?.trim().orEmpty()
+        if (com.syna.assistant.google.GoogleOAuthConfig.isValidHttpsOrigin(broker)) {
+            out[com.syna.assistant.google.GoogleOAuthConfig.SECRET_GMAIL_BROKER_URL] = broker.trimEnd('/')
+        } else if (googleConfig.gmailRedirectUri.isNotBlank() &&
+            com.syna.assistant.google.GoogleOAuthConfig.isValidHttpsRedirect(googleConfig.gmailRedirectUri)) {
+            val derived = com.syna.assistant.google.GoogleOAuthConfig.originOf(googleConfig.gmailRedirectUri)
+            if (com.syna.assistant.google.GoogleOAuthConfig.isValidHttpsOrigin(derived)) {
+                out[com.syna.assistant.google.GoogleOAuthConfig.SECRET_GMAIL_BROKER_URL] = derived
+            }
+        }
         return out
     }
 

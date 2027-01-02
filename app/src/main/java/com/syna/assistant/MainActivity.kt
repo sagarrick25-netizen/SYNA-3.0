@@ -52,6 +52,8 @@ import com.syna.assistant.memory.MemoryManager
 import com.syna.assistant.memory.MemoryBackupManager
 import com.syna.assistant.memory.PrivateModeManager
 import com.syna.assistant.memory.CloudAccountManager
+import com.syna.assistant.google.GoogleScopePolicy
+import com.syna.assistant.google.GoogleServices
 import com.syna.assistant.notifications.SynaNotificationListener
 import com.syna.assistant.scheduler.RoutineScheduler
 import com.syna.assistant.security.ActionApprovalManager
@@ -92,6 +94,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var centralMemory: CentralMemory
     private lateinit var privateModeManager: PrivateModeManager
     private lateinit var cloudAccountManager: CloudAccountManager
+    private lateinit var googleServices: GoogleServices
     private var pendingBackupPassphrase: CharArray? = null
     private var pendingRestorePassphrase: CharArray? = null
     private var pendingBackupScope: String = "personal"
@@ -106,6 +109,7 @@ class MainActivity : AppCompatActivity() {
     private var cloudAuthLoadingMessage = ""
     private var cloudAuthCallbackReceived = false
     private var pcloudBrowserAwaitingResume = false
+    private var googleBrowserAwaitingResume = false
     private var pendingCloudAuthEvent: String? = null
     @Volatile private var webPageReady = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -274,6 +278,7 @@ class MainActivity : AppCompatActivity() {
         centralMemory = memory
         privateModeManager = PrivateModeManager(this)
         cloudAccountManager = CloudAccountManager(this, settings.secureStorage)
+        googleServices = GoogleServices(this, settings, diagnostics)
         val cloudSync = CloudMemorySync(settings, memory, privacy, diagnostics)
         val memoryManager = MemoryManager(memory, cloudSync)
 
@@ -326,7 +331,8 @@ class MainActivity : AppCompatActivity() {
             routineEngine = routineEngine,
             approvalManager = approvalManager,
             weather = weatherService,
-            diagnostics = diagnostics
+            diagnostics = diagnostics,
+            google = googleServices
         )
         val brain = CognitiveBrain(
             settings = settings,
@@ -416,7 +422,9 @@ class MainActivity : AppCompatActivity() {
             onRequestWorkingDatasetImport = { runOnUiThread { datasetPicker.launch(arrayOf("*/*")) } },
             onRequestBackupExport = { phrase, scope -> runOnUiThread { pendingBackupPassphrase = phrase; pendingBackupScope = scope; backupExportPicker.launch(if (scope == "public") "SYNA_Public_Memory_Export.syna" else "SYNA_Memory_Backup.syna") } },
             onRequestBackupImport = { phrase, scope -> runOnUiThread { pendingRestorePassphrase = phrase; pendingRestoreScope = scope; backupImportPicker.launch(arrayOf("application/vnd.syna.memory-backup", "application/octet-stream", "*/*")) } },
-            onRequestCloudAuthorization = { provider, account -> runOnUiThread { startCloudAuthorization(provider, account) } }
+            onRequestCloudAuthorization = { provider, account -> runOnUiThread { startCloudAuthorization(provider, account) } },
+            onRequestGoogleAuthorization = { service, account, capability -> runOnUiThread { startGoogleAuthorization(service, account, capability) } },
+            googleServices = googleServices
         )
 
         webView.addJavascriptInterface(bridge, "SynaBridge")
@@ -587,6 +595,7 @@ class MainActivity : AppCompatActivity() {
         cloudAuthLoadingMessage = ""
         cloudAuthCallbackReceived = false
         pcloudBrowserAwaitingResume = false
+        googleBrowserAwaitingResume = false
     }
 
     private fun finishInteractiveCloudAuth(
@@ -601,6 +610,9 @@ class MainActivity : AppCompatActivity() {
         if (provider == "pcloud" && !ok) {
             // Clear any in-progress OAuth state when the user cancels, times out or fails.
             runCatching { cloudAccountManager.cancelAuthorization() }
+        }
+        if ((provider == "gmail" || provider == "youtube") && !ok) {
+            runCatching { googleServices.cancelAuthorization() }
         }
         clearCloudAuthFlow()
         val payload = JSONObject()
@@ -636,6 +648,7 @@ class MainActivity : AppCompatActivity() {
         cloudAuthLoadingMessage = message
         cloudAuthCallbackReceived = false
         pcloudBrowserAwaitingResume = false
+        googleBrowserAwaitingResume = false
         emitCloudAuthLoading(provider, account, message)
         armCloudAuthTimeout(provider, account)
     }
@@ -691,6 +704,67 @@ class MainActivity : AppCompatActivity() {
             pcloudBrowserAwaitingResume = true
         }.onFailure { error ->
             finishInteractiveCloudAuth(false, normalizedProvider, requestedAccount, "error", "error", error.message ?: "Cloud authorization could not start")
+        }
+    }
+
+    private fun startGoogleAuthorization(service: String, slot: Int, capability: String) {
+        val normalizedService = service.trim().lowercase()
+        if (normalizedService != "gmail" && normalizedService != "youtube") {
+            finishInteractiveCloudAuth(false, normalizedService, slot.coerceIn(1, 2), "error", "error", "Unsupported Google service.")
+            return
+        }
+        val requestedAccount = slot.coerceIn(1, 2)
+        if (cloudAuthTimeoutJob?.isActive == true) {
+            emitCloudAuthLoading(cloudAuthProvider, cloudAuthAccount, cloudAuthLoadingMessage.ifBlank { "Authorization already in progress." })
+            return
+        }
+        val network = NetworkMonitor(this).getState()
+        if (!network.connected) {
+            finishInteractiveCloudAuth(
+                false, normalizedService, requestedAccount, "error", "error",
+                "No internet connection. Connect to the internet and try again."
+            )
+            return
+        }
+        val capabilities = when (normalizedService) {
+            "gmail" -> when (capability.trim().lowercase()) {
+                "compose" -> setOf("read", "compose")
+                "send" -> setOf("read", "compose", "send")
+                "organize" -> setOf("read", "organize")
+                else -> setOf("read")
+            }
+            else -> when (capability.trim().lowercase()) {
+                "analytics", "reporting" -> setOf("read", "analytics")
+                else -> setOf("read")
+            }
+        }
+        startInteractiveCloudAuth(normalizedService, requestedAccount, "Waiting for Google authorization in browser…")
+        val prepared = runCatching {
+            googleServices.beginAuthorization(normalizedService, requestedAccount, capabilities)
+        }.getOrElse { error ->
+            finishInteractiveCloudAuth(false, normalizedService, requestedAccount, "error", "error",
+                error.message ?: "Google authorization could not start.")
+            return
+        }
+        if (!prepared.optBoolean("ok", false)) {
+            finishInteractiveCloudAuth(false, normalizedService, requestedAccount, "error", "error",
+                prepared.optString("error", "Google authorization could not start."))
+            return
+        }
+        val url = prepared.optString("authorizationUrl")
+        if (url.isBlank() || !url.startsWith("https://")) {
+            googleServices.cancelAuthorization()
+            finishInteractiveCloudAuth(false, normalizedService, requestedAccount, "error", "error",
+                "Google authorization URL was invalid.")
+            return
+        }
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            googleBrowserAwaitingResume = true
+        }.onFailure { error ->
+            googleServices.cancelAuthorization()
+            finishInteractiveCloudAuth(false, normalizedService, requestedAccount, "error", "error",
+                error.message ?: "Browser could not open Google authorization.")
         }
     }
 
@@ -816,6 +890,41 @@ class MainActivity : AppCompatActivity() {
         val callback = intent?.data ?: return
         if (callback.scheme != "syna" || callback.host != "cloud-oauth") return
         if (!::cloudAccountManager.isInitialized) return
+        // Google Gmail/YouTube broker callbacks are state- and PKCE-bound. The
+        // pending handshake is consumed on the first callback attempt.
+        if (::googleServices.isInitialized && googleServices.hasPendingAuthorization()) {
+            cloudAuthCallbackReceived = true
+            googleBrowserAwaitingResume = false
+            scope.launch {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) { googleServices.completeAuthorization(callback.toString()) }
+                }.getOrElse { error -> JSONObject().put("ok", false).put("state", "error")
+                    .put("error", error.message ?: "Google authorization could not be completed.") }
+                val driveStatus = runCatching { cloudAccountManager.status() }.getOrElse { JSONObject() }
+                val status = runCatching { driveStatus.put("google", googleServices.statusJson(driveStatus)) }.getOrElse { driveStatus }
+                val service = result.optString("service").ifBlank {
+                    if (callback.getQueryParameter("provider") == "youtube") "youtube" else "gmail"
+                }
+                val slot = result.optInt("slot", 1).coerceIn(1, 2)
+                if (result.optBoolean("ok", false)) {
+                    val email = result.optString("email")
+                    val label = if (service == "youtube") "YouTube Google account" else "Gmail"
+                    finishInteractiveCloudAuth(
+                        true, service, slot, "success", "success",
+                        "$label Account $slot connected as $email.", status
+                    )
+                } else {
+                    val state = result.optString("state", "error")
+                    val cancelled = state == "cancelled"
+                    finishInteractiveCloudAuth(
+                        false, service, slot, if (cancelled) "cancelled" else state,
+                        if (cancelled) "warning" else "error",
+                        result.optString("error", "Google authorization could not be verified."), status
+                    )
+                }
+            }
+            return
+        }
         // Ignore unsolicited or replayed redirects (for example the same launch intent
         // being redelivered after an Activity recreation); only a live, state-bearing
         // handshake may produce a success or error status.
@@ -896,6 +1005,15 @@ class MainActivity : AppCompatActivity() {
                 finishInteractiveCloudAuth(
                     false, "pcloud", cloudAuthAccount, "cancelled", "warning",
                     "pCloud authorization was cancelled before a verified token was received."
+                )
+            }
+        }
+        if (googleBrowserAwaitingResume) {
+            googleBrowserAwaitingResume = false
+            if (cloudAuthInteractive && (cloudAuthProvider == "gmail" || cloudAuthProvider == "youtube") && !cloudAuthCallbackReceived) {
+                finishInteractiveCloudAuth(
+                    false, cloudAuthProvider, cloudAuthAccount, "cancelled", "warning",
+                    "Google authorization was cancelled before a verified token was received."
                 )
             }
         }

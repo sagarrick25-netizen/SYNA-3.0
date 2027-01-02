@@ -565,19 +565,33 @@ export class SettingsController {
 
       case "cloud": {
         const cloud = JSON.parse(this.bridge.getCloudConnectionStatus());
+        const google = cloud.google || {};
         const accounts = cloud.googleDriveAccounts || [];
         const driveConnected = accounts.filter((a) => a.connected).length;
+        const gmailAccounts = google.gmailAccounts || [];
+        const youtubeAccounts = google.youtubeAccounts || [];
+        const services = google.serviceRegistry?.services || [];
+        const oauth = google.oauth || {};
         const pending = this.cloudAuthPending;
         const pendingDrive = (account) => Boolean(pending && pending.provider === "google_drive" && Number(pending.account) === Number(account));
         const pendingPcloud = Boolean(pending && pending.provider === "pcloud");
+        const pendingGoogle = (service, account) => Boolean(pending && pending.provider === service && Number(pending.account) === Number(account));
         const pendingMessage = pending?.message || "";
+        const scopeCheck = (scopes, required) => (Array.isArray(scopes) ? scopes : []).some((s) => String(s).toLowerCase() === required.toLowerCase());
+        const serviceStateLabel = (state) => ({
+          connected: "Connected and authorized",
+          not_connected: "Not connected · authorization required",
+          permission_required: "Connected · extra permission required",
+          not_configured: "Not configured · import public Google OAuth settings",
+          capability_registered_not_implemented: "Capability registered · operations not implemented yet"
+        }[state] || state || "Not available");
         this.detailEl.innerHTML = `
           <div class="settings-hero">
             <div class="settings-hero-title">${iconSvg("cloud")} Cloud Connections</div>
-            <div class="settings-hero-sub">Google Drive accounts and pCloud are independent services with separate authorization, tokens and status. A connected account is never implied for the other provider.</div>
+            <div class="settings-hero-sub">Drive, Gmail and other Google services use separate account slots, scopes and tokens. Connecting or disconnecting one service or account never affects another. Tokens stay in Keystore-backed storage and are never displayed.</div>
           </div>
           <div class="settings-subsection">
-            <div class="section-label">Google Drive · Normal Mode datasets (${driveConnected}/${accounts.length} connected)</div>
+            <div class="section-label">A. Google Drive · Normal Mode datasets (${driveConnected}/${accounts.length} connected)</div>
             <div class="mem-item settings-card">
               <strong>${iconSvg("cloud")} Dedicated SYNA folder &amp; versioned manifest</strong>
               <div class="mem-val">Datasets upload immediately to the dedicated <code>SYNA</code> folder in the selected account and are recorded in the versioned <code>syna-manifest.json</code>. Each dataset uses a unique UUID; upload is accepted only after remote SHA-256 readback matches, and retries are idempotent by dataset UUID. Quota uses the live account storageQuota field plus a 50 MiB safety buffer. Accounts are tried in order 1 → 2 for rotation when quota or authorization is unavailable.</div>
@@ -588,8 +602,6 @@ export class SettingsController {
               const status = waiting ? (pendingMessage || "Waiting for Google authorization…") : (a.connected ? "Connected · token stored securely" : "Not connected · authorization required");
               return `<div class="control-box settings-card"><div><div class="control-title">${iconSvg("cloud")} Drive Account ${a.account}</div><div class="control-sub">${escapeHtml(status)}</div></div><button class="mini-btn connect-drive" data-account="${a.account}" ${waiting ? "disabled" : ""}>${waiting ? "Authorizing…" : (a.connected ? "Reconnect" : "Connect")}</button></div>`;
             }).join("")}
-          </div>
-          <div class="settings-subsection">
             <div class="section-label">pCloud · encrypted Private Mode archive</div>
             <div class="mem-item settings-card">
               <strong>${iconSvg("lock")} Encrypted before upload</strong>
@@ -597,11 +609,75 @@ export class SettingsController {
               <div class="control-sub">pCloud client ID: ${cloud.oauthClientIdsConfigured?.pcloud ? "configured" : "not configured"}. Google Drive authorization uses the app package/signing-certificate OAuth client configured in Google Cloud. Tokens stay in Keystore-backed encrypted storage and are never displayed.</div>
               <div class="mem-actions"><button id="connect-pcloud" class="mini-btn" ${pendingPcloud ? "disabled" : ""}>${pendingPcloud ? "Authorizing…" : (cloud.pcloudConnected ? "Reconnect pCloud" : "Connect pCloud")}</button></div>
             </div>
+          </div>
+          <div class="settings-subsection">
+            <div class="section-label">B. Email Connections · Gmail accounts (independent from Drive)</div>
+            <div class="mem-item settings-card">
+              <strong>${iconSvg("key")} Separate Gmail OAuth client</strong>
+              <div class="mem-val">Gmail uses its own Web OAuth flow through the configured HTTPS broker. The Web client secret stays only on the broker and is never stored in the app or APK. Account A can hold your existing personal Gmail while Account B can be the separate Google account used for Drive/datasets/archives. Each slot has separate tokens and can be disconnected without touching the other slot or Drive.</div>
+              <div class="control-sub">Broker: ${oauth.gmailBrokerConfigured ? "configured" : "not configured"}. Web client ID: ${oauth.gmailWebClientIdConfigured ? "configured" : "not configured"}. HTTPS redirect URI: ${oauth.gmailRedirectUriConfigured ? "configured" : "not configured"}. Web client secret on device: ${oauth.gmailWebClientSecretOnDevice ? "present" : "never stored"}.</div>
+            </div>
+            ${[1, 2].map((slot) => {
+              const a = gmailAccounts.find((x) => Number(x.slot) === slot) || { slot, connected: false, email: "", scopes: [] };
+              const waiting = pendingGoogle("gmail", slot);
+              const scopes = a.scopes || [];
+              const broadGmail = scopeCheck(scopes, "https://www.googleapis.com/auth/gmail.modify") || scopeCheck(scopes, "https://mail.google.com/");
+              const readOk = a.connected && (scopeCheck(scopes, "https://www.googleapis.com/auth/gmail.readonly") || broadGmail);
+              const composeOk = scopeCheck(scopes, "https://www.googleapis.com/auth/gmail.compose") || broadGmail;
+              const sendOk = scopeCheck(scopes, "https://www.googleapis.com/auth/gmail.send") || scopeCheck(scopes, "https://mail.google.com/");
+              const organizeOk = scopeCheck(scopes, "https://www.googleapis.com/auth/gmail.modify") || scopeCheck(scopes, "https://mail.google.com/");
+              const status = waiting ? (pendingMessage || "Waiting for Google authorization…") : (a.connected ? `Connected as ${a.email}` : "Not connected · authorization required");
+              const label = slot === 1 ? "Gmail Account A (personal)" : "Gmail Account B (separate Google account)";
+              return `<div class="control-box settings-card" data-gmail-slot="${slot}">
+                <div>
+                  <div class="control-title">${iconSvg("key")} ${escapeHtml(label)}</div>
+                  <div class="control-sub">${escapeHtml(status)}</div>
+                  <div class="control-sub">Permissions: read ${readOk ? "granted" : "missing"} · compose ${composeOk ? "granted" : "missing"} · send ${sendOk ? "granted" : "not granted"} · organize/trash ${organizeOk ? "granted" : "not granted"}</div>
+                </div>
+                <div class="mem-actions">
+                  <button class="mini-btn connect-gmail" data-slot="${slot}" data-capability="${a.connected ? "send" : "read"}" ${waiting ? "disabled" : ""}>${waiting ? "Authorizing…" : (a.connected ? "Authorize sending" : "Connect Gmail")}</button>
+                  ${a.connected ? `<button class="mini-btn connect-gmail" data-slot="${slot}" data-capability="organize" ${waiting ? "disabled" : ""}>Authorize organize</button>` : ""}
+                  ${a.connected ? `<button class="mini-btn danger disconnect-gmail" data-slot="${slot}" ${waiting ? "disabled" : ""}>Disconnect</button>` : ""}
+                </div>
+              </div>`;
+            }).join("")}
+          </div>
+          <div class="settings-subsection">
+            <div class="section-label">C. Google Services · implementation &amp; authorization status</div>
+            <div class="mem-item settings-card">
+              <strong>${iconSvg("cloud")} YouTube account</strong>
+              <div class="mem-val">YouTube Data API v3 returns real links and metadata. YouTube Analytics reports require the connected account to own the channel and request the analytics capability below. YouTube Reporting is a separate asynchronous bulk report API.</div>
+              ${[1, 2].map((slot) => {
+                const a = youtubeAccounts.find((x) => Number(x.slot) === slot) || { slot, connected: false, email: "", scopes: [] };
+                const waiting = pendingGoogle("youtube", slot);
+                const scopes = a.scopes || [];
+                const analyticsOk = scopeCheck(scopes, "https://www.googleapis.com/auth/yt-analytics.readonly");
+                const status = waiting ? (pendingMessage || "Waiting for Google authorization…") : (a.connected ? `Connected as ${a.email} · analytics ${analyticsOk ? "granted" : "not granted"}` : "Not connected");
+                return `<div class="control-box settings-card"><div><div class="control-title">YouTube Google Account ${slot}</div><div class="control-sub">${escapeHtml(status)}</div></div><div class="mem-actions"><button class="mini-btn connect-youtube" data-slot="${slot}" data-capability="read" ${waiting ? "disabled" : ""}>${a.connected ? "Reconnect" : "Connect"}</button><button class="mini-btn connect-youtube" data-slot="${slot}" data-capability="analytics" ${waiting ? "disabled" : ""}>Authorize Analytics/Reporting</button>${a.connected ? `<button class="mini-btn danger disconnect-youtube" data-slot="${slot}" ${waiting ? "disabled" : ""}>Disconnect</button>` : ""}</div></div>`;
+              }).join("")}
+            </div>
+            ${services.map((svc) => {
+              const auth = svc.authorization || {};
+              const state = auth.authState || "not_connected";
+              const implemented = svc.apiAvailable === true && svc.capabilityOnly !== true;
+              const caps = (svc.capabilities || []).join(", ");
+              const registeredOnly = (svc.registeredOnlyCapabilities || []).join(", ");
+              return `<div class="mem-item settings-card">
+                <strong>${escapeHtml(svc.displayName || svc.id)}</strong>
+                <div class="mem-val">${escapeHtml(implemented ? "Implemented API surface" : "Capability registration only")} · ${escapeHtml(serviceStateLabel(state))}</div>
+                <div class="control-sub">${implemented ? `Capabilities: ${escapeHtml(caps || "none")}. Operations: ${escapeHtml((svc.operations || []).join(", ") || "none")}.` : `Registered capabilities: ${escapeHtml(registeredOnly || "none")}. Operations are not implemented and OAuth scopes are not requested for this service.`}</div>
+              </div>`;
+            }).join("")}
             ${pending ? `<div class="control-sub">Authorization is waiting for your input. The loading state clears automatically on success, cancellation, error or timeout.</div>` : ""}
           </div>
         `;
         this.detailEl.querySelectorAll(".connect-drive").forEach((button) => button.onclick = () => this.startCloudAuthorization("google_drive", Number(button.dataset.account)));
-        this.detailEl.querySelector("#connect-pcloud").onclick = () => this.startCloudAuthorization("pcloud", 1);
+        const pcloudBtn = this.detailEl.querySelector("#connect-pcloud");
+        if (pcloudBtn) pcloudBtn.onclick = () => this.startCloudAuthorization("pcloud", 1);
+        this.detailEl.querySelectorAll(".connect-gmail").forEach((button) => button.onclick = () => this.startGoogleAuthorization("gmail", Number(button.dataset.slot), button.dataset.capability));
+        this.detailEl.querySelectorAll(".disconnect-gmail").forEach((button) => button.onclick = () => this.disconnectGoogleAccount("gmail", Number(button.dataset.slot)));
+        this.detailEl.querySelectorAll(".connect-youtube").forEach((button) => button.onclick = () => this.startGoogleAuthorization("youtube", Number(button.dataset.slot), button.dataset.capability));
+        this.detailEl.querySelectorAll(".disconnect-youtube").forEach((button) => button.onclick = () => this.disconnectGoogleAccount("youtube", Number(button.dataset.slot)));
         break;
       }
 
@@ -939,6 +1015,40 @@ export class SettingsController {
     if (this.activeSection === "cloud") this.showSection("cloud");
   }
 
+  startGoogleAuthorization(service, slot, capability) {
+    if (this.cloudAuthPending) return;
+    let result;
+    try {
+      result = JSON.parse(this.bridge.connectGoogleAccount(service, Number(slot), capability || "read"));
+    } catch (e) {
+      result = { ok: false, error: "Google authorization could not start" };
+    }
+    if (!result.ok) {
+      this.showToast(result.error || "Google authorization could not start", "error");
+      return;
+    }
+    this.setCloudAuthPending({
+      provider: service,
+      account: Number(slot),
+      message: service === "gmail" ? "Waiting for Gmail authorization in browser…" : "Waiting for YouTube authorization in browser…"
+    });
+    this.showToast("Authorization started. Complete the Google sign-in prompt in the browser.", "info");
+    if (this.activeSection === "cloud") this.showSection("cloud");
+  }
+
+  disconnectGoogleAccount(service, slot) {
+    const label = service === "gmail" ? `Gmail Account ${slot === 1 ? "A" : "B"}` : `YouTube Google Account ${slot}`;
+    if (!confirm(`Disconnect ${label}? Only this account and service will be disconnected. Other Google accounts and Drive will keep their authorization.`)) return;
+    let result;
+    try {
+      result = JSON.parse(this.bridge.disconnectGoogleAccount(service, Number(slot)));
+    } catch (e) {
+      result = { ok: false, error: "Disconnect failed" };
+    }
+    this.showToast(result.ok ? `${label} disconnected.` : (result.error || "Disconnect failed"), result.ok ? "success" : "error");
+    if (this.activeSection === "cloud") this.showSection("cloud");
+  }
+
   handleCloudAuthorization(payload) {
     if (!payload || typeof payload !== "object") return;
     const provider = String(payload.provider || "");
@@ -954,7 +1064,7 @@ export class SettingsController {
     const severity = payload.severity || (ok ? "success" : ((state === "cancelled" || state === "timeout") ? "warning" : "error"));
     let message = payload.message || payload.error || "";
     if (!message) {
-      if (ok) message = provider === "pcloud" ? "pCloud connected and verified." : "Google Drive connected and verified.";
+      if (ok) message = provider === "pcloud" ? "pCloud connected and verified." : (provider === "gmail" ? "Gmail connected and verified." : (provider === "youtube" ? "YouTube account connected and verified." : "Google Drive connected and verified."));
       else if (state === "cancelled" || state === "timeout") message = "Cloud authorization was cancelled or timed out.";
       else message = "Cloud authorization failed.";
     }
